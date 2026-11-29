@@ -754,10 +754,10 @@ index 6038fa93143d44a049ed27e47c81f1de2575c8f2..daa867970481154e9b00ff93b4135628
    uint8_t readestAutoSync = 0;
    // Sleep screen cover mode settings
 diff --git a/src/MappedInputManager.cpp b/src/MappedInputManager.cpp
-index 4ef825cee178890b59e22b0066bb67deb58e2fed..ed7f1252aafce1fbd3fc07bc7b02cacd931208a1 100644
+index 4ef825cee178890b59e22b0066bb67deb58e2fed..6bbdee4f6013455d6f40faecc9908aadbac317b0 100644
 --- a/src/MappedInputManager.cpp
 +++ b/src/MappedInputManager.cpp
-@@ -690,8 +690,11 @@ bool MappedInputManager::getEdgeSlideProgress(EdgeSlideProgress& progress) {
+@@ -690,17 +690,28 @@ bool MappedInputManager::getEdgeSlideProgress(EdgeSlideProgress& progress) {
      return progress.finished;
    }
 
@@ -771,29 +771,68 @@ index 4ef825cee178890b59e22b0066bb67deb58e2fed..ed7f1252aafce1fbd3fc07bc7b02cacd
    if (width < 2 || height < 2) {
      progress.finished = edgeSlideSide != EdgeSlide::None;
      edgeSlideSide = EdgeSlide::None;
-@@ -701,6 +704,7 @@ bool MappedInputManager::getEdgeSlideProgress(EdgeSlideProgress& progress) {
+     return progress.finished;
+   }
+   const int band = ::EdgeSlide::bandWidth(width);
++  progress.axisSize = height;
    int x = 0;
    int y = 0;
-   if (wasScreenTouchDown(x, y)) {
+-  if (wasScreenTouchDown(x, y)) {
++  const bool held = isScreenTouchHeld(x, y);
++  const bool down = wasScreenTouchDown(x, y);
++  // Wake/render startup may miss the press edge. Recover once from the first
++  // live sample, never by grabbing a center-origin drag that enters the edge.
++  if (down || (!edgeSlideContactSeen && held)) {
++    edgeSlideContactSeen = true;
 +    x += border.left;
++    y += border.top;
      edgeSlideSide = x < band ? EdgeSlide::LeftUp : (x >= width - band ? EdgeSlide::RightUp : EdgeSlide::None);
      edgeSlideStartX = x;
      edgeSlideStartY = y;
-@@ -716,6 +720,7 @@ bool MappedInputManager::getEdgeSlideProgress(EdgeSlideProgress& progress) {
+@@ -709,13 +720,19 @@ bool MappedInputManager::getEdgeSlideProgress(EdgeSlideProgress& progress) {
+     edgeSlideQualified = false;
+   }
+
+-  if (edgeSlideSide == EdgeSlide::None) return false;
++  if (edgeSlideSide == EdgeSlide::None) {
++    if (!held) edgeSlideContactSeen = false;
++    return false;
++  }
++  progress.side = edgeSlideSide;
+   if (gpio.supportsMultiTouch() && gpio.getTouchSnapshot().reportedCount > 1) {
+     edgeSlideSide = EdgeSlide::None;
+     progress.finished = true;
      return true;
    }
    if (isScreenTouchHeld(x, y)) {
 +    x += border.left;
++    y += border.top;
      if ((edgeSlideSide == EdgeSlide::LeftUp && x >= band) ||
          (edgeSlideSide == EdgeSlide::RightUp && x < width - band)) {
        edgeSlideSide = EdgeSlide::None;
-@@ -739,7 +744,9 @@ bool MappedInputManager::getEdgeSlideProgress(EdgeSlideProgress& progress) {
+@@ -727,19 +744,24 @@ bool MappedInputManager::getEdgeSlideProgress(EdgeSlideProgress& progress) {
+       edgeSlideLastY = y;
+       progress.direction = ::EdgeSlide::directionFor(edgeSlideStartX, edgeSlideStartY, x, y, width, height);
+       edgeSlideQualified = progress.direction != EdgeSlide::None;
+-      if (edgeSlideQualified) progress.distance = std::abs(y - edgeSlideStartY);
++      progress.distance = std::abs(y - edgeSlideStartY);
+     }
+     return true;
+   }
+   if (!wasScreenTouchReleased()) {
++    edgeSlideContactSeen = false;
+     edgeSlideSide = EdgeSlide::None;
+     progress.finished = true;
+     return true;
+   }
    progress.finished = true;
++  edgeSlideContactSeen = false;
    int startX = 0;
    int startY = 0;
 -  if (!decodeSwipe(startX, startY, x, y)) {
 +  if (decodeSwipe(startX, startY, x, y)) {
 +    x += border.left;
++    y += border.top;
 +  } else {
      if (!edgeSlideQualified) {
        edgeSlideSide = EdgeSlide::None;
@@ -1388,10 +1427,162 @@ index 0000000000000000000000000000000000000000..d2097170939302969001c70b2ac59085
 + r.setOrientation(GfxRenderer::LandscapeCounterClockwise);assert(r.viewportBorder.top==8);
 +}
 diff --git a/src/activities/ActivityManager.cpp b/src/activities/ActivityManager.cpp
-index b30c5f0e8de1318a15d93f09705b6d150a368c54..5e33ba07c5083ee6ae30e70cc1343d77d98d9cbf 100644
+index b30c5f0e8de1318a15d93f09705b6d150a368c54..4c560c5e96f6c7845e426504f82f11b5fd4ea740 100644
 --- a/src/activities/ActivityManager.cpp
 +++ b/src/activities/ActivityManager.cpp
-@@ -532,7 +532,9 @@ void ActivityManager::renderTaskLoop() {
+@@ -260,21 +260,34 @@ void updateLiveLightSwipe(Activity& activity, ActivityManager& activityManager,
+                           const int amount) {
+   const bool brightness = state.action == CrossPointSettings::TWO_FINGER_SWIPE_INCREASE_BRIGHTNESS ||
+                           state.action == CrossPointSettings::TWO_FINGER_SWIPE_DECREASE_BRIGHTNESS;
+-  const int sign = state.action == CrossPointSettings::TWO_FINGER_SWIPE_INCREASE_BRIGHTNESS ||
+-                           state.action == CrossPointSettings::TWO_FINGER_SWIPE_INCREASE_WARMTH
+-                       ? 1
+-                       : -1;
+-  const int target = SwipeAdjustment::targetValue(state.initialValue, sign > 0, amount);
+-  const int current = brightness ? Frontlight.brightness() : Frontlight.warmth();
+-  const int difference = sign * (target - current);
+-  if (difference != 0 || (amount > 0 && !Frontlight.isOn()))
+-    applyConfiguredSwipeAction(activity, activityManager, state.action, difference, false);
+-  if (amount == 0 && Frontlight.isOn() != state.initialOn) {
++  const bool increase = state.action == CrossPointSettings::TWO_FINGER_SWIPE_INCREASE_BRIGHTNESS ||
++                        state.action == CrossPointSettings::TWO_FINGER_SWIPE_INCREASE_WARMTH;
++  const int target = SwipeAdjustment::targetValue(state.initialValue, increase, amount);
++  if (amount == 0 || (brightness && target == 0 && !state.initialOn)) {
++    const int initial = brightness ? state.initialBrightness : state.initialWarmth;
++    const bool changed = Frontlight.isOn() != state.initialOn ||
++                         (brightness ? Frontlight.brightness() : Frontlight.warmth()) != initial;
++    // Turn off before restoring the remembered level, avoiding a bright pulse.
++    if (!state.initialOn) Frontlight.setOn(false);
++    if (brightness) {
++      Frontlight.setBrightness(state.initialBrightness);
++      SETTINGS.frontlightBrightness = state.initialBrightness;
++    } else {
++      Frontlight.setWarmth(state.initialWarmth);
++      SETTINGS.frontlightWarmth = state.initialWarmth;
++    }
+     Frontlight.setOn(state.initialOn);
+     SETTINGS.frontlightOn = state.initialOn ? 1 : 0;
+-    activity.onExternalFrontlightChange();
++    if (changed) activity.onExternalFrontlightChange();
++    state.changed = false;
++    return;
+   }
+-  state.changed = (brightness ? Frontlight.brightness() : Frontlight.warmth()) != state.initialValue ||
++  const int current = brightness ? Frontlight.brightness() : Frontlight.warmth();
++  const int difference = (increase ? 1 : -1) * (target - current);
++  if (difference != 0 || !Frontlight.isOn())
++    applyConfiguredSwipeAction(activity, activityManager, state.action, difference, false);
++  state.changed = (brightness ? Frontlight.brightness() : Frontlight.warmth()) !=
++                      (brightness ? state.initialBrightness : state.initialWarmth) ||
+                   Frontlight.isOn() != state.initialOn;
+ }
+
+@@ -333,7 +346,7 @@ bool applyLiveTwoFingerLightSwipe(Activity& activity, MappedInputManager& mapped
+   }
+
+   mappedInput.resetEdgeSlide();
+-  if (edgeState.active) finishLiveLightSwipe(edgeState, activityManager);
++  if (edgeState.active || edgeState.tracking) finishLiveLightSwipe(edgeState, activityManager);
+   const int centerX = (x1 + x2) / 2;
+   const int centerY = (y1 + y2) / 2;
+   const TwoFingerSwipe::FingerPair rawCurrent = {x1, y1, x2, y2};
+@@ -347,6 +360,9 @@ bool applyLiveTwoFingerLightSwipe(Activity& activity, MappedInputManager& mapped
+     state.firstY = y1;
+     state.secondX = x2;
+     state.secondY = y2;
++    state.initialOn = Frontlight.isOn();
++    state.initialBrightness = Frontlight.brightness();
++    state.initialWarmth = Frontlight.warmth();
+     return false;
+   }
+
+@@ -374,11 +390,10 @@ bool applyLiveTwoFingerLightSwipe(Activity& activity, MappedInputManager& mapped
+     state.vertical = direction == TwoFingerSwipe::Direction::Up || direction == TwoFingerSwipe::Direction::Down;
+     state.movementSign =
+         direction == TwoFingerSwipe::Direction::Up || direction == TwoFingerSwipe::Direction::Left ? -1 : 1;
+-    state.initialOn = Frontlight.isOn();
+     state.initialValue = action == CrossPointSettings::TWO_FINGER_SWIPE_INCREASE_BRIGHTNESS ||
+                                  action == CrossPointSettings::TWO_FINGER_SWIPE_DECREASE_BRIGHTNESS
+-                             ? Frontlight.brightness()
+-                             : Frontlight.warmth();
++                             ? (state.initialOn ? state.initialBrightness : 0)
++                             : state.initialWarmth;
+   }
+
+   const int displacement = state.movementSign * (state.vertical ? centerY - state.startY : centerX - state.startX);
+@@ -410,6 +425,20 @@ bool applyEdgeSlideAction(Activity& activity, MappedInputManager& mappedInput, A
+                           LiveLightSwipeState& state) {
+   MappedInputManager::EdgeSlideProgress progress;
+   if (!mappedInput.getEdgeSlideProgress(progress)) return false;
++  if (!state.tracking && !state.active && !progress.finished) {
++    const bool left = progress.side == MappedInputManager::EdgeSlide::LeftUp;
++    const bool right = progress.side == MappedInputManager::EdgeSlide::RightUp;
++    const bool lightEdge = (left && (isLightSwipeAction(SETTINGS.leftEdgeUp) || isLightSwipeAction(SETTINGS.leftEdgeDown))) ||
++                           (right && (isLightSwipeAction(SETTINGS.rightEdgeUp) || isLightSwipeAction(SETTINGS.rightEdgeDown)));
++    if (lightEdge) {
++      state = {};
++      state.owner = &activity;
++      state.tracking = true;
++      state.initialOn = Frontlight.isOn();
++      state.initialBrightness = Frontlight.brightness();
++      state.initialWarmth = Frontlight.warmth();
++    }
++  }
+   uint8_t action = CrossPointSettings::TWO_FINGER_SWIPE_NOT_SET;
+   switch (progress.direction) {
+     case MappedInputManager::EdgeSlide::LeftUp:
+@@ -431,7 +460,7 @@ bool applyEdgeSlideAction(Activity& activity, MappedInputManager& mappedInput, A
+     // Drifting inward ends the slide at its last applied value.
+     if (!progress.leftEdgeBand) {
+       const int amount = state.direction == static_cast<int>(progress.direction)
+-                             ? SwipeAdjustment::amount(progress.distance, mappedInput.getRenderer().getScreenHeight())
++                             ? SwipeAdjustment::amount(progress.distance, progress.axisSize)
+                              : 0;
+       updateLiveLightSwipe(activity, activityManager, state, amount);
+     }
+@@ -441,20 +470,27 @@ bool applyEdgeSlideAction(Activity& activity, MappedInputManager& mappedInput, A
+     }
+     return true;
+   }
+-  if (action == CrossPointSettings::TWO_FINGER_SWIPE_NOT_SET) return false;
++  if (action == CrossPointSettings::TWO_FINGER_SWIPE_NOT_SET) {
++    const bool reserved = state.tracking && !progress.finished && progress.distance >= 8;
++    if (progress.finished) state = {};
++    return reserved;
++  }
+   if (isLightSwipeAction(action)) {
+-    state = {};
++    if (!state.tracking) {
++      state.initialOn = Frontlight.isOn();
++      state.initialBrightness = Frontlight.brightness();
++      state.initialWarmth = Frontlight.warmth();
++    }
+     state.owner = &activity;
+     state.active = true;
+     state.action = action;
+     state.direction = static_cast<int>(progress.direction);
+-    state.initialOn = Frontlight.isOn();
+     state.initialValue = action == CrossPointSettings::TWO_FINGER_SWIPE_INCREASE_BRIGHTNESS ||
+                                  action == CrossPointSettings::TWO_FINGER_SWIPE_DECREASE_BRIGHTNESS
+-                             ? Frontlight.brightness()
+-                             : Frontlight.warmth();
++                             ? (state.initialOn ? state.initialBrightness : 0)
++                             : state.initialWarmth;
+     updateLiveLightSwipe(activity, activityManager, state,
+-                         SwipeAdjustment::amount(progress.distance, mappedInput.getRenderer().getScreenHeight()));
++                         SwipeAdjustment::amount(progress.distance, progress.axisSize));
+     if (progress.finished) {
+       mappedInput.suppressCurrentTouchContact();
+       finishLiveLightSwipe(state, activityManager);
+@@ -462,6 +498,7 @@ bool applyEdgeSlideAction(Activity& activity, MappedInputManager& mappedInput, A
+     return true;
+   }
+   if (!progress.finished) return false;
++  state = {};
+   mappedInput.suppressCurrentTouchContact();
+   return applyConfiguredSwipeAction(activity, activityManager, action);
+ }
+@@ -532,7 +569,9 @@ void ActivityManager::renderTaskLoop() {
        renderer.setImageContrast(SETTINGS.imageContrast);
        renderer.setMonochromeImages(SETTINGS.monochromeImages != 0);
        renderer.setTransparentImageBackground(SETTINGS.transparentImageBackground != 0);
@@ -1401,7 +1592,14 @@ index b30c5f0e8de1318a15d93f09705b6d150a368c54..5e33ba07c5083ee6ae30e70cc1343d77
  #if FREEINK_DEVICE_PICCO && CROSSINK_BATTERY_DIAG_LOG
        BatteryDiagnosticLog::finishDisplayFrame();
  #endif
-@@ -590,6 +592,34 @@ void ActivityManager::loop() {
+@@ -584,12 +623,40 @@ void ActivityManager::loop() {
+     LOG_INF("ACT", "Touch hardware %s; refreshing activity", touchAvailable ? "ready" : "unavailable");
+     requestUpdate();
+   }
+-  if (edgeLightSwipe.active && edgeLightSwipe.owner != currentActivity.get())
++  if ((edgeLightSwipe.active || edgeLightSwipe.tracking) && edgeLightSwipe.owner != currentActivity.get())
+     finishLiveLightSwipe(edgeLightSwipe, *this);
+   if (twoFingerLightSwipe.tracking && twoFingerLightSwipe.owner != currentActivity.get())
      finishLiveLightSwipe(twoFingerLightSwipe, *this);
  #endif
 
@@ -1436,11 +1634,29 @@ index b30c5f0e8de1318a15d93f09705b6d150a368c54..5e33ba07c5083ee6ae30e70cc1343d77
    if (currentActivity) {
      if (mappedInput.isMenuMode() != currentActivity->usesMenuButtonOrientation()) {
        RenderLock lock;
+@@ -599,7 +666,7 @@ void ActivityManager::loop() {
+
+     if (currentActivity->blocksGlobalInput()) {
+ #if CROSSINK_APP_CAP_TOUCH
+-      if (edgeLightSwipe.active) finishLiveLightSwipe(edgeLightSwipe, *this);
++      if (edgeLightSwipe.active || edgeLightSwipe.tracking) finishLiveLightSwipe(edgeLightSwipe, *this);
+       if (twoFingerLightSwipe.tracking) finishLiveLightSwipe(twoFingerLightSwipe, *this);
+ #endif
+       mappedInput.resetEdgeSlide();
 diff --git a/src/activities/ActivityManager.h b/src/activities/ActivityManager.h
-index 93c25a5f2fa3b6a9ffd232611a4db2b7bcba76b9..ebeecf9e63d9e15408aae1121af8055c06fcfcdf 100644
+index 93c25a5f2fa3b6a9ffd232611a4db2b7bcba76b9..56ae338956f6b4ad88c2afc2adeb0c65021be5c0 100644
 --- a/src/activities/ActivityManager.h
 +++ b/src/activities/ActivityManager.h
-@@ -135,6 +135,9 @@ class ActivityManager {
+@@ -48,6 +48,8 @@ struct LiveLightSwipeState {
+   int movementSign = 0;
+   bool vertical = false;
+   uint8_t initialValue = 0;
++  uint8_t initialBrightness = 0;
++  uint8_t initialWarmth = 0;
+ };
+ #endif
+
+@@ -135,6 +137,9 @@ class ActivityManager {
    // Whether to trigger a render after the current loop()
    // This variable must only be set by the main loop, to avoid race conditions
    std::atomic<bool> requestedUpdate{false};
@@ -1450,7 +1666,7 @@ index 93c25a5f2fa3b6a9ffd232611a4db2b7bcba76b9..ebeecf9e63d9e15408aae1121af8055c
    // A popped full-screen child leaves its pixels in the framebuffer until the
    // restored activity renders. Partial-screen overlays must not preserve that
    // stale child as their backdrop.
-@@ -154,6 +157,7 @@ class ActivityManager {
+@@ -154,6 +159,7 @@ class ActivityManager {
    ~ActivityManager() { assert(false); /* should never be called */ };
 
    void begin(uint32_t renderTaskStackBytes = 16384);
@@ -1624,4 +1840,104 @@ index 0000000000000000000000000000000000000000..056a7dcd7857c7451ba4910e3d653d1c
 + display.einkDisplay.gray=false;assert(display.displayWindow(5,10,20,20));assert(display.einkDisplay.bwCalls==1);
 + display.supported=false;assert(!display.displayWindow(5,10,20,20));display.supported=true;
 + assert(!display.displayWindow(799,10,20,20));assert(!display.displayWindow(5,479,20,20));assert(!display.displayWindow(0,0,0,20));assert(display.einkDisplay.bwCalls==1&&display.masks==2);
++}
+diff --git a/src/MappedInputManager.h b/src/MappedInputManager.h
+index 702daa224347c77cdad88828267c90d947d713cb..4d43ec7c75692faf5f81448651e5d7fc99f41d46 100644
+--- a/src/MappedInputManager.h
++++ b/src/MappedInputManager.h
+@@ -19,6 +19,8 @@ class MappedInputManager {
+   using EdgeSlide = ::EdgeSlide::Direction;
+   struct EdgeSlideProgress {
+     EdgeSlide direction = EdgeSlide::None;
++    EdgeSlide side = EdgeSlide::None;
++    int axisSize = 0;
+     int distance = 0;
+     bool finished = false;
+     bool leftEdgeBand = false;
+@@ -296,6 +298,7 @@ class MappedInputManager {
+   int edgeSlideLastX = 0;
+   int edgeSlideLastY = 0;
+   bool edgeSlideQualified = false;
++  bool edgeSlideContactSeen = false;
+ #endif
+   mutable ReleaseSuppression releaseSuppression;
+   mutable uint8_t suppressedFrontReleases = 0;
+diff --git a/test/edge_slide/CMakeLists.txt b/test/edge_slide/CMakeLists.txt
+index 9b2f937805e1ff10ada0af47c56a7e551195299a..7d43061539b94fc96a6a44d20a4534af846fc7a7 100644
+--- a/test/edge_slide/CMakeLists.txt
++++ b/test/edge_slide/CMakeLists.txt
+@@ -1,3 +1,14 @@
+ add_executable(EdgeSlideTest EdgeSlideTest.cpp)
+ target_link_libraries(EdgeSlideTest PRIVATE crosspoint_test_common GTest::gtest_main)
+ gtest_discover_tests(EdgeSlideTest)
++
++find_package(Python3 COMPONENTS Interpreter REQUIRED)
++set(LIVE_LIGHT ${CMAKE_CURRENT_BINARY_DIR}/LiveLight.inc ${CMAKE_CURRENT_BINARY_DIR}/LiveLightState.inc)
++add_custom_command(OUTPUT ${LIVE_LIGHT}
++ COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractLiveLight.py ${REPO_ROOT} ${CMAKE_CURRENT_BINARY_DIR}
++ DEPENDS ExtractLiveLight.py ${REPO_ROOT}/src/activities/ActivityManager.cpp ${REPO_ROOT}/src/activities/ActivityManager.h ${REPO_ROOT}/src/MappedInputManager.cpp)
++add_executable(live_light_test LiveLightTest.cpp ${LIVE_LIGHT})
++target_include_directories(live_light_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${REPO_ROOT})
++target_compile_features(live_light_test PRIVATE cxx_std_20)
++target_compile_options(live_light_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
++add_test(NAME live_light COMMAND live_light_test)
+diff --git a/test/edge_slide/ExtractLiveLight.py b/test/edge_slide/ExtractLiveLight.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..047a04ffdfceb3294e6b042bb1e6522a70e93c21
+--- /dev/null
++++ b/test/edge_slide/ExtractLiveLight.py
+@@ -0,0 +1,11 @@
++from pathlib import Path
++import sys
++root,out=map(Path,sys.argv[1:])
++s=(root/'src/activities/ActivityManager.h').read_text();a=s.index('struct LiveLightSwipeState {');b=s.index('\n};',a)+3
++(out/'LiveLightState.inc').write_text(s[a:b])
++def method(s,signature):
++ a=s.index(signature);return s[a:s.index('\n}',a)+2]
++s=(root/'src/activities/ActivityManager.cpp').read_text()
++text='\n'.join(method(s,k) for k in ['bool isLightSwipeAction(', 'void finishLiveLightSwipe(', 'void updateLiveLightSwipe(', 'bool applyEdgeSlideAction('])
++s=(root/'src/MappedInputManager.cpp').read_text();text=method(s,'bool MappedInputManager::getEdgeSlideProgress(')+'\n'+text
++(out/'LiveLight.inc').write_text(text)
+diff --git a/test/edge_slide/LiveLightTest.cpp b/test/edge_slide/LiveLightTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..efd9bbde09469aa9e5f72ee3b1ad7c598ea054a8
+--- /dev/null
++++ b/test/edge_slide/LiveLightTest.cpp
+@@ -0,0 +1,37 @@
++#include <algorithm>
++#include <cassert>
++#include <cstdint>
++#include <cstdlib>
++#include <vector>
++#include "src/util/EdgeSlide.h"
++#include "src/util/SwipeAdjustment.h"
++struct Activity {int changes=0;void onExternalFrontlightChange(){++changes;}};
++#include "LiveLightState.inc"
++struct CrossPointSettings {enum {TWO_FINGER_SWIPE_NOT_SET=0,TWO_FINGER_SWIPE_INCREASE_BRIGHTNESS=1,TWO_FINGER_SWIPE_DECREASE_BRIGHTNESS=2,TWO_FINGER_SWIPE_INCREASE_WARMTH=3,TWO_FINGER_SWIPE_DECREASE_WARMTH=4};};
++struct {uint8_t leftEdgeUp=1,leftEdgeDown=2,rightEdgeUp=3,rightEdgeDown=4,frontlightBrightness=63,frontlightWarmth=77,frontlightOn=1;} settings;
++#define SETTINGS settings
++struct Lamp {uint8_t level=63,warm=77;bool on=true;std::vector<int> emitted;bool isOn()const{return on;}uint8_t brightness()const{return level;}uint8_t warmth()const{return warm;}void setBrightness(uint8_t v){level=v;if(on)emitted.push_back(v);}void setWarmth(uint8_t v){warm=v;}void setOn(bool v){on=v;if(v)emitted.push_back(level);}} lamp;
++#define Frontlight lamp
++struct ActivityManager {int saves=0,updates=0;void persistGlobalSettings(){++saves;}void requestUpdate(){++updates;}};
++struct Renderer {struct Insets{int top=0,right=0,bottom=0,left=0;} border;const Insets&getLightLeakInsets()const{return border;}int getScreenWidth()const{return 480-border.left-border.right;}int getScreenHeight()const{return 800-border.top-border.bottom;}};
++struct MappedInputManager {using EdgeSlide=::EdgeSlide::Direction;struct EdgeSlideProgress{EdgeSlide direction=EdgeSlide::None,side=EdgeSlide::None;int axisSize=0,distance=0;bool finished=false,leftEdgeBand=false;};
++ Renderer renderer;bool down=false,held=false,released=false;int px=10,py=600;bool suppressed=false;
++ EdgeSlide edgeSlideSide=EdgeSlide::None;int edgeSlideStartX=0,edgeSlideStartY=0,edgeSlideLastX=0,edgeSlideLastY=0;bool edgeSlideQualified=false,edgeSlideContactSeen=false;
++ bool touchInputEnabled()const{return true;}bool wasScreenTouchDown(int&x,int&y)const{if(!down)return false;x=px-renderer.border.left;y=py-renderer.border.top;return true;}
++ bool isScreenTouchHeld(int&x,int&y)const{if(!held)return false;x=px-renderer.border.left;y=py-renderer.border.top;return true;}
++ bool wasScreenTouchReleased()const{return released;}bool decodeSwipe(int&,int&,int&,int&)const{return false;}
++ void suppressCurrentTouchContact(){suppressed=true;}const Renderer&getRenderer()const{return renderer;}bool getEdgeSlideProgress(EdgeSlideProgress&);
++};
++struct {bool supportsMultiTouch()const{return true;}struct Snapshot{int reportedCount=1;};Snapshot getTouchSnapshot()const{return {};}} gpio;
++bool applyConfiguredSwipeAction(Activity& activity,ActivityManager&,uint8_t action,int amount=5,bool=false){bool brightness=action<=2;bool increase=action==1||action==3;const int current=brightness?lamp.level:lamp.warm;int target=std::clamp(current+(increase?amount:-amount),0,100);if(brightness){lamp.setBrightness(target);settings.frontlightBrightness=target;}else{lamp.setWarmth(target);settings.frontlightWarmth=target;}lamp.setOn(true);settings.frontlightOn=1;activity.onExternalFrontlightChange();return true;}
++#include "LiveLight.inc"
++struct Fixture {Activity activity;ActivityManager manager;MappedInputManager input;LiveLightSwipeState state;
++ Fixture(){lamp=Lamp{};}bool tick(int x,int y,bool down=false,bool held=true,bool released=false){input.px=x;input.py=y;input.down=down;input.held=held;input.released=released;return applyEdgeSlideAction(activity,input,manager,state);}};
++int main(){for(bool right:{false,true})for(bool up:{false,true}){Fixture f;int x=right?470:10;assert(!f.tick(x,400,true));assert(f.state.tracking&&!f.state.active&&f.manager.saves==0);int sign=up?-1:1;assert(f.tick(x,400+sign*60));assert((right?lamp.warm:lamp.level)==(right?77:63)+(up?1:-1));f.tick(x,400+sign*68);assert((right?lamp.warm:lamp.level)==(right?77:63)+(up?2:-2));f.tick(x,400+sign*68,false,false,true);assert(f.manager.saves==1);}
++ {Fixture f;assert(!f.tick(10,600,true));assert(!f.tick(10,593));assert(f.tick(10,588));assert(lamp.level==63&&f.manager.saves==0);}
++ {Fixture f;lamp.on=false;assert(!f.tick(10,600,true));f.tick(10,540);assert(lamp.on&&lamp.level==1);f.input.renderer.border={12,8,6,8};f.tick(10,532);assert(lamp.level==2);assert(*std::max_element(lamp.emitted.begin(),lamp.emitted.end())==2);f.tick(10,600);assert(!lamp.on&&lamp.level==63);f.tick(10,600,false,false,true);assert(f.manager.saves==0);}
++ {Fixture f;lamp.on=false;f.tick(10,400,true);f.tick(10,460);assert(!lamp.on&&lamp.level==63);f.tick(10,460,false,false,true);assert(f.manager.saves==0);}
++ {Fixture f;assert(!f.tick(470,600));assert(f.state.tracking);f.tick(470,540);assert(lamp.warm==78);f.tick(470,532);assert(lamp.warm==79);f.tick(470,532,false,false,true);assert(f.manager.saves==1);}
++ {Fixture f;assert(!f.tick(200,600));assert(!f.tick(10,500));assert(!f.tick(10,440));assert(lamp.level==63&&f.manager.saves==0);f.tick(10,440,false,false,true);assert(!f.tick(10,600,true));f.tick(10,540);assert(lamp.level==64);}
++ {Fixture f;f.tick(10,600,true);for(int y=540;y>=300;y-=8){if(y<500)f.input.renderer.border={16,16,16,16};f.tick(10,y);assert(lamp.level==std::min(100,63+SwipeAdjustment::amount(600-y,800)));}f.tick(10,300,false,false,true);assert(f.manager.saves==1);}
 +}
