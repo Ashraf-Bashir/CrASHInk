@@ -5,13 +5,13 @@ Use a local Wi-Fi connection to install signed firmware on the Xteink X4 Pro. Th
 ## First-time setup
 
 1. Install the regular X4 Pro firmware `.bin` using **SD Card Firmware Update**. This installs the receiver and the public key it uses to verify future updates.
-2. Install the CrASHInk Updater APK. Tap **Allow Downloads access** once so the app can read firmware downloaded by the browser.
+2. Install the CrASHInk Updater APK. The app automatically asks for file access if it is missing, so it can read firmware downloaded by the browser. Grant it once; later launches skip this step.
 3. Save a signed `crASHInk-*-wifi-x4pro.bin` in Android Downloads.
 
 ## Update
 
 1. On the reader, open **Settings → System → Receive updates**. The reader connects to saved Wi-Fi and displays its IP. With no saved network, select Wi-Fi the first time.
-2. On Android, enter the displayed IP and tap **Update**. The app remembers successful addresses and selects the most recently downloaded signed Wi-Fi build. Android shows transfer progress and an estimate.
+2. On Android, tap the IP field to see saved addresses, or type an address manually. Suggestions filter as you type, including partial IP matches. Tap the single **Update** button. The app remembers successful addresses and selects the most recently downloaded signed Wi-Fi build. The dark interface shows transfer progress and an estimate. If file access was revoked, Update requests it again and continues after it is granted.
 3. Once the reader verifies the signature, digest and firmware image, it turns Wi-Fi off and installs. The reader shows flash progress and restarts on success. The phone's receipt acknowledges transfer and validation.
 
 The receiving session expires after five minutes. The raw SD image and signed Wi-Fi image are two versions of the same firmware. Use the raw image for SD installation and the signed image for Android.
