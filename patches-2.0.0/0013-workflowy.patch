@@ -1,12 +1,12 @@
 diff --git a/CHANGELOG.md b/CHANGELOG.md
-index 17b6e222a389375c7b1c73b639dd647ab32d52c4..d80b614e0c5497c93993816cc7d3f720f0d08494 100644
+index efcd1ea..f11161b 100644
 --- a/CHANGELOG.md
 +++ b/CHANGELOG.md
 @@ -7,6 +7,7 @@
  - Look up single words automatically without obsolete action choices, tolerate touch gaps and allow highlight drags to page in both directions.
  - Restore two-way Readest position handling for missing/corrupt local records and legacy timestamps; clear stale native locations on upload, verify the saved position and report position failures separately from highlight success.
  - Center reader text within the visible area after calibrated bezel insets and light-leak masks, with equal visible gutters and matching reflow/touch geometry. Route visible lamp taps globally, update only the lamp rectangle when possible and use a fast redraw when restoring or removing light-leak borders. Group light-leak shadows and four-edge display margins separately in Display. Apply margins inside the shadows across all apps only while the frontlight emits light; restore the paired Reader margin controls. Show the crossed-out light icon at zero brightness and restore the lit icon above zero, including live slider and swipe adjustments. Keep display margins fully additive after shadows instead of letting screen calibration absorb them. Clip glyph overhang and pixel writes to the content viewport so they cannot consume the reserved white display margins.
-+- Move quote-sharing JSON to PSRAM, defer TLS under low internal RAM and release job payloads before network-worker completion. Reconnect enabled-but-disconnected Wi-Fi, allow 20 seconds per saved network and expose transport failure details. Fit Day and Week calendars to their earliest and latest events automatically while preserving manual pan/zoom. Keep outgoing quote payloads in PSRAM and use the standard 8 KiB network-worker stack to preserve lookup headroom. Allocate quote-sharing TLS buffers in PSRAM through a boot-installed task-scoped allocator, preserving live fonts and the SDK allocation policy for other clients. Display complete share failures in the reusable scrollable Workflowy error screen, including transport, certificate and internal-RAM diagnostics. Offer manual Wi-Fi selection and retry retained quotes after connecting. Remove the duplicate Calendar action from the task toolbar; use the dedicated app icon. Permit normal post-Wi-Fi heap shapes, retry queued quotes using the canonical Reading Gems destination and show delivery failures without blocking reading.
++- Move quote-sharing JSON to PSRAM, defer TLS under low internal RAM and release job payloads before network-worker completion. Reconnect enabled-but-disconnected Wi-Fi, allow 20 seconds per saved network and expose transport failure details. Fit Day and Week calendars to their earliest and latest events automatically while preserving manual pan/zoom. Keep outgoing quote payloads in PSRAM and use the standard 8 KiB network-worker stack to preserve lookup headroom. Allocate quote-sharing TLS buffers in PSRAM through a boot-installed task-scoped allocator, preserving live fonts and the SDK allocation policy for other clients. Display complete share failures in the reusable scrollable Workflowy error screen, including transport, certificate and internal-RAM diagnostics. Offer manual Wi-Fi selection and retry retained quotes after connecting. Remove the duplicate Calendar action from the task toolbar; use the dedicated app icon. Permit normal post-Wi-Fi heap shapes, retry queued quotes using the canonical Reading Gems destination and show delivery failures without blocking reading. Sort scheduled tasks in place without duplicate outlines or task-text caches; release planning buffers before network work and keep Workflowy TLS allocations in PSRAM where available.
 
  - Keep Settings lists and Font Options clear of the shared bottom app ribbon, including calibrated edges.
  - Group Readest account controls and auto-sync together under Readest in System settings. Make the visible Readest status icon open those controls outside the reader while preserving reader sync taps.
@@ -1354,12 +1354,13 @@ index 5b5d66915b5537349972a4d0ec72d9c899ab1d03..721f50d7cc29473d7c64eaef382d64c3
    bool readerMode_ = false;
 diff --git a/src/activities/workflowy/WorkflowyDailyActivity.cpp b/src/activities/workflowy/WorkflowyDailyActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..3527fc1356456fbffd45502977593ba2370ce23d
+index 0000000..15765b4
 --- /dev/null
 +++ b/src/activities/workflowy/WorkflowyDailyActivity.cpp
-@@ -0,0 +1,5204 @@
+@@ -0,0 +1,5213 @@
 +#include "WorkflowyDailyActivity.h"
 +#include "WorkflowyErrorDetails.h"
++#include "network/ShareTlsMemory.h"
 +
 +#include <ArduinoJson.h>
 +#include <FreeInkUIGfxRenderer.h>
@@ -1958,9 +1959,11 @@ index 0000000000000000000000000000000000000000..3527fc1356456fbffd45502977593ba2
 +  Storage.rmdir(SESSION_CACHE);
 +}
 +
-+void WorkflowyDailyActivity::cacheChildren(const std::string& parent, const std::vector<Node>& children) {
-+  if (parent.empty() || parent.size() > 80 || parent.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") != std::string::npos || children.size() > MAX_ROWS) return;
-+  for (const auto& node : children) if (node.id.empty() || node.id.size() > 80 || node.title.size() > 8192 || node.textStyles.size() > 8192) return;
++void WorkflowyDailyActivity::cacheChildren(const std::string& parent, const std::vector<Node>& children, unsigned selectedDepth) {
++  if (parent.empty() || parent.size() > 80 || parent.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") != std::string::npos) return;
++  const auto included = [selectedDepth](const Node& node) { return selectedDepth == ~0u || node.depth == selectedDepth; };
++  if (static_cast<size_t>(std::count_if(children.begin(), children.end(), included)) > MAX_ROWS) return;
++  for (const auto& node : children) if (included(node) && (node.id.empty() || node.id.size() > 80 || node.title.size() > 8192 || node.textStyles.size() > 8192)) return;
 +  Storage.mkdir("/.crashink");
 +  Storage.mkdir(SESSION_CACHE);
 +  const auto path = std::string(SESSION_CACHE) + "/" + parent;
@@ -1986,9 +1989,10 @@ index 0000000000000000000000000000000000000000..3527fc1356456fbffd45502977593ba2
 +  if (!file) return;
 +  const auto write = [&](const void* data, size_t bytes) { return file.write(reinterpret_cast<const uint8_t*>(data), bytes) == bytes; };
 +  const uint32_t header[] = {0x57464333, static_cast<uint32_t>(millis())};
-+  const uint16_t count = children.size();
++  const uint16_t count = std::count_if(children.begin(), children.end(), included);
 +  bool ok = write(header, sizeof(header)) && write(&count, sizeof(count));
 +  for (const auto& node : children) {
++    if (!included(node)) continue;
 +    if (!ok) break;
 +    const uint8_t idLength = node.id.size(); const uint16_t titleLength = node.title.size();
 +    const uint16_t stylesLength = node.textStyles.size();
@@ -2636,6 +2640,7 @@ index 0000000000000000000000000000000000000000..3527fc1356456fbffd45502977593ba2
 +    return ESP_OK;
 +  };
 +
++  workflowy::tlsmemory::Scope tlsMemory;
 +  auto client = esp_http_client_init(&config);
 +  if (!client) {
 +    if (transport) *transport = ESP_ERR_NO_MEM;
@@ -3615,7 +3620,25 @@ index 0000000000000000000000000000000000000000..3527fc1356456fbffd45502977593ba2
 +  const auto parent = zoomId.empty() ? date : zoomId;
 +  const unsigned depth = zoomId.empty() ? 0 : 1;
 +  std::vector<std::pair<int, std::string>> timed;
-+  timed.reserve(rows.size());
++  // Reserve only actual scheduled siblings, not all loaded descendants.
++  const auto timedCount = std::count_if(rows.begin(), rows.end(), [&](const Node& node) {
++    return node.depth == depth && node.id != zoomId && !node.divider && !node.done &&
++           !itemPending(node.id) && workflowy::leadingTaskTimeRange(node.title).has_value();
++  });
++  // std::vector/string allocation cannot throw safely in the embedded build.
++  // Budget ranks, string views, ID records (IDs are bounded at 80 bytes), and
++  // retain 24 KiB of internal headroom for the UI and worker task stack.
++  const size_t planBytes = rows.size() * (sizeof(std::string_view) + sizeof(int)) +
++                          timedCount * (sizeof(std::pair<int, std::string>) + 81u) + 4096u;
++  const size_t largestPlan = std::max(rows.size() * sizeof(std::string_view),
++                                    timedCount * sizeof(std::pair<int, std::string>));
++  const auto heap = byteHeapSnapshot(MemoryPool::Internal);
++  if (heap.free < planBytes + 24u * 1024u || heap.largest < largestPlan) {
++    recordServerError(-5, ESP_ERR_NO_MEM, "Not enough internal RAM to prepare sorting safely", credential);
++    showMessage(tr(STR_WORKFLOWY_SEND_FAILED));
++    return;
++  }
++  timed.reserve(timedCount);
 +  std::vector<std::string_view> current;
 +  current.reserve(rows.size());
 +  std::string divider;
@@ -3634,22 +3657,24 @@ index 0000000000000000000000000000000000000000..3527fc1356456fbffd45502977593ba2
 +    if (!automatic) showMessage(tr(STR_WORKFLOWY_EMPTY));
 +    return;
 +  }
-+  std::stable_sort(timed.begin(), timed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-+  std::vector<std::string_view> desired;
-+  desired.reserve(current.size());
-+  for (const auto& item : timed) desired.push_back(item.second);
-+  for (const auto& id : current) {
-+    if (id != divider && std::none_of(timed.begin(), timed.end(), [&](const auto& item) { return item.second == id; }))
-+      desired.push_back(id);
++  // Stable insertion sort avoids stable_sort's temporary heap buffer.
++  for (auto it = timed.begin(); it != timed.end(); ++it) {
++    auto position = std::upper_bound(timed.begin(), it, it->first,
++                                    [](int time, const auto& item) { return time < item.first; });
++    std::rotate(position, it, it + 1);
 +  }
-+  if (desired == current && divider.empty()) return;
-+  std::vector<int> originalRanks;originalRanks.reserve(current.size());
-+  for(const auto id:current){
-+    int rank=-1;
-+    if(id==divider)continue;
-+    for(size_t i=0;i<timed.size();++i)if(timed[i].second==id){rank=i;break;}
-+    originalRanks.push_back(rank);
-+  }
++  size_t moves = 0;
++  {
++    std::vector<int> originalRanks; originalRanks.reserve(current.size());
++    for (const auto id : current) {
++      if (id == divider) continue;
++      const auto item = std::find_if(timed.begin(), timed.end(), [&](const auto& item) { return item.second == id; });
++      originalRanks.push_back(item == timed.end() ? -1 : static_cast<int>(item - timed.begin()));
++    }
++    moves = workflowy::timedPrefixMoves(originalRanks, timed.size());
++  } // Release planning ranks before TLS or completion runs.
++  if (!moves && divider.empty()) return;
++  std::vector<std::string_view>().swap(current);
 +  auto allocation = makeUniqueNoThrow<std::vector<std::pair<int, std::string>>>();
 +  if (!allocation) {
 +    LOG_ERR("WF", "Cannot allocate timed sorting job");
@@ -3659,7 +3684,7 @@ index 0000000000000000000000000000000000000000..3527fc1356456fbffd45502977593ba2
 +  // One immutable list is shared by the worker and pending-row rendering.
 +  // Avoid retaining a second full set of task IDs for large day lists.
 +  std::shared_ptr<const std::vector<std::pair<int, std::string>>> sorting(std::move(allocation));
-+  if (!queueSave({}, {}, false, [this, parent, sorting](const Save& save) {
++  if (!queueSave({}, {}, false, [this, parent, sorting, divider](const Save& save) {
 +        if (save.status < 200 || save.status >= 300) {
 +          timedSectionDirty = false;
 +          return showMessage(tr(STR_WORKFLOWY_SEND_FAILED));
@@ -3668,33 +3693,17 @@ index 0000000000000000000000000000000000000000..3527fc1356456fbffd45502977593ba2
 +        if ((zoomId.empty()?date:zoomId)!=parent) return;
 +        {
 +          RenderLock lock(*this);
-+          auto previous=std::move(rows);std::vector<Node> rebuilt;rebuilt.reserve(previous.size());
-+          const auto take=[&](const std::string& id){
-+            auto it=std::find_if(previous.begin(),previous.end(),[&](const Node& node){return node.id==id;});
-+            if(it==previous.end())return;
-+            const auto level=it->depth;auto end=it+1;while(end!=previous.end() && end->depth>level)++end;
-+            for(;it!=end;++it){rebuilt.push_back(std::move(*it));it->id.clear();}
-+          };
-+          if(!zoomId.empty() && !previous.empty() && previous.front().id==zoomId){
-+            rebuilt.push_back(std::move(previous.front()));previous.front().id.clear();
-+          }
-+          for(const auto& item:*sorting)take(item.second);
-+          for(auto& node:previous)if(!node.id.empty() && !node.scheduledDivider)rebuilt.push_back(std::move(node));
-+          rows=std::move(rebuilt);layoutDirty=true;rootCheckedAt=millis();timedSectionDirty=false;forceNetworkRefresh=false;
++          workflowy::reorderTimedSubtrees(rows, *sorting, zoomId.empty() ? 0u : 1u, zoomId, divider);
++          layoutDirty=true;rootCheckedAt=millis();timedSectionDirty=false;forceNetworkRefresh=false;
 +        }
-+        std::vector<Node> siblings;siblings.reserve(rows.size());
-+        const unsigned depth=zoomId.empty()?0:1;
-+        for(const auto& node:rows)if(node.depth==depth && node.id!=zoomId)siblings.push_back(node);
-+        cacheChildren(parent,siblings);
++        cacheChildren(parent, rows, zoomId.empty() ? 0u : 1u);
 +      }, "POST", StrId::STR_SORT, {},
-+      [parent, divider = std::move(divider), sorting, originalRanks=std::move(originalRanks)](Save& save) mutable {
++      [parent, divider, sorting, moves](Save& save) mutable {
 +        if (!divider.empty()) {
 +          save.status = requestForSave(save, "DELETE", "/" + divider, {}, nullptr, nullptr, 0,
 +                                       nullptr, nullptr, &save.transport, &save.error);
 +          if (save.status < 200 || save.status >= 300) return;
 +        }
-+        const auto count = sorting->size();
-+        const auto moves=workflowy::timedPrefixMoves(originalRanks,count);
 +        if(!moves){save.status=200;return;}
 +        for(size_t i=moves;i>0;--i){
 +          const auto& id=(*sorting)[i-1].second;
@@ -6564,7 +6573,7 @@ index 0000000000000000000000000000000000000000..3527fc1356456fbffd45502977593ba2
 +}
 diff --git a/src/activities/workflowy/WorkflowyDailyActivity.h b/src/activities/workflowy/WorkflowyDailyActivity.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..c05d7215c3f19c337c5b7da10c77f14c9f4397ca
+index 0000000..2d37104
 --- /dev/null
 +++ b/src/activities/workflowy/WorkflowyDailyActivity.h
 @@ -0,0 +1,353 @@
@@ -6904,7 +6913,7 @@ index 0000000000000000000000000000000000000000..c05d7215c3f19c337c5b7da10c77f14c
 +                           std::vector<Node>& result, const std::atomic<bool>* cancel = nullptr,
 +                           int* transport = nullptr, const uint32_t* saveQueuedAt = nullptr, std::string* serverError = nullptr);
 +  static void clearSessionCache();
-+  static void cacheChildren(const std::string& parent, const std::vector<Node>& children);
++  static void cacheChildren(const std::string& parent, const std::vector<Node>& children, unsigned selectedDepth = ~0u);
 +  static bool cachedChildren(const std::string& parent, unsigned depth, std::vector<Node>& children, uint32_t& at);
 +  bool forceNetworkRefresh = false;
 +  void loadDay();
@@ -7163,10 +7172,10 @@ index 0000000000000000000000000000000000000000..be85ab98da0c693c07c446bd60bc8bcc
 +inline constexpr freeink::Icon workflowyActionAddIcon{24,24,12,workflowyActionAddBits};
 diff --git a/src/workflowy/WorkflowyOutlineLayout.h b/src/workflowy/WorkflowyOutlineLayout.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..b5be087d9905231696703225174bbe30d0441938
+index 0000000..b55db8c
 --- /dev/null
 +++ b/src/workflowy/WorkflowyOutlineLayout.h
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,318 @@
 +#pragma once
 +
 +#include <cstddef>
@@ -7431,6 +7440,29 @@ index 0000000000000000000000000000000000000000..b5be087d9905231696703225174bbe30
 +    return offset - compact.size() + compactTaskBodyStart(body, time->finish) - time->begin;
 +  // A tap within abbreviated time opens the corresponding original clock field.
 +  return time->begin;
++}
++
++// Preserve each node's descendants while moving sibling blocks in place.
++// std::rotate moves strings; it never duplicates task titles or allocates a second outline.
++template<class Node, class Order>
++void reorderTimedSubtrees(std::vector<Node>& rows, const Order& order, unsigned depth,
++                          const std::string& root, const std::string& divider) {
++  if (!divider.empty()) {
++    const auto found = std::find_if(rows.begin(), rows.end(), [&](const Node& n) { return n.id == divider; });
++    if (found != rows.end()) rows.erase(found);
++  }
++  size_t insert = !root.empty() && !rows.empty() && rows.front().id == root ? 1 : 0;
++  for (const auto& item : order) {
++    auto first = std::find_if(rows.begin() + insert, rows.end(), [&](const Node& n) {
++      return n.depth == depth && n.id == item.second;
++    });
++    if (first == rows.end()) continue;
++    auto last = first + 1;
++    while (last != rows.end() && last->depth > depth) ++last;
++    const auto count = static_cast<size_t>(last - first);
++    std::rotate(rows.begin() + insert, first, last);
++    insert += count;
++  }
 +}
 +
 +// Minimum prefix of the scheduled group that needs moving to the top.
@@ -8155,10 +8187,10 @@ index 0000000000000000000000000000000000000000..aa5caf0395dfd88c5733455a6cf88c3c
 +}
 diff --git a/test/workflowy_schedule/CMakeLists.txt b/test/workflowy_schedule/CMakeLists.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..57b5c9c0aaedaf66d69e3c1b2d0650038c49694d
+index 0000000..7cb6d3e
 --- /dev/null
 +++ b/test/workflowy_schedule/CMakeLists.txt
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,33 @@
 +add_executable(workflowy_schedule_test WorkflowyScheduleTest.cpp)
 +target_include_directories(workflowy_schedule_test PRIVATE ${REPO_ROOT}/src/workflowy)
 +target_compile_features(workflowy_schedule_test PRIVATE cxx_std_20)
@@ -8186,6 +8218,12 @@ index 0000000000000000000000000000000000000000..57b5c9c0aaedaf66d69e3c1b2d065003
 +target_compile_features(workflowy_sort_worker_test PRIVATE cxx_std_20)
 +target_compile_options(workflowy_sort_worker_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 +add_test(NAME workflowy_sort_worker COMMAND workflowy_sort_worker_test)
++
++add_executable(workflowy_sort_memory_test SortMemoryTest.cpp)
++target_include_directories(workflowy_sort_memory_test PRIVATE ${REPO_ROOT}/src/workflowy)
++target_compile_features(workflowy_sort_memory_test PRIVATE cxx_std_20)
++target_compile_options(workflowy_sort_memory_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
++add_test(NAME workflowy_sort_memory COMMAND workflowy_sort_memory_test)
 diff --git a/test/workflowy_schedule/WorkflowyScheduleTest.cpp b/test/workflowy_schedule/WorkflowyScheduleTest.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..d7216d01a793bbe0d3e5d95f03d75dac49fdb0b5
@@ -10226,14 +10264,14 @@ index 0000000000000000000000000000000000000000..00c6638beed9205abbcb6c75d10d472b
 +Path(sys.argv[2]).write_text(out)
 diff --git a/test/workflowy_schedule/ExtractSortWorker.py b/test/workflowy_schedule/ExtractSortWorker.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..29edab23e2f6f67e663e2e82bc88a95362ebd882
+index 0000000..5eaa62c
 --- /dev/null
 +++ b/test/workflowy_schedule/ExtractSortWorker.py
 @@ -0,0 +1,4 @@
 +from pathlib import Path
 +import sys
-+s=Path(sys.argv[1]).read_text();a=s.index('      [parent, divider = std::move(divider), sorting, originalRanks=',s.index('void WorkflowyDailyActivity::sortTimedItems('));a=s.index('{',a)+1;b=s.index('      })) return;',a)
-+Path(sys.argv[2]).write_text('void runSort(Save& save, const std::string& parent, std::string divider, const std::vector<std::pair<int,std::string>>* sorting, const std::vector<int>& originalRanks) {\n'+s[a:b]+'}\n')
++s=Path(sys.argv[1]).read_text();a=s.index('      [parent, divider, sorting, moves]',s.index('void WorkflowyDailyActivity::sortTimedItems('));a=s.index('{',a)+1;b=s.index('      })) return;',a)
++Path(sys.argv[2]).write_text('void runSort(Save& save, const std::string& parent, std::string divider, const std::vector<std::pair<int,std::string>>* sorting, const std::vector<int>& originalRanks) {\n const auto moves=workflowy::timedPrefixMoves(originalRanks,sorting->size());\n'+s[a:b]+'}\n')
 diff --git a/test/workflowy_schedule/SortWorkerTest.cpp b/test/workflowy_schedule/SortWorkerTest.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..de540d4d645678a743cd72373c6cb18457bd026f
@@ -10256,4 +10294,39 @@ index 0000000000000000000000000000000000000000..de540d4d645678a743cd72373c6cb184
 + requests.clear();runSort(save,"day","generated-divider",&timed,{0,1,-1});assert(requests.size()==1&&requests[0].first=="DELETE"&&requests[0].second=="/generated-divider");
 + requests.clear();std::vector<std::pair<int,std::string>> empty;runSort(save,"day","",&empty,{-1,-1});assert(requests.empty()&&save.status==200);
 + response=500;runSort(save,"day","generated-divider",&timed,{1,0});assert(requests.size()==1&&requests[0].first=="DELETE"&&save.status==500);
++}
+diff --git a/test/workflowy_schedule/SortMemoryTest.cpp b/test/workflowy_schedule/SortMemoryTest.cpp
+new file mode 100644
+index 0000000..938009e
+--- /dev/null
++++ b/test/workflowy_schedule/SortMemoryTest.cpp
+@@ -0,0 +1,29 @@
++#include "WorkflowyOutlineLayout.h"
++#include <cassert>
++#include <string>
++#include <vector>
++struct Node {
++ std::string id,title;unsigned depth=0;static inline size_t copies=0;
++ Node(std::string i,unsigned d):id(std::move(i)),title(4096,'x'),depth(d){}
++ Node(const Node&n):id(n.id),title(n.title),depth(n.depth){++copies;}
++ Node&operator=(const Node&n){id=n.id;title=n.title;depth=n.depth;++copies;return *this;}
++ Node(Node&&) noexcept=default;Node&operator=(Node&&) noexcept=default;
++};
++int main(){
++ std::vector<Node> rows;rows.reserve(1025);
++ for(unsigned i=0;i<512;++i){rows.emplace_back(std::to_string(i),0);rows.emplace_back("child"+std::to_string(i),1);}
++ std::vector<std::pair<int,std::string>> order;order.reserve(256);
++ for(int i=255;i>=0;--i)order.emplace_back(i,std::to_string(i));
++ auto* storage=rows.data();auto capacity=rows.capacity();Node::copies=0;
++ workflowy::reorderTimedSubtrees(rows,order,0,"","");
++ assert(rows.data()==storage && rows.capacity()==capacity && Node::copies==0 && rows.size()==1024);
++ for(unsigned i=0;i<256;++i){assert(rows[i*2].id==std::to_string(255-i));assert(rows[i*2+1].id=="child"+rows[i*2].id);}
++ assert(rows[512].id=="256");
++ // A zoom root stays first; nested descendants travel with the sibling.
++ rows.clear();rows.emplace_back("root",0);rows.emplace_back("late",1);rows.emplace_back("grandchild",2);
++ rows.emplace_back("divider",1);rows.emplace_back("early",1);rows.emplace_back("plain",1);
++ order={{1,"early"},{2,"late"},{3,"missing"}};Node::copies=0;
++ workflowy::reorderTimedSubtrees(rows,order,1,"root","divider");
++ assert(rows.size()==5 && rows[0].id=="root" && rows[1].id=="early" && rows[2].id=="late" &&
++ rows[3].id=="grandchild" && rows[4].id=="plain" && Node::copies==0);
 +}
