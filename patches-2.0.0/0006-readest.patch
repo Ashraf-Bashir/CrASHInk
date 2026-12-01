@@ -1,5 +1,5 @@
 diff --git a/CHANGELOG.md b/CHANGELOG.md
-index bfc9b6a..e1c3cf1 100644
+index bfc9b6a..330e285 100644
 --- a/CHANGELOG.md
 +++ b/CHANGELOG.md
 @@ -1,3 +1,5 @@
@@ -12,7 +12,7 @@ index bfc9b6a..e1c3cf1 100644
  - Offer a configurable RAM icon and percentage beside the other status icons, with tappable diagnostics and migration of previous visibility preferences. Match neighbouring icon spacing and measure the actual percentage width instead of reserving unused space.
  - Use PSRAM for compressed-dictionary history and admit PSRAM-backed dictionary fonts with 40 KiB of internal headroom while retaining the non-PSRAM safety gate. Keep dictionary glyph caches alive through selection overlays and place compressed-font pixel buffers in PSRAM when available. Restore the requested Arabic dictionary font after network use instead of silently drawing with the Latin reader font.
  - Look up single words automatically without obsolete action choices, tolerate touch gaps and allow highlight drags to page in both directions.
-+- Restore two-way Readest position handling for missing/corrupt local records and legacy timestamps; clear stale native locations on upload, verify the saved position and report position failures separately from highlight success. Add Sync Readest to shared control assignments, including Home long press, side buttons, Power, chords and reader long-press actions.
++- Restore two-way Readest position handling for missing/corrupt local records and legacy timestamps; clear stale native locations on upload, verify the saved position and report position failures separately from highlight success. Add Sync Readest to shared control assignments, including Home long press, side buttons, Power, chords and reader long-press actions. Resolve native EPUB CFI positions exactly in both directions, preserve UTF-16 offsets, verify matching native/XPointer uploads, and reject unresolved timestamp ties instead of reporting false synchronization.
 +
 +- Group Readest account controls and auto-sync together under Readest in System settings. Make the visible Readest status icon open those controls outside the reader while preserving reader sync taps.
 
@@ -151,10 +151,17 @@ index fd30b2a..9332022 100644
  STR_CLIPPINGS_LOAD_FAILED: "Could not load highlights. Reopen the book to retry."
 
 diff --git a/lib/KOReaderSync/ChapterXPathResolver.cpp b/lib/KOReaderSync/ChapterXPathResolver.cpp
-index 8b3e6ad..ceacc54 100644
+index 8b3e6ad..7d3cc9d 100644
 --- a/lib/KOReaderSync/ChapterXPathResolver.cpp
 +++ b/lib/KOReaderSync/ChapterXPathResolver.cpp
-@@ -7,13 +7,19 @@
+@@ -1,19 +1,26 @@
+ #include "ChapterXPathResolver.h"
+
+ #include <Logging.h>
++#include "../Memory/Memory.h"
+ #include <Print.h>
+ #include <Utf8.h>
+ #include <XmlParserUtils.h>
  #include <expat.h>
 
  #include <algorithm>
@@ -174,7 +181,7 @@ index 8b3e6ad..ceacc54 100644
  namespace {
  std::string stripPrefix(const XML_Char* name) {
    if (!name) {
-@@ -718,3 +724,1212 @@ std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::share
+@@ -718,3 +725,1350 @@ std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::share
    }
    return xpath;
  }
@@ -455,6 +462,120 @@ index 8b3e6ad..ceacc54 100644
 +
 +  XML_Parser parser = nullptr;
 +  bool parseOk = true;
++};
++
++// A streaming bridge between Foliate/Readest CFI's DOM UTF-16 offsets and
++// CrossInk's visible-codepoint offsets. No chapter DOM or text copy is retained.
++class CfiPositionStream final : public ExpatTextStream {
++ public:
++  static constexpr size_t Limit = 48;
++  struct Target { uint32_t steps[Limit]{}; size_t count = 0; uint32_t offset = 0; int spine = -1; };
++  struct Frame { uint32_t elements = 0, units = 0, step = 0; bool matches = false, body = false, hidden = false, selected = false; };
++  Target target;
++  Frame frames[Limit]{};
++  size_t depth = 0;
++  uint32_t visible = 0, requested = 0, located = 0;
++  bool reverse = false, found = false, failed = false, endpoint = false;
++  uint32_t endpointOffset = 0;
++  std::string cfi;
++
++  static bool number(std::string_view s, size_t& at, uint32_t& n) {
++    const size_t start = at; n = 0;
++    while (at < s.size() && s[at] >= '0' && s[at] <= '9') {
++      if (n > (UINT32_MAX - 9) / 10) return false;
++      n = n * 10 + s[at++] - '0';
++    }
++    return at > start;
++  }
++  static bool assertion(std::string_view s, size_t& at) {
++    if (at >= s.size() || s[at] != '[') return true;
++    ++at;
++    while (at < s.size()) {
++      const char c = s[at++];
++      if (c == '^') { if (at == s.size()) return false; ++at; }
++      else if (c == ']') return true;
++    }
++    return false;
++  }
++  bool parse(std::string_view s) {
++    if (s.size() > 4096 || s.substr(0, 8) != "epubcfi(" || s.back() != ')') return false;
++    size_t at = 8; uint32_t step = 0;
++    // The package path is /6/<even itemref>. Assertions may contain escaped '!'.
++    if (s.substr(at, 3) != "/6/") return false;
++    at += 3;
++    if (!number(s, at, step) || step < 2 || step > 131072 || (step & 1) || !assertion(s, at)) return false;
++    target.spine = static_cast<int>(step / 2 - 1);
++    if (at >= s.size() || s[at++] != '!') return false;
++    while (at < s.size() && s[at] == '/') {
++      ++at;
++      if (target.count == Limit || !number(s, at, step) || step == 0 || step > 131072 || !assertion(s, at)) return false;
++      target.steps[target.count++] = step;
++      if (step & 1) break;
++    }
++    if (!target.count) return false;
++    const bool text = target.steps[target.count - 1] & 1;
++    if (text) {
++      if (at >= s.size() || s[at++] != ':' || !number(s, at, target.offset) || !assertion(s, at)) return false;
++    }
++    // Side bias does not change the character anchor. Other extensions are
++    // deliberately rejected rather than silently accepting a different point.
++    if (s.substr(at, 4) == ";s=a" || s.substr(at, 4) == ";s=b") at += 4;
++    return at + 1 == s.size() && s[at] == ')';
++  }
++
++ protected:
++  void onStartElement(const std::string& name) override {
++    if (depth == Limit) { failed = true; stop(); return; }
++    Frame frame;
++    if (depth == 0) {
++      if (name != "html") { failed = true; stop(); return; }
++      frame.matches = true;
++    } else {
++      auto& parent = frames[depth - 1];
++      frame.step = ++parent.elements * 2; parent.units = 0;
++      // HTML DOM parsers insert a missing head; body remains CFI step /4.
++      if (depth == 1 && name == "body") frame.step = 4;
++      frame.matches = parent.matches && depth <= target.count && target.steps[depth - 1] == frame.step;
++      frame.body = parent.body || name == "body";
++      frame.hidden = parent.hidden || isNonVisibleTextTag(name);
++      frame.selected = parent.selected || (!reverse && frame.matches && depth == target.count && !(target.steps[target.count - 1] & 1));
++    }
++    frames[depth++] = frame;
++  }
++  void onEndElement(const std::string&) override {
++    if (endpoint) { located = endpointOffset > 0 ? endpointOffset - 1 : 0; found = true; stop(); return; }
++    if (!depth) { failed = true; return; }
++    --depth;
++  }
++  void onCharacterData(const XML_Char* data, int len) override {
++    if (!depth || found || failed) return;
++    auto& frame = frames[depth - 1];
++    const bool eligible = frame.body && !frame.hidden;
++    const bool targetText = !reverse && frame.matches && target.count == depth &&
++                            target.steps[depth - 1] == frame.elements * 2 + 1;
++    for (int at = 0; at < len;) {
++      const unsigned char first = data[at];
++      const int size = first < 0x80 ? 1 : first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4;
++      if (at + size > len) { failed = true; stop(); return; }
++      const uint32_t units = size == 4 ? 2 : 1;
++      if (eligible && !textHidden() && ((reverse && visible == requested) ||
++          (!reverse && (frame.selected || (targetText && frame.units == target.offset))))) {
++        located = visible; found = true;
++        if (reverse) {
++          cfi = "epubcfi(/6/" + std::to_string((target.spine + 1) * 2) + "!";
++          for (size_t i = 1; i < depth; ++i) cfi += "/" + std::to_string(frames[i].step);
++          cfi += "/" + std::to_string(frame.elements * 2 + 1) + ":" + std::to_string(frame.units) + ")";
++        }
++        stop(); return;
++      }
++      // A CFI offset inside a UTF-16 surrogate pair is not a valid character boundary.
++      if (targetText && target.offset > frame.units && target.offset < frame.units + units) { failed = true; stop(); return; }
++      if (eligible) ++visible;
++      frame.units += units;
++      at += size;
++    }
++    if (eligible && targetText && frame.units == target.offset) { endpoint = true; endpointOffset = visible; }
++  }
 +};
 +
 +// Pass 1: find every occurrence of the clipping text, counted in "match
@@ -1387,8 +1508,32 @@ index 8b3e6ad..ceacc54 100644
 +  }
 +  return found == 1;
 +}
++
++std::string ChapterXPathResolver::findXPathForCfi(const std::shared_ptr<Epub>& epub, const std::string& cfi, uint32_t* visibleOffset, int* spineIndex) {
++  // The bounded parser/path state is about 1.5 KiB; keep it off the network task stack.
++  auto stream = makeUniqueNoThrow<CfiPositionStream>();
++  if (!stream || !epub || !stream->parse(cfi) || stream->target.spine >= epub->getSpineItemsCount()) return "";
++  const int spine = stream->target.spine;
++  if (!epub->readItemContentsToStream(epub->getSpineItem(spine).href, *stream, 1024) ||
++      !stream->finish() || stream->failed || !stream->found) return "";
++  const uint32_t offset = stream->located;
++  if (visibleOffset) *visibleOffset = offset;
++  if (spineIndex) *spineIndex = spine;
++  stream.reset();
++  return findXPathForVisibleTextOffset(epub, spine, offset);
++}
++
++std::string ChapterXPathResolver::findCfiForVisibleTextOffset(const std::shared_ptr<Epub>& epub, int spine, uint32_t offset) {
++  if (!epub || spine < 0 || spine >= epub->getSpineItemsCount()) return "";
++  auto stream = makeUniqueNoThrow<CfiPositionStream>();
++  if (!stream) return "";
++  stream->reverse = true; stream->target.spine = spine; stream->requested = offset;
++  if (!epub->readItemContentsToStream(epub->getSpineItem(spine).href, *stream, 1024) ||
++      !stream->finish() || stream->failed || !stream->found) return "";
++  return std::move(stream->cfi);
++}
 diff --git a/lib/KOReaderSync/ChapterXPathResolver.h b/lib/KOReaderSync/ChapterXPathResolver.h
-index fa27053..24ebdfb 100644
+index fa27053..8443f2e 100644
 --- a/lib/KOReaderSync/ChapterXPathResolver.h
 +++ b/lib/KOReaderSync/ChapterXPathResolver.h
 @@ -6,6 +6,20 @@
@@ -1412,7 +1557,18 @@ index fa27053..24ebdfb 100644
  class ChapterXPathResolver {
   public:
    /**
-@@ -46,4 +60,58 @@ class ChapterXPathResolver {
+@@ -16,6 +30,10 @@ class ChapterXPathResolver {
+    *
+    * An empty string means parsing failed or the paragraph index was not found.
+    */
++  // Same-file EPUB CFI (Readest/Foliate) bridges, with bounded streaming memory.
++  static std::string findXPathForCfi(const std::shared_ptr<Epub>& epub, const std::string& cfi, uint32_t* visibleOffset = nullptr, int* spineIndex = nullptr);
++  static std::string findCfiForVisibleTextOffset(const std::shared_ptr<Epub>& epub, int spineIndex, uint32_t offset);
++
+   static std::string findXPathForParagraph(const std::shared_ptr<Epub>& epub, int spineIndex, uint16_t paragraphIndex);
+
+   /**
+@@ -46,4 +64,58 @@ class ChapterXPathResolver {
    // text nodes. With no following text, return empty (or the split-book fallback).
    static std::string findXPathForVisibleTextOffset(const std::shared_ptr<Epub>& epub, int spineIndex,
                                                     uint32_t visibleTextOffset, uint8_t minimumPathDepth = 0);
@@ -1472,10 +1628,67 @@ index fa27053..24ebdfb 100644
 +                                    float positionHint, XPathTextRange& out);
  };
 diff --git a/lib/KOReaderSync/ProgressMapper.cpp b/lib/KOReaderSync/ProgressMapper.cpp
-index 617665c..5a60b06 100644
+index 617665c..37600c5 100644
 --- a/lib/KOReaderSync/ProgressMapper.cpp
 +++ b/lib/KOReaderSync/ProgressMapper.cpp
-@@ -1007,3 +1007,16 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
+@@ -336,6 +336,7 @@ class ParagraphStreamer final : public Print {
+       false;  // true while inside a quoted attribute value (prevents '/' from being treated as self-close)
+   char attrQuoteChar = 0;
+   uint8_t nonVisibleDepth = 0;
++  bool insideBody = false;
+
+   bool isNonVisibleTag() const {
+     return strcasecmp(tagName, "head") == 0 || strcasecmp(tagName, "style") == 0 ||
+@@ -522,6 +523,8 @@ class ParagraphStreamer final : public Print {
+   }
+
+   void onOpenTag() {
++    if (tagName[0] == '!' || tagName[0] == '?') return;
++    if (strcasecmp(tagName, "body") == 0) insideBody = true;
+     htmlDepth++;
+
+     if (nonVisibleDepth > 0 || isNonVisibleTag()) {
+@@ -575,6 +578,8 @@ class ParagraphStreamer final : public Print {
+   }
+
+   void onCloseTag() {
++    if (tagName[0] == '!' || tagName[0] == '?') return;
++    if (strcasecmp(tagName, "body") == 0) insideBody = false;
+     if (nonVisibleDepth > 0) {
+       nonVisibleDepth--;
+       if (htmlDepth > 0) htmlDepth--;
+@@ -739,7 +744,7 @@ class ParagraphStreamer final : public Print {
+       tagState = TAG_IDLE;
+     } else if (globalInTag) {
+       processByteInTag(c);
+-    } else if (nonVisibleDepth > 0) {
++    } else if (nonVisibleDepth > 0 || !insideBody) {
+       // Ignore head/style/script/title text. KOReader XPaths are body-relative, and CSS text
+       // should not contribute to intra-spine progress.
+     } else {
+@@ -948,8 +953,8 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
+     if (s.found()) {
+       intra = s.progress();
+       resolvedIntra = true;
+-      if (s.getTargetVisChars() > 0 && s.getTargetVisChars() <= UINT32_MAX) {
+-        result.visibleTextOffset = static_cast<uint32_t>(s.getTargetVisChars() - 1);
++      if (s.getTargetVisChars() <= UINT32_MAX) {
++        result.visibleTextOffset = static_cast<uint32_t>(s.getTargetVisChars());
+         result.hasVisibleTextOffset = true;
+       }
+       const int pAtMatch = s.getParagraphAtMatch();
+@@ -983,8 +988,8 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
+     if (s.found()) {
+       intra = s.progress();
+       resolvedIntra = true;
+-      if (s.getTargetVisChars() > 0 && s.getTargetVisChars() <= UINT32_MAX) {
+-        result.visibleTextOffset = static_cast<uint32_t>(s.getTargetVisChars() - 1);
++      if (s.getTargetVisChars() <= UINT32_MAX) {
++        result.visibleTextOffset = static_cast<uint32_t>(s.getTargetVisChars());
+         result.hasVisibleTextOffset = true;
+       }
+       LOG_DBG("PM", "XPath p[%d]/text()[%d]+%d -> %.1f%% (target=%zu total=%zu)", xpathP, xpathTextNode, xpathChar,
+@@ -1007,3 +1012,16 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
            result.spineIndex, result.pageNumber, result.totalPages);
    return result;
  }
@@ -2427,10 +2640,10 @@ index 0000000..1b2492a
 +};
 diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
 new file mode 100644
-index 0000000..2624a97
+index 0000000..1b33413
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.cpp
-@@ -0,0 +1,1307 @@
+@@ -0,0 +1,1339 @@
 +#include "ReadestSyncActivity.h"
 +
 +#include <ArduinoJson.h>
@@ -3360,14 +3573,23 @@ index 0000000..2624a97
 +  std::string mappedDeviceXPath;
 +  float remotePct = -1.0f;
 +  CrossPointPosition remotePos{};
-+  if (remote.found && !remote.xpointer.empty()) {
++  std::string remoteXPath = remote.xpointer;
++  bool nativeResolved = false;
++  uint32_t nativeOffset = 0;
++  int nativeSourceSpine = -1;
++  if (remote.found && remote.sameFile && !readestCopyMissing && !remote.location.empty()) {
++    const auto exact = ChapterXPathResolver::findXPathForCfi(readestEpub, remote.location, &nativeOffset, &nativeSourceSpine);
++    remoteXPath = exact;
++    nativeResolved = !exact.empty();
++  }
++  if (remote.found && !remoteXPath.empty()) {
 +    std::string deviceXPath;
 +    if (readestEpub == epub && !readestCopyMissing) {
-+      deviceXPath = remote.xpointer;  // identical files
++      deviceXPath = remoteXPath;  // identical files
 +    } else if (readestCopyMissing) {
 +      // Readest's chapter numbering belongs to the original EPUB. Never read
 +      // its XPath in the optimized copy before translating the source map.
-+      if (!ReadestPositionResolver::mapWithoutSourceCopy(epub, remote.xpointer, deviceXPath)) {
++      if (!ReadestPositionResolver::mapWithoutSourceCopy(epub, remoteXPath, deviceXPath)) {
 +        LOG_ERR("RDS", "Readest position needs the original EPUB or a valid optimizer source map");
 +      }
 +    } else {
@@ -3376,7 +3598,7 @@ index 0000000..2624a97
 +      int spine = -1;
 +      XPathTextLocation location;
 +      XPathTextRange range;
-+      if (ChapterXPathResolver::textAtXPath(readestEpub, remote.xpointer, POSITION_SNIPPET_CHARS, snippet,
++      if (ChapterXPathResolver::textAtXPath(readestEpub, remoteXPath, POSITION_SNIPPET_CHARS, snippet,
 +                                            remoteSpine) &&
 +          ChapterXPathResolver::findTextInBook(epub, snippet, remote.fraction, -1, spine, location) &&
 +          ChapterXPathResolver::rangeForLocation(epub, spine, location, range)) {
@@ -3392,6 +3614,14 @@ index 0000000..2624a97
 +      ko.xpath = deviceXPath;
 +      ko.percentage = remote.fraction >= 0.0f ? remote.fraction : 0.0f;
 +      remotePos = ProgressMapper::toCrossPoint(epub, ko, local.spineIndex, local.totalPages);
++      if (nativeResolved && readestEpub == epub && !readestCopyMissing) {
++        // The native DOM offset is exact, even when the legacy XPath mapper
++        // cannot model comments/formatting around that same location.
++        remotePos.spineIndex = nativeSourceSpine;
++        remotePos.visibleTextOffset = nativeOffset;
++        remotePos.hasVisibleTextOffset = true;
++        remotePos.valid = true;
++      }
 +      if (remotePos.valid && remotePos.spineIndex >= 0 && remotePos.spineIndex < epub->getSpineItemsCount()) {
 +        remoteMapped = true;
 +        remotePct = ProgressMapper::toKOReader(epub, remotePos).percentage;
@@ -3405,9 +3635,9 @@ index 0000000..2624a97
 +  const bool sameLayout = readestEpub == epub && !readestCopyMissing;
 +  const bool contradictsNativeSpine =
 +      nativeSpine >= 0 && (sameLayout ? remoteMapped && remotePos.spineIndex != nativeSpine
-+          : !remote.xpointer.empty() && readestXPathSpine(remote.xpointer) != nativeSpine);
++          : !remoteXPath.empty() && readestXPathSpine(remoteXPath) != nativeSpine);
 +  const bool oldAnchorAtLocalPosition =
-+      haveLocalPosition && remoteMapped && nativeSpine >= 0 && remote.fraction >= 0 && remote.updatedAtMs >= progress.updatedAtMs &&
++      !nativeResolved && haveLocalPosition && remoteMapped && nativeSpine >= 0 && remote.fraction >= 0 && remote.updatedAtMs >= progress.updatedAtMs &&
 +      remotePos.spineIndex == local.spineIndex && remotePos.pageNumber == local.pageNumber &&
 +      std::abs(remote.fraction - localKo.percentage) > 0.01f;
 +  if (contradictsNativeSpine || oldAnchorAtLocalPosition) remoteMapped = false;
@@ -3437,7 +3667,8 @@ index 0000000..2624a97
 +  if (action == ReadestPositionPolicy::Action::None && !conflictingTie) return tr(STR_READEST_POS_IN_SYNC);
 +  if (action == ReadestPositionPolicy::Action::Download || action == ReadestPositionPolicy::Action::Unavailable ||
 +      conflictingTie) {
-+    const bool uncertain = ReadestPositionPolicy::needsPositionDecision(
++    const bool uncertain = (haveLocalPosition && progress.updatedAtMs <= 0 && remote.found) ||
++        ReadestPositionPolicy::needsPositionDecision(
 +        action, conflictingTie, remotePos.hasVisibleTextOffset && readableAnchor,
 +        readestEpub == epub && !readestCopyMissing, remoteTextUnique, readestCopyMissing);
 +    if (uncertain) {
@@ -3501,11 +3732,25 @@ index 0000000..2624a97
 +      LOG_ERR("RDS", "Device position text not found in Readest's copy");
 +      return unavailable();
 +    }
-+    const auto pushed = client.pushProgress(book, readestXPath, localKo.percentage, progress.updatedAtMs);
++    std::string nativeLocation;
++    if (!readestCopyMissing) {
++      KOReaderPosition source; source.xpath = readestXPath; source.percentage = localKo.percentage;
++      const int sourceSpine = readestXPathSpine(readestXPath);
++      const auto resolved = ProgressMapper::toCrossPoint(readestEpub, source, sourceSpine, VIRTUAL_PAGE_COUNT);
++      if (resolved.valid && resolved.hasVisibleTextOffset)
++        nativeLocation = ChapterXPathResolver::findCfiForVisibleTextOffset(readestEpub, resolved.spineIndex, resolved.visibleTextOffset);
++    }
++    if (!nativeLocation.empty() && ChapterXPathResolver::findXPathForCfi(readestEpub, nativeLocation) != readestXPath)
++      nativeLocation.clear(); // Never send a native anchor that disagrees with its XP.
++    const int64_t uploadTime = progress.updatedAtMs > 0 ? progress.updatedAtMs : halClock.utcNowMs();
++    const auto pushed = client.pushProgress(book, readestXPath, localKo.percentage, uploadTime, nativeLocation);
 +    if (pushed != ReadestClient::OK) {
 +      LOG_ERR("RDS", "Position push failed: %d", static_cast<int>(pushed));
 +      return unavailable(client.errorDetail(pushed));
 +    }
++    if (progress.updatedAtMs <= 0 && !EpubReaderUtils::saveProgress(*epub, local.spineIndex, local.pageNumber,
++          local.totalPages, progress.hasVisibleTextOffset ? std::optional<uint32_t>(progress.visibleTextOffset) : std::nullopt, uploadTime))
++      return unavailable("Could not preserve the confirmed position timestamp");
 +    return formatCount(tr(STR_READEST_POS_TO_READEST_FORMAT), percentOf(localKo.percentage));
 +  }
 +
@@ -4988,10 +5233,10 @@ index 0000000..a2ee89c
 +}  // namespace ReadestLinks
 diff --git a/src/readest/ReadestClient.cpp b/src/readest/ReadestClient.cpp
 new file mode 100644
-index 0000000..aaa791a
+index 0000000..e9d4a67
 --- /dev/null
 +++ b/src/readest/ReadestClient.cpp
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,681 @@
 +#include "ReadestClient.h"
 +
 +#include <ArduinoJson.h>
@@ -5534,6 +5779,8 @@ index 0000000..aaa791a
 +    }
 +    const bool hasFraction = std::isfinite(total) && std::isfinite(current) && total > 0 && current >= 0;
 +    if (!sameFile && !hasFraction) continue;
++    if (sameFile && !hasFraction && std::strlen(config["xpointer"] | "") == 0 &&
++        std::strlen(config["location"] | "") == 0) continue;
 +    if (out.found && (time < out.updatedAtMs || (time == out.updatedAtMs && (!sameFile || out.sameFile))))
 +      continue;
 +    out.found = true;
@@ -5548,7 +5795,8 @@ index 0000000..aaa791a
 +}
 +
 +ReadestClient::Error ReadestClient::pushProgress(const ReadestBook& book, const std::string& xpointer,
-+                                                 const float fraction, const int64_t updatedAtMs) {
++                                                 const float fraction, const int64_t updatedAtMs, const std::string& nativeLocation) {
++  if (book.hash.empty() || xpointer.empty() || !std::isfinite(fraction) || updatedAtMs <= 0) return JSON_ERROR;
 +  JsonDocument doc;
 +  doc["books"].to<JsonArray>();
 +  doc["notes"].to<JsonArray>();
@@ -5558,7 +5806,8 @@ index 0000000..aaa791a
 +  config["xpointer"] = xpointer;
 +  // Position columns form one reading event. Never retain an older native CFI
 +  // beside a newer XPointer: Readest can otherwise choose the old CFI.
-+  config["location"] = nullptr;
++  if (nativeLocation.empty()) config["location"] = nullptr;
++  else config["location"] = nativeLocation;
 +  // Readest reads progress as [current, total]; a per-mille fraction keeps the
 +  // sibling-fraction comparison meaningful without inventing page numbers.
 +  JsonArray progress = config["progress"].to<JsonArray>();
@@ -5580,7 +5829,7 @@ index 0000000..aaa791a
 +  const auto checked = pullProgress(book, confirmed);
 +  if (checked != OK) return checked;
 +  if (!confirmed.found || !confirmed.sameFile || confirmed.updatedAtMs < updatedAtMs ||
-+      confirmed.xpointer != xpointer || !confirmed.location.empty() || confirmed.fraction < 0 ||
++      confirmed.xpointer != xpointer || confirmed.location != nativeLocation || confirmed.fraction < 0 ||
 +      std::abs(confirmed.fraction - clamped) > 0.0015f) {
 +    LOG_ERR("RDS", "Position upload not confirmed by server");
 +    return SERVER_ERROR;
@@ -5671,7 +5920,7 @@ index 0000000..aaa791a
 +}
 diff --git a/src/readest/ReadestClient.h b/src/readest/ReadestClient.h
 new file mode 100644
-index 0000000..bd002bf
+index 0000000..6944c0a
 --- /dev/null
 +++ b/src/readest/ReadestClient.h
 @@ -0,0 +1,114 @@
@@ -5770,7 +6019,7 @@ index 0000000..bd002bf
 +
 +  // Reading position for exactly this Readest book (same book_hash).
 +  Error pullProgress(const ReadestBook& book, ReadestProgress& out);
-+  Error pushProgress(const ReadestBook& book, const std::string& xpointer, float fraction, int64_t updatedAtMs);
++  Error pushProgress(const ReadestBook& book, const std::string& xpointer, float fraction, int64_t updatedAtMs, const std::string& nativeLocation = {});
 +
 +  static const char* errorString(Error error);
 +  std::string errorDetail(Error error) const;
@@ -5827,10 +6076,10 @@ index 0000000..d848747
 +}  // namespace readest
 diff --git a/src/readest/ReadestPositionPolicy.h b/src/readest/ReadestPositionPolicy.h
 new file mode 100644
-index 0000000..f67b8a0
+index 0000000..5e65af9
 --- /dev/null
 +++ b/src/readest/ReadestPositionPolicy.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,29 @@
 +#pragma once
 +#include <cstdint>
 +
@@ -5842,12 +6091,13 @@ index 0000000..f67b8a0
 +  // A known newer local reading event still requires a decision if unmappable.
 +  if (remoteFound && remoteMapped && remoteTime > 0 && (localTime <= 0 || remoteTime > localTime))
 +    return Action::Download;
-+  if (!localValid || localTime <= 0) return Action::Unavailable;
++  if (!localValid) return Action::Unavailable;
 +  if (!remoteFound) return Action::Upload;
++  if (localTime <= 0) return Action::Unavailable;
 +  if (remoteTime <= 0) return Action::Unavailable;
 +  if (localTime > remoteTime) return Action::Upload;
 +  if (remoteTime > localTime) return remoteMapped ? Action::Download : Action::Unavailable;
-+  return Action::None;
++  return remoteMapped ? Action::None : Action::Unavailable;
 +}
 +// A fuzzy/repeated passage or an unverified source copy is not a safe silent jump.
 +constexpr bool needsPreview(bool exactCoordinate, bool sameFile, bool uniqueText, bool missingCopy) {
@@ -6748,10 +6998,10 @@ index 0000000..0eb0eca
 +Path(sys.argv[2]).write_text(s[a:b]+'\n')
 diff --git a/test/readest_http/ReadestHttpTest.cpp b/test/readest_http/ReadestHttpTest.cpp
 new file mode 100644
-index 0000000..18e7d3d
+index 0000000..b7b68e2
 --- /dev/null
 +++ b/test/readest_http/ReadestHttpTest.cpp
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,231 @@
 +#include "ReadestHighlightColor.h"
 +#include <SecureHttpClient.h>
 +
@@ -6963,6 +7213,25 @@ index 0000000..18e7d3d
 +    done();
 +  }
 +  std::cout << "Readest HTTP regression scenarios passed\n";
++
++  {
++    // Native CFI and XP are one reading event, not mutually stale alternatives.
++    reset();
++    const std::string xp="/body/DocFragment[2]/body/p[1]/text()[1].8";
++    const std::string cfi="epubcfi(/6/4!/4/2/1:9)";
++    replies={{200,token},{200,"{}"},{200,R"json({"configs":[{"book_hash":"book","updated_at":6000,"xpointer":"/body/DocFragment[2]/body/p[1]/text()[1].8","location":"epubcfi(/6/4!/4/2/1:9)","progress":[60,100]}]})json"}};
++    ReadestClient native;assert(native.pushProgress(book,xp,0.6f,6000,cfi)==ReadestClient::OK);
++    JsonDocument body;assert(!deserializeJson(body,requests[1].body));
++    assert(body["configs"][0]["location"].as<std::string>()==cfi);done();
++    reset();
++    replies={{200,token},{200,"{}"},{200,R"json({"configs":[{"book_hash":"book","updated_at":6000,"xpointer":"new","location":"epubcfi(/6/2!/4/2/1:0)","progress":[60,100]}]})json"}};
++    ReadestClient mismatch;assert(mismatch.pushProgress(book,"new",0.6f,6000,cfi)==ReadestClient::SERVER_ERROR);done();
++    reset();ReadestClient invalid;
++    assert(invalid.pushProgress(book,"new",NAN,6000,cfi)==ReadestClient::JSON_ERROR);assert(requests.empty());
++    assert(invalid.pushProgress(book,"",0.6f,6000,cfi)==ReadestClient::JSON_ERROR);assert(requests.empty());
++    reset();replies={{200,token},{200,R"({"configs":[{"book_hash":"book","updated_at":9000}]})"}};
++    ReadestProgress empty;ReadestClient noAnchor;assert(noAnchor.pullProgress(book,empty)==ReadestClient::OK&&!empty.found);done();
++  }
 +}
 diff --git a/test/readest_http/ReadestStatusTapTest.cpp b/test/readest_http/ReadestStatusTapTest.cpp
 new file mode 100644
@@ -7152,10 +7421,10 @@ index 0000000..c0373be
 +add_test(NAME readest_position_sync COMMAND readest_position_sync_test)
 diff --git a/test/readest_position_sync/ReadestPositionSyncTest.cpp b/test/readest_position_sync/ReadestPositionSyncTest.cpp
 new file mode 100644
-index 0000000..65778c6
+index 0000000..028e06c
 --- /dev/null
 +++ b/test/readest_position_sync/ReadestPositionSyncTest.cpp
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,86 @@
 +#include <cassert>
 +#include <iostream>
 +
@@ -7178,7 +7447,9 @@ index 0000000..65778c6
 +  assert(choose(true, 2000, true, 1000, true) == Action::Upload);
 +  assert(choose(true, 1000, true, 2000, true) == Action::Download);
 +  assert(choose(true, 2000, true, 2000, true) == Action::None);
++  assert(choose(true, 2000, true, 2000, false) == Action::Unavailable);
 +  assert(choose(true, 2000, false, 0, false) == Action::Upload);
++  assert(choose(true, 0, false, 0, false) == Action::Upload);
 +  assert(choose(true, 0, true, 2000, true) == Action::Download);
 +  assert(choose(false, 0, true, 2000, true) == Action::Download);
 +  assert(choose(false, 1000, true, 2000, true) == Action::Download);
@@ -7428,10 +7699,10 @@ index 0000000..2f8b653
 +};
 diff --git a/test/readest_text_confidence/CMakeLists.txt b/test/readest_text_confidence/CMakeLists.txt
 new file mode 100644
-index 0000000..a04e987
+index 0000000..ca57905
 --- /dev/null
 +++ b/test/readest_text_confidence/CMakeLists.txt
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,31 @@
 +add_executable(readest_text_confidence_test ReadestTextConfidenceTest.cpp
 +  ${REPO_ROOT}/lib/KOReaderSync/ChapterXPathResolver.cpp
 +  ${REPO_ROOT}/lib/Utf8/Utf8.cpp
@@ -7444,6 +7715,25 @@ index 0000000..a04e987
 +target_compile_definitions(readest_text_confidence_test PRIVATE XML_CONTEXT_BYTES=1024 XML_GE=0)
 +target_compile_options(readest_text_confidence_test PRIVATE -UNDEBUG)
 +add_test(NAME readest_text_confidence COMMAND readest_text_confidence_test)
++
++get_target_property(CFI_SOURCES readest_text_confidence_test SOURCES)
++list(REMOVE_ITEM CFI_SOURCES ReadestTextConfidenceTest.cpp)
++get_target_property(CFI_INCLUDES readest_text_confidence_test INCLUDE_DIRECTORIES)
++add_executable(readest_cfi_position_test ReadestCfiPositionTest.cpp ${CFI_SOURCES})
++target_include_directories(readest_cfi_position_test PRIVATE ${CFI_INCLUDES})
++target_compile_features(readest_cfi_position_test PRIVATE cxx_std_20)
++target_compile_definitions(readest_cfi_position_test PRIVATE XML_CONTEXT_BYTES=1024 XML_GE=0)
++target_compile_options(readest_cfi_position_test PRIVATE -UNDEBUG)
++add_test(NAME readest_cfi_position COMMAND readest_cfi_position_test)
++
++add_executable(readest_position_roundtrip_test ReadestPositionRoundTripTest.cpp ${CFI_SOURCES}
++ ${REPO_ROOT}/lib/KOReaderSync/ProgressMapper.cpp)
++target_include_directories(readest_position_roundtrip_test BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/roundtrip_stubs)
++target_include_directories(readest_position_roundtrip_test PRIVATE ${CFI_INCLUDES})
++target_compile_features(readest_position_roundtrip_test PRIVATE cxx_std_20)
++target_compile_definitions(readest_position_roundtrip_test PRIVATE XML_CONTEXT_BYTES=1024 XML_GE=0)
++target_compile_options(readest_position_roundtrip_test PRIVATE -UNDEBUG)
++add_test(NAME readest_position_roundtrip COMMAND readest_position_roundtrip_test)
 diff --git a/test/readest_text_confidence/ReadestTextConfidenceTest.cpp b/test/readest_text_confidence/ReadestTextConfidenceTest.cpp
 new file mode 100644
 index 0000000..bc1cc13
@@ -7616,3 +7906,192 @@ index 0000000..6d3ad31
 + assert(shortcutRawValue(C::ButtonChord,A::SYNC_READEST)==A::CHORD_SYNC_READEST);
 + assert(shortcutRawValue(C::LongPress,A::SYNC_READEST)==A::LONG_MENU_SYNC_READEST);
 +}
+diff --git a/docs/readest-position-sync.md b/docs/readest-position-sync.md
+new file mode 100644
+index 0000000..09f6dda
+--- /dev/null
++++ b/docs/readest-position-sync.md
+@@ -0,0 +1,44 @@
++# Readest position sync
++
++Sync Readest is available in the shared control pickers, including Home long press.
++The open EPUB saves its current position before starting sync. With no open EPUB,
++the shortcut opens Readest controls. Existing bindings are never reassigned.
++
++## Position handling
++
++- Exact-file native EPUB CFI locations are resolved by streaming the chapter. UTF-16
++  text offsets (including emoji), XML entities and inline elements are converted
++  to the reader's stable Unicode-codepoint offsets, independent of pagination.
++- Uploads include matching native CFI and XPointer anchors when both can be verified.
++  A mismatched native anchor is omitted rather than sending two different positions.
++- Different-file/optimized editions use the existing source map or source-copy text
++  matching. Structural paths from another file are never applied blindly.
++- Upload success requires a server read-back matching the position and timestamp.
++  Unresolved anchors or equal-time conflicts cannot silently report synchronization.
++- A first upload with an unset reading timestamp may acquire the current synchronized
++  clock time only when no remote position exists. Unknown-time conflicts require a
++  choice, and remote timestamps survive reopening and repagination.
++
++## Regression coverage
++
++The native tests execute the real HTTP client against scripted server replies and
++real chapter parsers/position mapper against EPUB fixtures. They cover native-only
++positions, stale/conflicting acknowledgements, metadata siblings, first uploads,
++Arabic, emoji, inline text, comments, chunked input, backward local moves, saved
++progress reopening and repagination. They do not authenticate to a live account.
++
++For an X4 Pro and Readest account round trip:
++
++1. In Readest, move to a distinctive passage and complete Readest's own sync.
++2. Sync Readest on the device; check the same passage after returning to the book.
++3. Read farther on the device, sync, then pull in Readest and check the passage.
++4. Change reader font/margins and repeat; the text anchor must survive repagination.
++5. Deliberately move backwards on each side and check conflict handling separately.
++
++Readest's current same-file pull handler only navigates forward relative to its
++local CFI. Consequently, a verified backward cloud upload may not move an already
++advanced Readest app backwards. This firmware cannot change the remote app's
++navigation policy. Source: https://github.com/readest/readest/blob/main/apps/readest-app/src/app/reader/hooks/useProgressSync.ts
++
++Unsupported CFI extensions or unverified cross-edition matches retain a position
++preview rather than silently making an uncertain jump.
+diff --git a/test/koreader_xpath_resolver/stubs/Epub.h b/test/koreader_xpath_resolver/stubs/Epub.h
+index 5f17c96..a4b585f 100644
+--- a/test/koreader_xpath_resolver/stubs/Epub.h
++++ b/test/koreader_xpath_resolver/stubs/Epub.h
+@@ -23,6 +23,8 @@ class Epub {
+     uint8_t rangeCount = 0;
+     uint8_t containerDepth = 0;
+   };
++  std::string getPath() const { return "/book.epub"; }
++  std::string getCachePath() const { return "/book"; }
+   mutable unsigned streamReads = 0;
+   struct SpineItem {
+     std::string href;
+diff --git a/test/readest_text_confidence/ReadestCfiPositionTest.cpp b/test/readest_text_confidence/ReadestCfiPositionTest.cpp
+new file mode 100644
+index 0000000..68f578e
+--- /dev/null
++++ b/test/readest_text_confidence/ReadestCfiPositionTest.cpp
+@@ -0,0 +1,32 @@
++#include "ChapterXPathResolver.h"
++#include <cassert>
++#include <string>
++#include <vector>
++int main(){
++ auto book=std::make_shared<Epub>(std::vector<std::string>{
++  "<html><head/><body><p>Alpha 😀 beta &amp; 中文.</p><p>مرحبا بالعالم</p></body></html>",
++  "<html><head/><body><p>One<em>two</em>three</p><p>a<!--comment-->b</p></body></html>"});
++ for(size_t chunk:{1u,2u,7u,1024u}){
++  book->streamChunkSize=chunk;
++  auto xpath=ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/2[chapter]!/4/2/1:9)");
++  assert(xpath=="/body/DocFragment[1]/body/p[1]/text()[1].8");
++  std::string text;int spine=-1;assert(ChapterXPathResolver::textAtXPath(book,xpath,10,text,spine));
++  assert(spine==0 && text.find("beta")==0);
++  assert(ChapterXPathResolver::findCfiForVisibleTextOffset(book,0,8)=="epubcfi(/6/2!/4/2/1:9)");
++  assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/2!/4/4/1:3)")=="/body/DocFragment[1]/body/p[2]/text()[1].3");
++  assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/4!/4/2/3:2)")=="/body/DocFragment[2]/body/p[1]/text()[2].2");
++  assert(ChapterXPathResolver::findCfiForVisibleTextOffset(book,1,8)=="epubcfi(/6/4!/4/2/3:2)");
++  assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/4!/4/4/1:1)")=="/body/DocFragment[2]/body/p[2]/text()[2].0");
++  assert(ChapterXPathResolver::findCfiForVisibleTextOffset(book,1,12)=="epubcfi(/6/4!/4/4/1:1)");
++  assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/2[escaped^]id]!/4/2/1:9;s=b)")==xpath);
++ }
++ for(auto invalid:{"", "epubcfi(/6/3!/4/2/1:0)", "epubcfi(/6/200!/4/2/1:0)",
++  "epubcfi(/6/2!/4/2/1:7)", "epubcfi(/6/2!/4/2/1:99999)", "epubcfi(/6/2!/4/2/1)",
++  "epubcfi(/6/2!/4/999/1:0)", "epubcfi(/6/2!/4/2/1:9999999999999999999999999999)"})
++  assert(ChapterXPathResolver::findXPathForCfi(book,invalid).empty());
++ assert(ChapterXPathResolver::findXPathForCfi(nullptr,"epubcfi(/6/2!/4/2/1:0)").empty());
++ auto noHead=std::make_shared<Epub>(std::vector<std::string>{"<html><body><p>Text</p></body></html>"});
++ assert(!ChapterXPathResolver::findXPathForCfi(noHead,"epubcfi(/6/2!/4/2/1:0)").empty());
++ assert(ChapterXPathResolver::findXPathForCfi(noHead,"epubcfi(/6/2!/4/2/1:4)")=="/body/DocFragment[1]/body/p[1]/text()[1].3");
++ book->failRead=true;assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/2!/4/2/1:0)").empty());
++}
+diff --git a/test/readest_text_confidence/ReadestPositionRoundTripTest.cpp b/test/readest_text_confidence/ReadestPositionRoundTripTest.cpp
+new file mode 100644
+index 0000000..14d14c0
+--- /dev/null
++++ b/test/readest_text_confidence/ReadestPositionRoundTripTest.cpp
+@@ -0,0 +1,41 @@
++#include "ChapterXPathResolver.h"
++#include "ProgressMapper.h"
++#include "activities/reader/EpubReaderUtils.h"
++#include "readest/ReadestPositionPolicy.h"
++#include <cassert>
++int main(){
++ auto epub=std::make_shared<Epub>(std::vector<std::string>{
++  "<?xml version=\"1.0\"?>\n<html>\n<head/>\n<body><p>Alpha 😀 beta &amp; 中文.</p></body></html>",
++  "<html><head/><body><p>مرحبا بالعالم and more words here.</p></body></html>"});
++ for(size_t chunk:{1u,7u,1024u}) {
++  epub->streamChunkSize=chunk;files.clear();halClock.now=1000;
++  assert(EpubReaderUtils::saveProgress(*epub,0,4,50,8));
++  EpubReaderUtils::Progress saved;assert(EpubReaderUtils::loadProgress(*epub,saved));
++  CrossPointPosition local{saved.spineIndex,saved.pageNumber,saved.pageCount};
++  local.visibleTextOffset=saved.visibleTextOffset;local.hasVisibleTextOffset=true;
++  const auto outgoing=ProgressMapper::toKOReader(epub,local);
++  assert(outgoing.valid && outgoing.xpath=="/body/DocFragment[1]/body/p[1]/text()[1].8");
++  const auto native=ChapterXPathResolver::findCfiForVisibleTextOffset(epub,0,8);
++  assert(native=="epubcfi(/6/2!/4/2/1:9)");
++  const auto incoming=ChapterXPathResolver::findXPathForCfi(epub,native);
++  KOReaderPosition remote;remote.xpath=incoming;remote.percentage=outgoing.percentage;
++  const auto restored=ProgressMapper::toCrossPoint(epub,remote,0,1000);
++  assert(restored.valid && restored.hasVisibleTextOffset && restored.visibleTextOffset==8);
++  // Readest moves to a different chapter; persist its timestamp and reopen.
++  remote.xpath=ChapterXPathResolver::findXPathForCfi(epub,"epubcfi(/6/4!/4/2/1:3)");
++  remote.percentage=0.6f;
++  const auto moved=ProgressMapper::toCrossPoint(epub,remote,0,50);
++  assert(moved.valid && moved.spineIndex==1 && moved.hasVisibleTextOffset && moved.visibleTextOffset==3);
++  assert(ReadestPositionPolicy::choose(true,1000,true,2000,true)==ReadestPositionPolicy::Action::Download);
++  assert(EpubReaderUtils::saveProgress(*epub,moved.spineIndex,moved.pageNumber,moved.totalPages,moved.visibleTextOffset,2000));
++  assert(EpubReaderUtils::loadProgress(*epub,saved)&&saved.spineIndex==1&&saved.visibleTextOffset==3&&saved.updatedAtMs==2000);
++  // Repagination/reopen must not make this downloaded event look like new reading.
++  halClock.now=9000;assert(EpubReaderUtils::saveProgress(*epub,1,7,200,3));
++  assert(EpubReaderUtils::loadProgress(*epub,saved)&&saved.updatedAtMs==2000);
++  // A later explicit backward move is a new event and must be uploaded.
++  assert(EpubReaderUtils::saveProgress(*epub,0,0,200,0));
++  assert(EpubReaderUtils::loadProgress(*epub,saved)&&saved.updatedAtMs==9000);
++  assert(ReadestPositionPolicy::choose(true,9000,true,2000,true)==ReadestPositionPolicy::Action::Upload);
++  assert(ChapterXPathResolver::findCfiForVisibleTextOffset(epub,0,0)=="epubcfi(/6/2!/4/2/1:0)");
++ }
++}
+diff --git a/test/readest_text_confidence/roundtrip_stubs/Epub.h b/test/readest_text_confidence/roundtrip_stubs/Epub.h
+new file mode 100644
+index 0000000..6d8c685
+--- /dev/null
++++ b/test/readest_text_confidence/roundtrip_stubs/Epub.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include "../../koreader_xpath_resolver/stubs/Epub.h"
+diff --git a/test/readest_text_confidence/roundtrip_stubs/HalClock.h b/test/readest_text_confidence/roundtrip_stubs/HalClock.h
+new file mode 100644
+index 0000000..2ef46b5
+--- /dev/null
++++ b/test/readest_text_confidence/roundtrip_stubs/HalClock.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include "../../readest_position_sync/stubs/HalClock.h"
+diff --git a/test/readest_text_confidence/roundtrip_stubs/HalStorage.h b/test/readest_text_confidence/roundtrip_stubs/HalStorage.h
+new file mode 100644
+index 0000000..b65cab8
+--- /dev/null
++++ b/test/readest_text_confidence/roundtrip_stubs/HalStorage.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include "../../readest_position_sync/stubs/HalStorage.h"
+diff --git a/test/readest_text_confidence/roundtrip_stubs/sync/ProgressBookIterator.h b/test/readest_text_confidence/roundtrip_stubs/sync/ProgressBookIterator.h
+new file mode 100644
+index 0000000..4da5b79
+--- /dev/null
++++ b/test/readest_text_confidence/roundtrip_stubs/sync/ProgressBookIterator.h
+@@ -0,0 +1,3 @@
++#pragma once
++#include <string>
++namespace ProgressBookIterator {inline void rememberPath(const std::string&,const std::string&) {}}
+diff --git a/test/readest_text_confidence/roundtrip_stubs/util/FileContentEquals.h b/test/readest_text_confidence/roundtrip_stubs/util/FileContentEquals.h
+new file mode 100644
+index 0000000..e41a762
+--- /dev/null
++++ b/test/readest_text_confidence/roundtrip_stubs/util/FileContentEquals.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include "../../../readest_position_sync/stubs/util/FileContentEquals.h"
