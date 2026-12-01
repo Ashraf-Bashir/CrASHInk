@@ -1,12 +1,12 @@
 diff --git a/CHANGELOG.md b/CHANGELOG.md
-index 846f401de55724813e105d9dfccc2d4aa5a3c275..8e84575f74a56e95dbdd4b196ab6607ab9b7527e 100644
+index 8faa788..98a8f97 100644
 --- a/CHANGELOG.md
 +++ b/CHANGELOG.md
 @@ -66,6 +66,8 @@
  - Look up single words automatically without obsolete action choices, tolerate touch gaps and allow highlight drags to page in both directions.
  - Restore two-way Readest position handling for missing/corrupt local records and legacy timestamps; clear stale native locations on upload, verify the saved position and report position failures separately from highlight success. Add Sync Readest to shared control assignments, including Home long press, side buttons, Power, chords and reader long-press actions. Resolve native EPUB CFI positions exactly in both directions, preserve UTF-16 offsets, verify matching native/XPointer uploads, and reject unresolved timestamp ties instead of reporting false synchronization.
 
-+- Group reader image display, monochrome, contrast, transparency and inversion controls under Images.
++- Group reader image display, monochrome, contrast, transparency and inversion controls under Images. Long-press EPUB images to open a bounded-PSRAM viewer with pinch zoom, drag panning and a close button.
 +
  - Group Readest account controls and auto-sync together under Readest in System settings. Make the visible Readest status icon open those controls outside the reader while preserving reader sync taps.
 
@@ -219,7 +219,7 @@ index f5cd8c30a35a3cbcf2e763846b0eaea516a262a5..37bfe93551edfddf111c4ff5a94096d7
      // mode) and any out-of-frame row (full-frame mode) in one branch.
      const int sy = phyY - originY;
 diff --git a/lib/Epub/Epub/converters/ImageToFramebufferDecoder.h b/lib/Epub/Epub/converters/ImageToFramebufferDecoder.h
-index 833234bb9d35bf09bd94b7ffde7cf87896ebcd19..782c94811cf4d9331f7b92886d87a1d50bd3988d 100644
+index 833234b..54b2ced 100644
 --- a/lib/Epub/Epub/converters/ImageToFramebufferDecoder.h
 +++ b/lib/Epub/Epub/converters/ImageToFramebufferDecoder.h
 @@ -1,5 +1,6 @@
@@ -229,7 +229,19 @@ index 833234bb9d35bf09bd94b7ffde7cf87896ebcd19..782c94811cf4d9331f7b92886d87a1d5
 
  #include <cstdint>
  #include <memory>
-@@ -24,6 +25,7 @@ struct RenderConfig {
+@@ -15,6 +16,11 @@ struct ImageDimensions {
+ struct RenderConfig {
+   int x, y;
+   int maxWidth, maxHeight;
++  // Viewer preparation writes all cache pixels without touching the live page.
++  bool cacheOnly = false;
++  bool (*cancelled)(void*) = nullptr;
++  void* cancelContext = nullptr;
++  bool isCancelled() const { return cancelled && cancelled(cancelContext); }
+   bool useGrayscale = true;
+   bool useDithering = true;
+   // For inline EPUB B&W/Night, quantize resized luminance straight to black/white.
+@@ -24,6 +30,7 @@ struct RenderConfig {
    const uint8_t* sourceData = nullptr;  // borrowed only for this decode
    size_t sourceSize = 0;
    std::string cachePath;  // If non-empty, decoder will write pixel cache to this path
@@ -238,10 +250,26 @@ index 833234bb9d35bf09bd94b7ffde7cf87896ebcd19..782c94811cf4d9331f7b92886d87a1d5
 
  class ImageToFramebufferDecoder {
 diff --git a/lib/Epub/Epub/converters/JpegToFramebufferConverter.cpp b/lib/Epub/Epub/converters/JpegToFramebufferConverter.cpp
-index c5736729eede5e9d36e85b1c8bd8d633ccf7a2bd..7dd995d1a90f5aceb77ac63f7b62e5fa8187f721 100644
+index c573672..3e0cb24 100644
 --- a/lib/Epub/Epub/converters/JpegToFramebufferConverter.cpp
 +++ b/lib/Epub/Epub/converters/JpegToFramebufferConverter.cpp
-@@ -237,7 +237,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+@@ -222,7 +222,10 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+   int dstXStart = (int)((int64_t)blockX * fineScaleFPX >> FP_SHIFT);
+   int dstXEnd = (srcXEnd >= ctx->scaledSrcWidth) ? ctx->dstWidth : (int)((int64_t)srcXEnd * fineScaleFPX >> FP_SHIFT);
+
++  if (ctx->config->isCancelled()) return 0;
++
+   // Pre-clamp destination ranges to screen bounds (eliminates per-pixel screen checks)
++  if (!ctx->config->cacheOnly) {
+   int clampYMax = ctx->dstHeight;
+   if (ctx->screenHeight - cfgY < clampYMax) clampYMax = ctx->screenHeight - cfgY;
+   if (dstYStart < -cfgY) dstYStart = -cfgY;
+@@ -233,11 +236,12 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+   if (dstXStart < -cfgX) dstXStart = -cfgX;
+   if (dstXEnd > clampXMax) dstXEnd = clampXMax;
+
++  }
+   if (dstYStart >= dstYEnd || dstXStart >= dstXEnd) return 1;
 
    // Pre-compute orientation and render-mode state once per callback invocation
    DirectPixelWriter pw;
@@ -250,11 +278,74 @@ index c5736729eede5e9d36e85b1c8bd8d633ccf7a2bd..7dd995d1a90f5aceb77ac63f7b62e5fa
 
    // The cache streams to disk one MCU-row band at a time. Flushing rows below
    // this block (raster order guarantees they are final) repositions the band;
+@@ -267,7 +271,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+         const int outX = cfgX + dstX;
+         uint8_t gray = row[dstX - blockX];
+         const uint8_t dithered = quantize(gray, outX, outY);
+-        pw.writePixel(outX, dithered);
++        if (!ctx->config->cacheOnly) pw.writePixel(outX, dithered);
+         if (caching) cw.writePixel(outX, dithered);
+       }
+     }
+@@ -320,7 +324,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
+
+         const uint8_t dithered = quantize(gray, outX, outY);
+-        pw.writePixel(outX, dithered);
++        if (!ctx->config->cacheOnly) pw.writePixel(outX, dithered);
+         if (caching) cw.writePixel(outX, dithered);
+       }
+
+@@ -337,7 +341,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
+
+         const uint8_t dithered = quantize(gray, outX, outY);
+-        pw.writePixel(outX, dithered);
++        if (!ctx->config->cacheOnly) pw.writePixel(outX, dithered);
+         if (caching) cw.writePixel(outX, dithered);
+       }
+
+@@ -357,7 +361,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
+
+         const uint8_t dithered = quantize(gray, outX, outY);
+-        pw.writePixel(outX, dithered);
++        if (!ctx->config->cacheOnly) pw.writePixel(outX, dithered);
+         if (caching) cw.writePixel(outX, dithered);
+       }
+     }
+@@ -384,7 +388,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+       uint8_t gray = row[lx];
+
+       const uint8_t dithered = quantize(gray, outX, outY);
+-      pw.writePixel(outX, dithered);
++      if (!ctx->config->cacheOnly) pw.writePixel(outX, dithered);
+       if (caching) cw.writePixel(outX, dithered);
+     }
+   }
 diff --git a/lib/Epub/Epub/converters/PngToFramebufferConverter.cpp b/lib/Epub/Epub/converters/PngToFramebufferConverter.cpp
-index b271e502629398d63329e32994fe8aaaf8c5c9ef..96bc9bcd366732aefa2fa982fe416b224b271951 100644
+index b271e50..1eb0b5a 100644
 --- a/lib/Epub/Epub/converters/PngToFramebufferConverter.cpp
 +++ b/lib/Epub/Epub/converters/PngToFramebufferConverter.cpp
-@@ -287,7 +287,7 @@ int pngDrawCallback(PNGDRAW* pDraw) {
+@@ -229,7 +229,7 @@ void mappedPngRow(void* user, int dstY, const uint8_t* levels, int width) {
+   for (int x = 0; x < width; ++x) {
+     const int outX = ctx->config->x + x;
+     const uint8_t value = ctx->config->finalMonochrome ? levels[x] * 3 : levels[x];
+-    if (outX >= 0 && outX < ctx->screenWidth && outY >= 0 && outY < ctx->screenHeight) {
++    if (!ctx->config->cacheOnly && outX >= 0 && outX < ctx->screenWidth && outY >= 0 && outY < ctx->screenHeight) {
+       pw.writePixel(outX, value);
+     }
+     // Cache all image pixels even when the live framebuffer clips the row.
+@@ -239,7 +239,7 @@ void mappedPngRow(void* user, int dstY, const uint8_t* levels, int width) {
+
+ int pngDrawCallback(PNGDRAW* pDraw) {
+   PngContext* ctx = reinterpret_cast<PngContext*>(pDraw->pUser);
+-  if (!ctx || !ctx->config || !ctx->renderer || !ctx->grayLineBuffer) return 0;
++  if (!ctx || !ctx->config || !ctx->renderer || !ctx->grayLineBuffer || ctx->config->isCancelled()) return 0;
+
+   ImageToFramebufferDecoder::yieldDuringDecode(ctx->lastYieldMs);
+
+@@ -287,12 +287,12 @@ int pngDrawCallback(PNGDRAW* pDraw) {
 
    // Pre-compute orientation and render-mode state once per callback.
    DirectPixelWriter pw;
@@ -263,6 +354,28 @@ index b271e502629398d63329e32994fe8aaaf8c5c9ef..96bc9bcd366732aefa2fa982fe416b22
 
    for (int dstY = firstDstY; dstY < endDstY; dstY++) {
      ctx->lastDstY = dstY;
+     int outY = ctx->config->y + dstY;
+-    if (outY >= ctx->screenHeight) continue;
++    if (!ctx->config->cacheOnly && outY >= ctx->screenHeight) continue;
+
+     pw.beginRow(outY);
+
+@@ -317,13 +317,13 @@ int pngDrawCallback(PNGDRAW* pDraw) {
+
+     for (int dstX = 0; dstX < dstWidth; dstX++) {
+       int outX = outXBase + dstX;
+-      if (outX >= 0 && outX < screenWidth) {
++      if (ctx->config->cacheOnly || (outX >= 0 && outX < screenWidth)) {
+         uint8_t gray = ctx->grayLineBuffer[srcX];
+
+         const uint8_t ditheredGray = ctx->config->finalMonochrome ? quantizeGrayToMono(gray, dstX, dstY, useDithering)
+                                      : useDithering               ? applyBayerDither4Level(gray, outX, outY)
+                                                                   : quantizeGrayTo4Level(gray);
+-        pw.writePixel(outX, ditheredGray);
++        if (!ctx->config->cacheOnly) pw.writePixel(outX, ditheredGray);
+         if (caching) cw.writePixel(outX, ditheredGray);
+       }
+
 diff --git a/lib/GfxRenderer/GfxRenderer.cpp b/lib/GfxRenderer/GfxRenderer.cpp
 index df8a0237fb45f5f8b3b1b96b612da6c00827ab7f..92c3f2df9d61c35b6e85959da5d78be0522571c5 100644
 --- a/lib/GfxRenderer/GfxRenderer.cpp
@@ -774,10 +887,18 @@ index 2aa26db5fdf83755ccccd0adae12f7998886aed8..872eb98e26e5b80ff773ccf7be14edc4
        case SettingAction::ScreenMargin:
        case SettingAction::ControlsPowerButton:
 diff --git a/test/CMakeLists.txt b/test/CMakeLists.txt
-index 26e3be6e80ec2868073488f88e326355b6ca98ab..2d548672cf3cae4fd193e647335eb63a4c571b84 100644
+index 2abc715..fb62457 100644
 --- a/test/CMakeLists.txt
 +++ b/test/CMakeLists.txt
-@@ -267,3 +267,5 @@ add_subdirectory(readest_position_sync)
+@@ -49,6 +49,7 @@ add_subdirectory(release_json_parser)
+ add_subdirectory(differential_rounding)
+ add_subdirectory(collapsible_toc)
+ add_subdirectory(hyphenation_eval)
++add_subdirectory(book_image_viewer)
+ add_subdirectory(utf8_compose)
+ add_subdirectory(unique_codepoint_set)
+ add_subdirectory(minibidi_arabic)
+@@ -271,3 +272,5 @@ add_subdirectory(readest_position_sync)
  add_subdirectory(readest_source_position)
 
  add_subdirectory(clipping_list_visibility)
@@ -1206,10 +1327,18 @@ index 0ee58845a3a1c93adc4d28f0342573673b3387df..30872dfb7dcd155e7b0c8abeea1c3a38
 
  TEST(ReaderDrawerModel, ChangeMaskSeparatesPreviewRelayoutAndOrientation) {
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e51249705bc8d7aa 100644
+index 01ae5a3..79152ed 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
-@@ -143,13 +143,13 @@ constexpr uint8_t PRE_TEXT_DARKNESS_READER_SETTINGS_FILE_VERSION = 13;
+@@ -2,6 +2,7 @@
+ #include "clippings/HighlightMerge.h"
+ #include "HighlightTouchPolicy.h"
+ #include "EpubReaderActivity.h"
++#include "BookImageViewerActivity.h"
+
+ #include <Arduino.h>
+ #include <BidiUtils.h>
+@@ -143,13 +144,13 @@ constexpr uint8_t PRE_TEXT_DARKNESS_READER_SETTINGS_FILE_VERSION = 13;
  constexpr uint8_t PRE_TWO_TONE_AA_READER_SETTINGS_FILE_VERSION = 14;
  constexpr uint8_t PRE_RULED_LINES_READER_SETTINGS_FILE_VERSION = 15;
  constexpr uint8_t PRE_WORD_HOLD_ACTION_READER_SETTINGS_FILE_VERSION = 16;
@@ -1225,7 +1354,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
  constexpr unsigned long RENDER_MODE_TOAST_MS = 1500UL;
  constexpr unsigned long MIN_MANUAL_PAGE_TURN_GAP_MS = 200UL;
  // Shared dwell time for the transient bookmark/completed/tilt confirmations.
-@@ -1399,6 +1399,10 @@ void captureReaderSettings(EpubReaderActivity::ReaderSettingsSnapshot& out) {
+@@ -1399,6 +1400,10 @@ void captureReaderSettings(EpubReaderActivity::ReaderSettingsSnapshot& out) {
    out.textWeight = SETTINGS.textWeight;
    out.imageRendering = SETTINGS.imageRendering;
    out.imageGrayscale = SETTINGS.imageGrayscale;
@@ -1236,7 +1365,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
    out.extraParagraphSpacing = SETTINGS.extraParagraphSpacing;
    out.forceParagraphIndents = SETTINGS.forceParagraphIndents;
    out.focusReadingEnabled = SETTINGS.focusReadingEnabled;
-@@ -1444,6 +1448,10 @@ void applyReaderSettings(const EpubReaderActivity::ReaderSettingsSnapshot& in) {
+@@ -1444,6 +1449,10 @@ void applyReaderSettings(const EpubReaderActivity::ReaderSettingsSnapshot& in) {
    SETTINGS.imageRendering =
        in.imageRendering < CrossPointSettings::IMAGE_RENDERING_COUNT ? in.imageRendering : SETTINGS.imageRendering;
    SETTINGS.imageGrayscale = in.imageGrayscale ? 1 : 0;
@@ -1247,7 +1376,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
    SETTINGS.extraParagraphSpacing = in.extraParagraphSpacing ? 1 : 0;
    SETTINGS.forceParagraphIndents = in.forceParagraphIndents ? 1 : 0;
    SETTINGS.focusReadingEnabled = in.focusReadingEnabled ? 1 : 0;
-@@ -1488,14 +1496,16 @@ constexpr uint32_t PUBLISHER_FONTS_OVERRIDE = 1U << 21;
+@@ -1488,14 +1497,16 @@ constexpr uint32_t PUBLISHER_FONTS_OVERRIDE = 1U << 21;
  constexpr uint32_t TEXT_DARKNESS_OVERRIDE = 1U << 22;
  constexpr uint32_t TWO_TONE_TEXT_AA_OVERRIDE = 1U << 23;
  constexpr uint32_t RULED_LINES_OVERRIDE = 1U << 24;
@@ -1269,7 +1398,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
  constexpr uint32_t SAFE_MODE_SETTING_OVERRIDES = (1U << 9) | (1U << 15) | (1U << 16);
 
  uint32_t changedReaderSettingsMask(const ReaderSettingsSnapshot& current, const ReaderSettingsSnapshot& global) {
-@@ -1507,6 +1517,9 @@ uint32_t changedReaderSettingsMask(const ReaderSettingsSnapshot& current, const
+@@ -1507,6 +1518,9 @@ uint32_t changedReaderSettingsMask(const ReaderSettingsSnapshot& current, const
    if (std::strcmp(current.sdFontFamilyName, global.sdFontFamilyName) != 0) mask |= SD_FONT_FAMILY_OVERRIDE;
    if (current.textWeight != global.textWeight) mask |= TEXT_WEIGHT_OVERRIDE;
    if (current.invertImagesDark != global.invertImagesDark) mask |= INVERT_IMAGES_OVERRIDE;
@@ -1279,7 +1408,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
    return mask;
  }
 
-@@ -1523,6 +1536,9 @@ void applyReaderSettingsOverrides(ReaderSettingsSnapshot& target, const ReaderSe
+@@ -1523,6 +1537,9 @@ void applyReaderSettingsOverrides(ReaderSettingsSnapshot& target, const ReaderSe
    }
    if (mask & TEXT_WEIGHT_OVERRIDE) target.textWeight = book.textWeight;
    if (mask & INVERT_IMAGES_OVERRIDE) target.invertImagesDark = book.invertImagesDark;
@@ -1289,7 +1418,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
  }
 
  using BookReaderSettingsData = EpubReaderActivity::BookReaderSettingsData;
-@@ -1701,7 +1717,7 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
+@@ -1701,7 +1718,7 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
      ok = readU8(file, snapshot.ruledLines) && snapshot.ruledLines <= 3;
    }
    uint8_t wordHoldAction = CrossPointSettings::WORD_HOLD_USE_GLOBAL;
@@ -1298,7 +1427,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
      ok = readU8(file, wordHoldAction);
    }
    if (ok) {
-@@ -1712,6 +1728,10 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
+@@ -1712,6 +1729,10 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
      // Invert Images in Dark Mode is one more trailing byte; files without it keep the global value.
      uint8_t storedInvertImages = 0;
      if (readU8(file, storedInvertImages)) snapshot.invertImagesDark = storedInvertImages ? 1 : 0;
@@ -1309,7 +1438,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
    }
    file.close();
    if (!ok) {
-@@ -1791,7 +1811,10 @@ bool saveBookReaderSettingsFile(const std::string& cachePath, const BookReaderSe
+@@ -1791,7 +1812,10 @@ bool saveBookReaderSettingsFile(const std::string& cachePath, const BookReaderSe
        writeU8(file, normalizedReaderSettings.textDarkness <= 2 ? normalizedReaderSettings.textDarkness : 0) &&
        writeU8(file, normalizedReaderSettings.twoToneTextAA != 0) &&
        writeU8(file, normalizedReaderSettings.ruledLines <= 3 ? normalizedReaderSettings.ruledLines : 0) &&
@@ -1321,7 +1450,38 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
    file.close();
    if (!ok) {
      LOG_ERR("ERS", "Short write saving reader settings");
-@@ -8256,6 +8279,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -4363,6 +4387,30 @@ bool EpubReaderActivity::handleTouchDictionaryLookup() {
+   }
+
+   touchDictionaryLookupHandled = true;
++  {
++    RenderLock lock(*this, RenderLock::Mode::Try);
++    if (!lock.ownsLock()) { touchDictionaryLookupHandled = false; return false; }
++    if (section) {
++      auto page = section->loadPage(section->currentPage);
++      const auto layout = computeReaderViewportLayout(renderer, automaticPageTurnActive);
++      if (page) for (const auto& element : page->elements) {
++        if (element->getTag() != TAG_PageImage) continue;
++        const auto& image = static_cast<const PageImage&>(*element).getImageBlock();
++        const int x = element->xPos + layout.marginLeft, y = element->yPos + layout.marginTop;
++        if (touchX < x || touchX >= x + image.getWidth() || touchY < y || touchY >= y + image.getHeight()) continue;
++        auto viewer = makeUniqueNoThrow<BookImageViewerActivity>(renderer, mappedInput, epub, image.getSourcePath(), image.getImagePath());
++        if (!viewer) { LOG_ERR("BIV", "Cannot allocate image viewer"); return true; }
++        automaticPageTurnActive = false;
++        pauseReadingPaceTimer("image_viewer");
++        startActivityForResult(std::move(viewer), [this](const ActivityResult&) {
++          resumeReadingPaceTimer("image_viewer_closed");
++          pageBufferStale.store(true, std::memory_order_relaxed);
++          requestUpdate();
++        });
++        return true;
++      }
++    }
++  }
+   openWordSelect(/*framebufferContainsPage=*/true, touchX, touchY, /*autoLookupInitialWord=*/true);
+   return true;
+ }
+@@ -8271,6 +8319,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      }
    } timing;
  #endif
@@ -1330,7 +1490,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
  #if CROSSINK_APP_CAP_TOUCH
    if (mappedInput.hasTouchHardware()) {
      if (!touchReaderPreviewAllocationAttempted) {
-@@ -8331,7 +8356,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8346,7 +8396,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    // the final page will immediately replace.
    bool deferQueuedTurnRendering = false;
    if (updatePanel) {
@@ -1339,7 +1499,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
      if (canDeferRendering && pendingManualPageTurns.hasPending()) {
        queuedTurnRendering.beginDecision();
        deferQueuedTurnRendering = queuedTurnRendering.finishDecision(pendingManualPageTurns.hasPending());
-@@ -8355,6 +8380,12 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8370,6 +8420,12 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      if (showOpeningFeedback()) renderer.clearScreen(ReaderUtils::readerBackgroundColor());
      openingFeedback.finish();
    }
@@ -1352,7 +1512,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
 
    // Optional, render-lifetime physical mask (~48 KiB on X4 Pro), allocated
    // only for reversed highlights in PSRAM. Reuse it for all gray passes.
-@@ -8395,9 +8426,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8410,9 +8466,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    const auto composePageBuffer = [&]() {
      const GfxRenderer::TextWeightScope weightScope(renderer, SETTINGS.textWeightOffset());
      drawTextAndRules();
@@ -1364,7 +1524,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
      } else {
        page->renderImages(renderer, fontId, orientedMarginLeft, orientedMarginTop, foregroundBlack,
                           SETTINGS.imageGrayscale);
-@@ -8417,19 +8447,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8432,19 +8487,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      finalizeBufferComposition();
      renderer.protectGrayscaleHighlights(highlightGrayProtection.get());
    };
@@ -1386,7 +1546,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
      GfxRenderer::FrameBufferLoan loan(renderer);
      page->prepareImageCaches(needsImageGrayscale);
      loan.end();
-@@ -8518,40 +8537,67 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8533,40 +8577,67 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      pagesUntilFullRefresh = 1;
      return true;
    };
@@ -1465,8 +1625,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
 +        }
 +      });
 +      renderer.setRenderMode(GfxRenderer::BW);
-     }
--    LOG_ERR("ERS", "Absolute image grayscale unavailable; using overlay");
++    }
 +    regionalImageMsb.reset();
 +    regionalImageLsb.reset();
 +    if (rendered) {
@@ -1474,7 +1633,8 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
 +      page->renderImages(renderer, fontId, orientedMarginLeft, orientedMarginTop, foregroundBlack);
 +    } else {
 +      LOG_ERR("ERS", "Image-only grayscale failed");
-+    }
+     }
+-    LOG_ERR("ERS", "Absolute image grayscale unavailable; using overlay");
 +    renderer.cleanupGrayscaleWithFrameBuffer();
 +    return true;
 +  }
@@ -1486,7 +1646,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
    }
    const bool needsAnyGrayscale = needsTextGrayscale || needsImageGrayscale;
    if (needsAnyGrayscale && !pageHasImages &&
-@@ -8562,56 +8608,9 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8577,56 +8648,9 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      return true;
    const bool tiledGrayscale = needsAnyGrayscale && renderer.supportsStripGrayscale();
    const bool overlapRefresh =
@@ -1546,7 +1706,7 @@ index fc034c913f8510173f94392cc800178ff90e7dab..904a14f7eaeb08d04759ec95e5124970
        // Cleanup turns still need the stronger HALF pass, but X3 grayscale
        // overlays settle better if the OEM precondition step runs before the
        // gray planes are written.
-@@ -9950,6 +9949,7 @@ bool EpubReaderActivity::drawCurrentPageToBuffer(const std::string& filePath, Gf
+@@ -9965,6 +9989,7 @@ bool EpubReaderActivity::drawCurrentPageToBuffer(const std::string& filePath, Gf
      ImageBlock::setExtractor(nullptr, nullptr, nullptr);
    }
    renderer.clearScreen(ReaderUtils::readerBackgroundColor());
@@ -1829,3 +1989,528 @@ index a82a0ab32e0063f0099160adcd2d5c6139bd1398..693d570efcd87b7c64be61e86ff136e8
    std::vector<SettingInfo> readerPageLayoutSettings;
    std::vector<SettingInfo> readerScreenMarginSettings;
    std::vector<SettingInfo> controlsSettings;
+diff --git a/docs/book-image-viewer.md b/docs/book-image-viewer.md
+new file mode 100644
+index 0000000..6ca0384
+--- /dev/null
++++ b/docs/book-image-viewer.md
+@@ -0,0 +1,21 @@
++# Book image viewer
++
++Hold an EPUB image to open it. Pinch around a point to zoom (fit to 8x fit),
++drag in any direction to pan, and press X in the top-right corner or Back to
++return to the same book page. Image gestures reserve the screen edges so a pan
++does not accidentally change the frontlight. Normal sleep remains enabled.
++
++The existing PNG/JPEG/GIF codecs stream a single static image into a temporary
++2-bit cache. The longest side is limited to 1536 pixels, preserving aspect ratio.
++A PSRAM-only payload is at most 576 KiB and is reused for every viewport redraw;
++there are no RGB image buffers or per-gesture allocations. Reader image-cache
++payloads are released before preparation. Cache-only decoding does not alter the
++live framebuffer. Closing signals cancellation; partial caches and pixel storage
++are released. Unsupported sources or insufficient memory leave X/Back available.
++
++Native tests cover focal-point zoom, both-axis bounds, landscape geometry,
++whole-image cache preparation beyond screen edges, unchanged framebuffer,
++cancellation cleanup and closed file handles. On-device verification is still
++needed for touch cadence and grayscale quality: hold a small inline image and a
++large diagram, pinch, drag to each edge, close, reopen repeatedly, and check RAM
++returns to its baseline and the reader remains on the original page.
+diff --git a/lib/Epub/Epub/blocks/ImageBlock.h b/lib/Epub/Epub/blocks/ImageBlock.h
+index ba2545c..91130a8 100644
+--- a/lib/Epub/Epub/blocks/ImageBlock.h
++++ b/lib/Epub/Epub/blocks/ImageBlock.h
+@@ -13,6 +13,7 @@ class ImageBlock final : public Block {
+   ~ImageBlock() override = default;
+
+   const std::string& getImagePath() const { return imagePath; }
++  const std::string& getSourcePath() const { return sourcePath; }
+   int16_t getWidth() const { return width; }
+   int16_t getHeight() const { return height; }
+
+diff --git a/lib/Epub/Epub/converters/GifToFramebufferConverter.cpp b/lib/Epub/Epub/converters/GifToFramebufferConverter.cpp
+index 3545a53..bc4550c 100644
+--- a/lib/Epub/Epub/converters/GifToFramebufferConverter.cpp
++++ b/lib/Epub/Epub/converters/GifToFramebufferConverter.cpp
+@@ -70,7 +70,8 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
+   for (int dstY = firstDstY; dstY < endDstY; ++dstY) {
+     ctx.lastDstY = dstY;
+     const int outY = ctx.config->y + dstY;
+-    if (outY < 0 || outY >= ctx.screenHeight) continue;
++    if (ctx.config->isCancelled()) { ctx.success = false; return; }
++    if (!ctx.config->cacheOnly && (outY < 0 || outY >= ctx.screenHeight)) continue;
+
+     pw.beginRow(outY);
+
+@@ -93,12 +94,12 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
+
+     for (int dstX = 0; dstX < ctx.dstWidth; ++dstX) {
+       const int outX = outXBase + dstX;
+-      if (outX >= 0 && outX < ctx.screenWidth) {
++      if (ctx.config->cacheOnly || (outX >= 0 && outX < ctx.screenWidth)) {
+         const uint8_t gray = grayRow[srcX];
+         const uint8_t ditheredGray = ctx.config->finalMonochrome ? quantizeGrayToMono(gray, dstX, dstY, useDithering)
+                                      : useDithering              ? applyBayerDither4Level(gray, outX, outY)
+                                                                  : gray / 85;
+-        pw.writePixel(outX, ditheredGray);
++        if (!ctx.config->cacheOnly) pw.writePixel(outX, ditheredGray);
+         if (caching) cw.writePixel(outX, ditheredGray);
+       }
+
+diff --git a/src/activities/reader/BookImageTransform.h b/src/activities/reader/BookImageTransform.h
+new file mode 100644
+index 0000000..8831acb
+--- /dev/null
++++ b/src/activities/reader/BookImageTransform.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include <algorithm>
++#include <cmath>
++
++// Image coordinates remain stable while zooming about the fingers' midpoint.
++// Fixed-size geometry only; no allocations on the touch/render path.
++struct BookImageTransform {
++  float scale = 1, fit = 1, x = 0, y = 0;
++  int imageW = 1, imageH = 1, viewW = 1, viewH = 1;
++  void reset(int iw, int ih, int vw, int vh) {
++    imageW = std::max(1, iw); imageH = std::max(1, ih);
++    viewW = std::max(1, vw); viewH = std::max(1, vh);
++    fit = std::min(float(viewW) / imageW, float(viewH) / imageH);
++    scale = fit; x = (viewW - imageW * scale) / 2; y = (viewH - imageH * scale) / 2;
++  }
++  void clamp() {
++    const float w = imageW * scale, h = imageH * scale;
++    x = w <= viewW ? (viewW - w) / 2 : std::clamp(x, viewW - w, 0.0f);
++    y = h <= viewH ? (viewH - h) / 2 : std::clamp(y, viewH - h, 0.0f);
++  }
++  void zoom(float factor, float cx, float cy, float dx = 0, float dy = 0) {
++    const float next = std::clamp(scale * factor, fit, fit * 8);
++    const float ratio = next / scale;
++    x = cx - (cx - x) * ratio + dx; y = cy - (cy - y) * ratio + dy;
++    scale = next; clamp();
++  }
++  void pan(float dx, float dy) { x += dx; y += dy; clamp(); }
++};
+diff --git a/src/activities/reader/BookImageViewerActivity.cpp b/src/activities/reader/BookImageViewerActivity.cpp
+new file mode 100644
+index 0000000..1986a78
+--- /dev/null
++++ b/src/activities/reader/BookImageViewerActivity.cpp
+@@ -0,0 +1,152 @@
++#include "BookImageViewerActivity.h"
++#include <Epub.h>
++#include <HalStorage.h>
++#include <I18n.h>
++#include <Logging.h>
++#include <cmath>
++#include "Epub/blocks/ImageBlock.h"
++#include "Epub/converters/DirectPixelWriter.h"
++#include "Epub/converters/ImageDecoderFactory.h"
++#include "activities/util/ImageViewerGrayscale.h"
++#include "fontIds.h"
++
++BookImageViewerActivity::BookImageViewerActivity(GfxRenderer& renderer, MappedInputManager& input,
++    std::shared_ptr<Epub> book, std::string source, std::string path)
++    : Activity("BookImageViewer", renderer, input), book(std::move(book)), source(std::move(source)),
++      path(std::move(path)) {}
++
++void BookImageViewerActivity::onEnter() {
++  Activity::onEnter();
++  cachePath = book->getCachePath() + "/image-view.pxc";
++  // The reader can recreate its small image cache after return; do not retain
++  // those payloads alongside the viewer's bounded high-resolution pixels.
++  ImageBlock::releaseSessionPixelCache();
++  requestUpdate();
++}
++void BookImageViewerActivity::close() {
++  if (closing.exchange(true)) return;
++  mappedInput.suppressCurrentTouchContact();
++  finish();
++}
++void BookImageViewerActivity::onExit() {
++  pixels.reset();
++  book.reset();
++  if (!cachePath.empty()) Storage.remove(cachePath.c_str());
++  Activity::onExit();
++}
++bool BookImageViewerActivity::loadImage() {
++  // Decode to a temporary packed cache using the existing streaming codecs.
++  // The high-resolution payload is PSRAM-only: never consume internal heap for
++  // a second image. No full-size RGB bitmap or extra framebuffer is allocated.
++  if (!psramHeapAvailable()) { LOG_ERR("BIV", "Viewer needs PSRAM"); return false; }
++  if (!Storage.exists(path.c_str()) && !book->extractItemToFile(source, path)) {
++    LOG_ERR("BIV", "Cannot extract book image"); return false;
++  }
++  auto* decoder = ImageDecoderFactory::getDecoder(path);
++  ImageDimensions dims{};
++  if (!decoder || !decoder->getDimensions(path, dims) || dims.width <= 0 || dims.height <= 0) {
++    LOG_ERR("BIV", "Unsupported or invalid book image"); return false;
++  }
++  constexpr int MAX_SIDE = 1536; // <= 576 KiB packed; large sources are downsampled once.
++  const float downscale = std::min(1.0f, float(MAX_SIDE) / std::max(dims.width, dims.height));
++  width = std::max(1, int(dims.width * downscale)); height = std::max(1, int(dims.height * downscale));
++  stride = (width + 3) / 4;
++  const size_t bytes = size_t(stride) * height;
++  const auto pool = byteHeapSnapshot(MemoryPool::Psram);
++  if (pool.largest < bytes || pool.free < bytes + 256 * 1024) {
++    LOG_ERR("BIV", "No PSRAM headroom for %u image bytes", unsigned(bytes)); return false;
++  }
++  RenderConfig config{};
++  config.x = 0; config.y = 0; config.maxWidth = width; config.maxHeight = height;
++  config.useExactDimensions = true; config.cachePath = cachePath;
++  config.useGrayscale = true;
++  config.cacheOnly = true;
++  config.cancelContext = this;
++  config.cancelled = [](void* context) { return static_cast<BookImageViewerActivity*>(context)->closing.load(); };
++  renderer.setRenderMode(GfxRenderer::BW);
++  Storage.remove(cachePath.c_str());
++  if (!decoder->decodeToFramebuffer(path, renderer, config)) {
++    LOG_ERR("BIV", "Image decode failed"); return false;
++  }
++  FsFile cache;
++  uint16_t w = 0, h = 0;
++  if (!Storage.openFileForRead("BIV", cachePath, cache)) { LOG_ERR("BIV", "No decoded image cache"); return false; }
++  const bool valid = cache.read(&w, 2) == 2 && cache.read(&h, 2) == 2 && w == width && h == height && cache.size() == bytes + 4;
++  if (!valid) { cache.close(); LOG_ERR("BIV", "Invalid image cache dimensions"); return false; }
++  pixels = makePsramByteBufferNoThrow(bytes);
++  if (!pixels) { cache.close(); LOG_ERR("BIV", "Cannot allocate %u PSRAM bytes", unsigned(bytes)); return false; }
++  const bool read = cache.read(pixels.get(), bytes) == int(bytes);
++  cache.close();
++  Storage.remove(cachePath.c_str());
++  if (!read) { pixels.reset(); LOG_ERR("BIV", "Incomplete image cache read"); return false; }
++  book.reset(); // Parent owns the EPUB; the viewer now needs only packed pixels.
++  transform.reset(width, height, renderer.getScreenWidth(), renderer.getScreenHeight());
++  return true;
++}
++void BookImageViewerActivity::loop() {
++  int x = 0, y = 0;
++  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) { close(); return; }
++  // X wins even during a drag; it is not interpreted as panning or a page tap.
++  if (mappedInput.isScreenTouchHeld(x, y) && x >= renderer.getScreenWidth() - 52 && y < 52) { close(); return; }
++  if (waitForRelease) {
++    if (!mappedInput.isScreenTouchHeld(x, y)) waitForRelease = false;
++    return;
++  }
++  int x1, y1, x2, y2;
++  const bool two = mappedInput.getTwoFingerTouch(x1, y1, x2, y2);
++  RenderLock lock(*this, RenderLock::Mode::Try);
++  if (!lock.ownsLock() || !pixels || closing) return;
++  if (two) {
++    const float dx = float(x2) - x1, dy = float(y2) - y1;
++    const float span = std::sqrt(dx * dx + dy * dy);
++    const float cx = (x1 + x2) * 0.5f, cy = (y1 + y2) * 0.5f;
++    if (pinching && lastSpan > 10 && span > 10) {
++      transform.zoom(span / lastSpan, lastCenterX, lastCenterY, cx - lastCenterX, cy - lastCenterY);
++      dirty = true;
++    }
++    pinching = true; dragging = false;
++    lastSpan = span; lastCenterX = cx; lastCenterY = cy;
++  } else if (mappedInput.isScreenTouchHeld(x, y)) {
++    if (pinching) { pinching = false; dragging = false; }
++    if (dragging) { transform.pan(x - lastX, y - lastY); dirty = true; }
++    dragging = true; lastX = x; lastY = y;
++  } else { dragging = pinching = false; }
++  // Coalesce touch frames; no allocations or disk reads while fingers move.
++  if (dirty && millis() - lastDraw >= 100) { dirty = false; lastDraw = millis(); requestUpdate(); }
++}
++void BookImageViewerActivity::drawFrame(bool grayscale, bool chrome) {
++  if (pixels) {
++    DirectPixelWriter writer;
++    writer.init(renderer, grayscale, !SETTINGS.imageGrayscale, renderer.getImageContrast());
++    const int vw = renderer.getScreenWidth(), vh = renderer.getScreenHeight();
++    for (int y = 0; y < vh; ++y) {
++      const int sy = int(std::floor((y - transform.y) / transform.scale));
++      if (sy < 0 || sy >= height) continue;
++      writer.beginRow(y);
++      for (int x = 0; x < vw; ++x) {
++        const int sx = int(std::floor((x - transform.x) / transform.scale));
++        if (sx < 0 || sx >= width) continue;
++        const uint8_t packed = pixels[size_t(sy) * stride + sx / 4];
++        writer.writePixel(x, (packed >> (6 - (sx & 3) * 2)) & 3);
++      }
++    }
++  } else {
++    renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2, failed ? tr(STR_FAILED_LOWER) : tr(STR_LOADING));
++  }
++  // Draw last, with a solid hit area so X remains legible over every image shade.
++  if (!chrome) return;
++  const int left = renderer.getScreenWidth() - 48;
++  renderer.fillRect(left, 0, 48, 48, false);
++  renderer.drawLine(left + 15, 15, left + 33, 33, 2, true);
++  renderer.drawLine(left + 33, 15, left + 15, 33, 2, true);
++}
++void BookImageViewerActivity::render(RenderLock&&) {
++  if (!loadAttempted) {
++    // Show immediate feedback and the close affordance before disk/codec work.
++    renderer.setRenderMode(GfxRenderer::BW); renderer.clearScreen(); drawFrame(false);
++    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
++    loadAttempted = true; failed = !loadImage();
++    if (closing.load()) return;
++  }
++  renderImageViewerGrayscale(renderer, [this](bool gray, bool chrome) { drawFrame(gray, chrome); return true; });
++}
+diff --git a/src/activities/reader/BookImageViewerActivity.h b/src/activities/reader/BookImageViewerActivity.h
+new file mode 100644
+index 0000000..c23a5a1
+--- /dev/null
++++ b/src/activities/reader/BookImageViewerActivity.h
+@@ -0,0 +1,38 @@
++#pragma once
++#include <Memory.h>
++#include <atomic>
++#include <memory>
++#include <string>
++#include "activities/Activity.h"
++#include "BookImageTransform.h"
++class Epub;
++
++class BookImageViewerActivity final : public Activity {
++ public:
++  BookImageViewerActivity(GfxRenderer& renderer, MappedInputManager& input, std::shared_ptr<Epub> book,
++                          std::string source, std::string path);
++  void onEnter() override;
++  void onExit() override;
++  void loop() override;
++  void render(RenderLock&&) override;
++  bool isReaderActivity() const override { return true; }
++  bool allowEdgeSlideGestures() const override { return false; }
++  bool allowFrontlightPanelGesture() const override { return false; }
++  bool allowGlobalHomeSwipeGesture() const override { return false; }
++  bool handleHomeGesture() override { close(); return true; }
++ private:
++  void close();
++  bool loadImage();
++  void drawFrame(bool grayscale, bool chrome = true);
++  std::shared_ptr<Epub> book;
++  std::string source, path, cachePath;
++  HeapByteBuffer pixels; // PSRAM only, <= 576 KiB, allocated once, freed on exit.
++  BookImageTransform transform;
++  int width = 0, height = 0, stride = 0;
++  std::atomic<bool> closing{false};
++  bool loadAttempted = false, failed = false, waitForRelease = true;
++  bool dragging = false, pinching = false, dirty = true;
++  float lastSpan = 0, lastCenterX = 0, lastCenterY = 0;
++  int lastX = 0, lastY = 0;
++  unsigned long lastDraw = 0;
++};
+diff --git a/test/book_image_viewer/BookImageCacheTest.cpp b/test/book_image_viewer/BookImageCacheTest.cpp
+new file mode 100644
+index 0000000..a0281dc
+--- /dev/null
++++ b/test/book_image_viewer/BookImageCacheTest.cpp
+@@ -0,0 +1,28 @@
++#include <GfxRenderer.h>
++#include <HalStorage.h>
++#include <JPEGDEC.h>
++#include <JpegToFramebufferConverter.h>
++#include <cassert>
++#include <algorithm>
++int main() {
++  fakeheap::reset(); Storage.reset(); jpegdec_test::reset();
++  Storage.put("image.jpg",{0xff,0xd8,0xff,0xd9});
++  jpegdec_test::width=912; jpegdec_test::height=608;
++  GfxRenderer renderer;
++  RenderConfig config{}; config.maxWidth=912;config.maxHeight=608;config.useExactDimensions=true;
++  config.cacheOnly=true;config.cachePath="viewer.pxc";config.useDithering=false;
++  JpegToFramebufferConverter decoder;
++  assert(decoder.decodeToFramebuffer("image.jpg",renderer,config));
++  const auto& bytes=Storage.bytes("viewer.pxc");
++  assert(bytes.size()==4+228*608);
++  // Every pixel, including right/bottom pixels outside the screen, is shade 1.
++  assert(std::all_of(bytes.begin()+4,bytes.end(),[](uint8_t v){return v==0x55;}));
++  const auto* fb=renderer.getWriteTarget();
++  assert(std::all_of(fb,fb+800*480/8,[](uint8_t v){return v==0xff;}));
++  config.cachePath="cancelled.pxc";
++  config.cancelled=[](void*){return true;};
++  assert(!decoder.decodeToFramebuffer("image.jpg",renderer,config));
++  assert(!Storage.exists("cancelled.pxc"));
++  assert(Storage.openHandles("image.jpg")==0);
++  assert(fakeheap::live.empty());
++}
+diff --git a/test/book_image_viewer/BookImageTransformTest.cpp b/test/book_image_viewer/BookImageTransformTest.cpp
+new file mode 100644
+index 0000000..699b381
+--- /dev/null
++++ b/test/book_image_viewer/BookImageTransformTest.cpp
+@@ -0,0 +1,23 @@
++#include "activities/reader/BookImageTransform.h"
++#include <cassert>
++#include <cmath>
++static bool near(float a, float b) { return std::abs(a-b) < 0.01f; }
++int main() {
++  BookImageTransform t;
++  t.reset(1200, 800, 480, 800);
++  assert(near(t.fit, .4f) && near(t.x, 0) && near(t.y, 240));
++  t.zoom(4, 240, 400);
++  assert(near(t.scale, 1.6f) && near((240-t.x)/t.scale,600) && near((400-t.y)/t.scale,400));
++  t.pan(100000,100000); assert(near(t.x,0) && near(t.y,0));
++  t.pan(-100000,-100000); assert(near(t.x,480-1920) && near(t.y,800-1280));
++  t.zoom(.0001f, 20, 20); assert(near(t.scale,t.fit) && near(t.x,0) && near(t.y,240));
++  t.zoom(100000,240,400); assert(near(t.scale,t.fit*8));
++  // Pinch translation moves both axes while preserving the focal point.
++  t.reset(1000,1000,480,800); t.zoom(4,240,400);
++  const float beforeX=t.x, beforeY=t.y;
++  t.zoom(1,240,400,15,-20); assert(near(t.x,beforeX+15) && near(t.y,beforeY-20));
++  // Landscape and very thin images remain centred on the axis that fits.
++  t.reset(100,2000,800,480); t.zoom(2,400,240); t.pan(-1000,30);
++  assert(near(t.x,(800-100*t.scale)/2));
++  t.reset(0,0,0,0); assert(t.scale>0 && std::isfinite(t.scale));
++}
+diff --git a/test/book_image_viewer/CMakeLists.txt b/test/book_image_viewer/CMakeLists.txt
+new file mode 100644
+index 0000000..625802e
+--- /dev/null
++++ b/test/book_image_viewer/CMakeLists.txt
+@@ -0,0 +1,14 @@
++add_executable(book_image_transform_test BookImageTransformTest.cpp)
++target_include_directories(book_image_transform_test PRIVATE ${REPO_ROOT}/src)
++target_compile_options(book_image_transform_test PRIVATE -UNDEBUG)
++add_test(NAME book_image_transform COMMAND book_image_transform_test)
++add_executable(book_image_cache_test BookImageCacheTest.cpp
++ ${REPO_ROOT}/lib/Epub/Epub/converters/JpegToFramebufferConverter.cpp
++ ${REPO_ROOT}/lib/Epub/Epub/converters/ImageToFramebufferDecoder.cpp)
++target_include_directories(book_image_cache_test PRIVATE stubs
++ ${REPO_ROOT}/test/memory_policy/jpeg_decoder_stubs ${REPO_ROOT}/test/memory_policy/stubs
++ ${REPO_ROOT}/lib/Epub/Epub/converters ${REPO_ROOT}/lib/Epub
++ ${REPO_ROOT}/lib/Memory ${REPO_ROOT}/lib/MemoryBudget ${REPO_ROOT}/lib/GfxRenderer)
++target_compile_definitions(book_image_cache_test PRIVATE ARDUINO_ARCH_ESP32=1 CROSSINK_MEMORY_TEST=1)
++target_compile_options(book_image_cache_test PRIVATE -UNDEBUG)
++add_test(NAME book_image_cache COMMAND book_image_cache_test)
+diff --git a/test/book_image_viewer/stubs/GfxRenderer.h b/test/book_image_viewer/stubs/GfxRenderer.h
+new file mode 100644
+index 0000000..9ddc67f
+--- /dev/null
++++ b/test/book_image_viewer/stubs/GfxRenderer.h
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++class GfxRenderer {
++ public:
++  enum RenderMode { BW, GRAYSCALE_MSB, GRAYSCALE_LSB };
++  enum Orientation { Portrait, LandscapeClockwise, PortraitInverted, LandscapeCounterClockwise };
++
++  int getScreenWidth() const { return width; }
++  int getScreenHeight() const { return height; }
++  int getDisplayWidth() const { return width; }
++  int getDisplayHeight() const { return height; }
++  uint16_t getDisplayWidthBytes() const { return static_cast<uint16_t>((width + 7) / 8); }
++  uint8_t* getWriteTarget() { return framebuffer.data(); }
++  int getWriteOriginY() const { return 0; }
++  int getWriteRows() const { return height; }
++  RenderMode getRenderMode() const { return BW; }
++  bool monochromeImages() const { return false; }
++  bool transparentImageBackground() const { return false; }
++  bool isDisplayInverted() const { return false; }
++  bool grayPlanesAreAbsolute() const { return false; }
++  void screenToPanel(int x, int y, int& panelX, int& panelY) const { panelX = x; panelY = y; }
++  Orientation getOrientation() const { return LandscapeCounterClockwise; }
++
++ private:
++  static constexpr int width = 800;
++  static constexpr int height = 480;
++  std::vector<uint8_t> framebuffer = std::vector<uint8_t>((width + 7) / 8 * height, 0xff);
++};
+diff --git a/test/book_image_viewer/stubs/JPEGDEC.h b/test/book_image_viewer/stubs/JPEGDEC.h
+new file mode 100644
+index 0000000..c0d0364
+--- /dev/null
++++ b/test/book_image_viewer/stubs/JPEGDEC.h
+@@ -0,0 +1,95 @@
++#pragma once
++
++#include <cstdint>
++#include <algorithm>
++#include <cstring>
++
++struct JPEGFILE {
++  int32_t iPos = 0;
++  int32_t iSize = 0;
++  void* fHandle = nullptr;
++};
++
++struct JPEGDRAW {
++  int x = 0;
++  int y = 0;
++  int iWidth = 0;
++  int iHeight = 0;
++  int iWidthUsed = 0;
++  int iBpp = 0;
++  uint16_t* pPixels = nullptr;
++  void* pUser = nullptr;
++};
++
++using JPEG_READ_CALLBACK = int32_t(JPEGFILE*, uint8_t*, int32_t);
++using JPEG_SEEK_CALLBACK = int32_t(JPEGFILE*, int32_t);
++using JPEG_DRAW_CALLBACK = int(JPEGDRAW*);
++using JPEG_OPEN_CALLBACK = void*(const char*, int32_t*);
++using JPEG_CLOSE_CALLBACK = void(void*);
++
++inline constexpr int JPEG_MODE_PROGRESSIVE = 1;
++inline constexpr int EIGHT_BIT_GRAYSCALE = 3;
++inline constexpr int JPEG_SCALE_HALF = 2;
++inline constexpr int JPEG_SCALE_QUARTER = 4;
++inline constexpr int JPEG_SCALE_EIGHTH = 8;
++
++namespace jpegdec_test {
++inline int openResult = 1;
++inline int decodeResult = 1;
++inline int closeCalls = 0;
++inline int width = 320;
++inline int height = 240;
++
++inline void reset() {
++  openResult = 1;
++  decodeResult = 1;
++  closeCalls = 0;
++  width = 320;
++  height = 240;
++}
++}  // namespace jpegdec_test
++
++class JPEGDEC {
++ public:
++  int open(const char* filename, JPEG_OPEN_CALLBACK* openCallback, JPEG_CLOSE_CALLBACK* closeCallback,
++           JPEG_READ_CALLBACK*, JPEG_SEEK_CALLBACK*, JPEG_DRAW_CALLBACK* callback) {
++    callback_ = callback;
++    closeCallback_ = closeCallback;
++    handle_ = (*openCallback)(filename, &file_.iSize);
++    file_.fHandle = handle_;
++    if (!handle_) return 0;
++    return jpegdec_test::openResult;
++  }
++
++  int openRAM(uint8_t*, int, JPEG_DRAW_CALLBACK*) { return jpegdec_test::openResult; }
++
++  void close() {
++    ++jpegdec_test::closeCalls;
++    if (closeCallback_) (*closeCallback_)(handle_);
++  }
++
++  int getLastError() const { return 77; }
++  int getWidth() const { return jpegdec_test::width; }
++  int getHeight() const { return jpegdec_test::height; }
++  int getJPEGType() const { return 0; }
++  void setPixelType(int) {}
++  void setUserPointer(void* user) { user_ = user; }
++  int decode(int, int, int) {
++    if (!jpegdec_test::decodeResult) return 0;
++    uint16_t data[128]; std::memset(data, 0x55, sizeof(data));
++    for (int y=0; y<jpegdec_test::height; y+=16) for(int x=0;x<jpegdec_test::width;x+=16) {
++      JPEGDRAW draw; draw.x=x;draw.y=y;draw.iWidth=16;draw.iWidthUsed=std::min(16,jpegdec_test::width-x);
++      draw.iHeight=std::min(16,jpegdec_test::height-y);draw.pPixels=data;draw.pUser=user_;
++      if (!callback_(&draw)) return 0;
++    }
++    return 1;
++  }
++
++ private:
++  JPEG_DRAW_CALLBACK* callback_ = nullptr;
++  void* user_ = nullptr;
++  JPEGFILE file_{};
++  void* handle_ = nullptr;
++  JPEG_CLOSE_CALLBACK* closeCallback_ = nullptr;
++  uint8_t padding_[128]{};
++};
