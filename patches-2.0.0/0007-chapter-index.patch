@@ -123,10 +123,10 @@ index 2bf892e02dbe209ec14458b3bbb1a457d54dba79..26e3be6e80ec2868073488f88e326355
  add_subdirectory(unique_codepoint_set)
 diff --git a/test/collapsible_toc/CMakeLists.txt b/test/collapsible_toc/CMakeLists.txt
 new file mode 100644
-index 0000000..3e1088e
+index 0000000..686567f
 --- /dev/null
 +++ b/test/collapsible_toc/CMakeLists.txt
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,21 @@
 +add_executable(collapsible_toc_test CollapsibleTocTest.cpp)
 +target_include_directories(collapsible_toc_test PRIVATE ${REPO_ROOT}/src)
 +target_compile_options(collapsible_toc_test PRIVATE -UNDEBUG)
@@ -136,6 +136,18 @@ index 0000000..3e1088e
 +target_include_directories(full_chapter_indexing_test PRIVATE ${REPO_ROOT}/src)
 +target_compile_options(full_chapter_indexing_test PRIVATE -UNDEBUG)
 +add_test(NAME full_chapter_indexing COMMAND full_chapter_indexing_test)
++
++find_package(Python3 COMPONENTS Interpreter REQUIRED)
++set(CHAPTER_COUNTER ${CMAKE_CURRENT_BINARY_DIR}/ChapterCounter.inc ${CMAKE_CURRENT_BINARY_DIR}/ChapterCounterCache.inc)
++add_custom_command(OUTPUT ${CHAPTER_COUNTER}
++  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractChapterCounter.py
++    ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.h
++    ${CHAPTER_COUNTER}
++  DEPENDS ExtractChapterCounter.py ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.h)
++add_executable(chapter_counter_test ChapterCounterTest.cpp ${CHAPTER_COUNTER})
++target_include_directories(chapter_counter_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${REPO_ROOT}/lib/Epub)
++target_compile_options(chapter_counter_test PRIVATE -UNDEBUG)
++add_test(NAME full_chapter_counter COMMAND chapter_counter_test)
 diff --git a/test/collapsible_toc/CollapsibleTocTest.cpp b/test/collapsible_toc/CollapsibleTocTest.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..98124a8f23d7155a5fb6bad2a68754a9d1b5362a
@@ -173,14 +185,14 @@ index 0000000000000000000000000000000000000000..98124a8f23d7155a5fb6bad2a68754a9
 +  std::cout << "Collapsible chapter tests passed\n";
 +}
 diff --git a/CHANGELOG.md b/CHANGELOG.md
-index 1ca5840..2436103 100644
+index 1ca5840..afdcd56 100644
 --- a/CHANGELOG.md
 +++ b/CHANGELOG.md
 @@ -5,6 +5,8 @@
  - The reader’s swipe-down drawer has a Library shortcut. Display → Frontlight offers independent black border widths from 0 to 16 pixels on each edge to mask light leakage.
  - crASHink adds a reader Library shortcut and independent frontlight leakage borders.
 
-+- Add Full Chapter indexing alongside Incremental and Full Section: cache the current logical chapter across its internal EPUB sections, one section at a time.
++- Use the same whole-chapter range for indexing and page totals, including TOC-derived chapters, and leave optional SD-font advance tables out of Full Chapter builds to preserve layout headroom. Add Full Chapter indexing alongside Incremental and Full Section: cache the current logical chapter across its internal EPUB sections, one section at a time.
 +
  ## [v2.0.0] - 2026-11-24
 
@@ -532,7 +544,7 @@ index 4f4e03c..5310d3f 100644
  bool isEpub(const std::string& path) {
    const auto n = path.size();
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index 02c1e05..5d07be0 100644
+index 02c1e05..f422340 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
 @@ -1,3 +1,4 @@
@@ -549,7 +561,17 @@ index 02c1e05..5d07be0 100644
      EpubRenderMode usedRenderMode = selectedRenderMode;
      const bool buildingFootnotePreview = !pendingFootnotePreviewAnchor.empty();
      bool loadedSection = false;
-@@ -7688,6 +7689,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+@@ -7234,6 +7235,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+                                     pendingClippingIndex != UINT16_MAX || pendingParagraphIndex != UINT16_MAX;
+         bool buildSucceeded = false;
+         if (needsFullBuild) {
++          buildOptions.deferAdvancePrewarm = SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_CHAPTER;
++          if (buildOptions.deferAdvancePrewarm)
++            releaseReaderSdFontCachesForLowMemory(renderer, "ERS", "Full Chapter layout reserve");
+           showIndexingPopup();
+           {
+             GfxRenderer::FrameBufferLoan loan(renderer);
+@@ -7688,6 +7692,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
    applyDeferredReposition();
 
    if (!activeFootnotePreview) {
@@ -557,7 +579,7 @@ index 02c1e05..5d07be0 100644
      refreshStableTextProgress();
      refreshBookPageEstimate();
      refreshChapterGroupEstimate(viewportWidth, viewportHeight);
-@@ -7828,6 +7830,66 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+@@ -7828,6 +7833,67 @@ void EpubReaderActivity::render(RenderLock&& lock) {
    }
  }
 
@@ -608,6 +630,7 @@ index 02c1e05..5d07be0 100644
 +      announced = true;
 +    }
 +    SectionBuildOptions options;
++    options.deferAdvancePrewarm = true;
 +    options.shouldCancel = [](void* context) {
 +      return static_cast<EpubReaderActivity*>(context)->silentPrefetchCancelRequested.load(std::memory_order_relaxed);
 +    };
@@ -624,6 +647,33 @@ index 02c1e05..5d07be0 100644
  void EpubReaderActivity::silentIndexNextChapterIfNeeded(const uint16_t viewportWidth, const uint16_t viewportHeight) {
    if (SETTINGS.indexingMethod != CrossPointSettings::INDEXING_FULL_SECTION || activeFootnotePreview || !epub ||
        !section || section->isBuilding() || section->isPartial() || section->pageCount == 0) {
+@@ -9548,8 +9614,16 @@ void EpubReaderActivity::refreshChapterGroupEstimate(const uint16_t viewportWidt
+
+   int firstSpineIndex = currentSpineIndex;
+   int lastSpineIndex = currentSpineIndex;
+-  if (!epub->resolveChapterGroupRange(currentSpineIndex, firstSpineIndex, lastSpineIndex) ||
+-      firstSpineIndex == lastSpineIndex) {
++  if (SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_CHAPTER) {
++    // Use the same logical chapter for indexing and the displayed page total,
++    // including TOC-derived grouping when there is no importer manifest.
++    const auto range = fullChapterIndexing::resolve(*epub, currentSpineIndex);
++    firstSpineIndex = range.first;
++    lastSpineIndex = range.last;
++  } else {
++    epub->resolveChapterGroupRange(currentSpineIndex, firstSpineIndex, lastSpineIndex);
++  }
++  if (firstSpineIndex == lastSpineIndex) {
+     chapterGroupEstimate = {};
+     return;
+   }
+@@ -9577,6 +9651,7 @@ void EpubReaderActivity::refreshChapterGroupEstimate(const uint16_t viewportWidt
+   mix(SETTINGS.wordSpacing);
+   mix(SETTINGS.characterSpacing);
+   mix(SETTINGS.epubRenderMode);
++  mix(SETTINGS.indexingMethod);
+   if (chapterGroupEstimate.valid && chapterGroupEstimate.currentSpineIndex == currentSpineIndex &&
+       chapterGroupEstimate.settingsSignature == signature) {
+     return;
 diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
 index 400109a..f3df77c 100644
 --- a/src/activities/reader/EpubReaderActivity.h
@@ -808,3 +858,85 @@ index 15c843d..a442345 100644
    EXPECT_EQ(b.values[Reader_screenMarginHorizontal], 5);
  }
  TEST(SupportInfo, UnresolvedLegacyCustomFontSizeNeverLooksEffective) {
+diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
+index d39ac9f..0f241fa 100644
+--- a/lib/Epub/Epub/Section.cpp
++++ b/lib/Epub/Epub/Section.cpp
+@@ -767,6 +767,7 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
+   } else {
+     visitor.setRuled(spec.ruled);
+     visitor.setPublisherFonts(spec.publisherFonts);
++    visitor.setDeferAdvancePrewarm(buildOptions.deferAdvancePrewarm);
+     success = visitor.beginParse();
+   }
+   while (success && !cancelled) {
+diff --git a/test/collapsible_toc/ChapterCounterTest.cpp b/test/collapsible_toc/ChapterCounterTest.cpp
+new file mode 100644
+index 0000000..54da004
+--- /dev/null
++++ b/test/collapsible_toc/ChapterCounterTest.cpp
+@@ -0,0 +1,50 @@
++#include <algorithm>
++#include <cassert>
++#include <cstdint>
++#include <cstddef>
++#include "Epub/PageCountEstimator.h"
++struct Section {
++  int currentPage = 0;
++  int pages = 30;
++  uint64_t estimatedProtectedImageUnits() const { return 0; }
++  uint64_t estimatedNonImageProjectionUnits() const { return uint64_t(pages) * PageCountEstimator::kUnitsPerPage; }
++  bool isBuilding() const { return false; }
++  bool isPartial() const { return false; }
++};
++struct Epub {
++  size_t getCumulativeSpineItemSize(int i) const { return (i + 1) * 10000; }
++};
++struct EpubReaderActivity {
++#include "ChapterCounterCache.inc"
++  Section* section = nullptr;
++  Epub* epub = nullptr;
++  int currentSpineIndex = 1;
++  bool resolveChapterGroupPageProgress(int&, int&, float&, bool&) const;
++};
++#include "ChapterCounter.inc"
++int main() {
++  Epub epub;
++  Section section;
++  EpubReaderActivity reader;
++  reader.epub = &epub;
++  reader.section = &section;
++  auto& cache = reader.chapterGroupEstimate;
++  cache.valid = true;
++  cache.currentSpineIndex = 1;
++  // A 30-page internal file is only one part of a 100-page logical chapter.
++  cache.knownSiblingNonImageUnits = uint64_t(70) * PageCountEstimator::kUnitsPerPage;
++  cache.precedingKnownNonImageUnits = uint64_t(20) * PageCountEstimator::kUnitsPerPage;
++  cache.knownSiblingBytes = 30000;
++  int current = 0, total = 0;
++  float progress = 0;
++  bool estimated = true;
++  assert(reader.resolveChapterGroupPageProgress(current, total, progress, estimated));
++  assert(total == 100 && current == 21 && !estimated);
++  section.currentPage = 29;
++  assert(reader.resolveChapterGroupPageProgress(current, total, progress, estimated));
++  assert(total == 100 && current == 50 && !estimated);
++  cache.unknownSiblingCount = 1;
++  cache.unknownSiblingBytes = 10000;
++  assert(reader.resolveChapterGroupPageProgress(current, total, progress, estimated));
++  assert(total > 100 && estimated);
++}
+diff --git a/test/collapsible_toc/ExtractChapterCounter.py b/test/collapsible_toc/ExtractChapterCounter.py
+new file mode 100644
+index 0000000..dd8d8fd
+--- /dev/null
++++ b/test/collapsible_toc/ExtractChapterCounter.py
+@@ -0,0 +1,8 @@
++from pathlib import Path
++import sys
++s=Path(sys.argv[1]).read_text()
++a=s.index('bool EpubReaderActivity::resolveChapterGroupPageProgress(')
++b=s.index('\n}',a)+2
++Path(sys.argv[3]).write_text(s[a:b])
++h=Path(sys.argv[2]).read_text();a=h.index('  struct ChapterGroupEstimateCache {');b=h.index(' chapterGroupEstimate;',a)+len(' chapterGroupEstimate;')
++Path(sys.argv[4]).write_text(h[a:b])

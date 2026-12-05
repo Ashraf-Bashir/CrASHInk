@@ -195,15 +195,19 @@ index e4a3633bfbdef5fcd20f8986aacfa1ab1c883093..f348d9c62a19b230e6e6297802a25c9d
    ChapterHtmlSlimParser::startElement(&parser, "ol", nullptr);
    ChapterHtmlSlimParser::startElement(&parser, "li", nullptr);
 diff --git a/docs/file-formats.md b/docs/file-formats.md
-index 8ce817f..d109924 100644
+index 8ce817f..d388489 100644
 --- a/docs/file-formats.md
 +++ b/docs/file-formats.md
-@@ -1190,7 +1190,15 @@ and at their exact dimensions; mismatches fall back to the source EPUB image.
+@@ -1190,7 +1190,19 @@ and at their exact dimensions; mismatches fall back to the source EPUB image.
 
  ## `section.bin`
 
 -### Version 118 (current release)
-+### Version 120 (current release)
++### Version 121 (current release)
++
++Generated verse content is preserved even with publisher styling disabled, and grey ink also applies to weighted glyphs. Complete sections use 121 and partial sections use `0xEA`, invalidating earlier pages without verse numbers.
++
++### Version 120
 +
 +Complete sections use version 120 and partial sections use `0xE9`. Generated inline attribute text retains its publisher size and grey ink. Its source-range entry uses start `UINT32_MAX` and end `0..255` for ink luminance; it never contributes source coordinates or selectable quote text. Both complete and partial layouts rebuild once.
 +
@@ -216,7 +220,7 @@ index 8ce817f..d109924 100644
  Complete sections use version 118 and partial sections use `0xE7`. Block-styled spans can affect pagination. In the optional per-word font-size byte, bits 0–5 store the point size, bit 6 marks a black background on the preceding space, and bit 7 hides the glyphs while retaining their layout width.
 
 diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
-index d39ac9f..ad0ce97 100644
+index d39ac9f..fd8a7b4 100644
 --- a/lib/Epub/Epub/Section.cpp
 +++ b/lib/Epub/Epub/Section.cpp
 @@ -52,11 +52,13 @@ constexpr uint32_t SECTION_CACHE_MAGIC = 0x535843FF;  // bytes: 0xFF, "CXS"
@@ -226,20 +230,61 @@ index d39ac9f..ad0ce97 100644
 -constexpr uint8_t SECTION_FILE_VERSION = 118;
 +// v119: Heading words remain bold even under publisher normal-weight overrides.
 +// v120: Generated inline text carries ink without contributing source coordinates.
-+constexpr uint8_t SECTION_FILE_VERSION = 120;
++constexpr uint8_t SECTION_FILE_VERSION = 121;
  // Suspended incremental build: valid pages plus LUTs and a parse-watermark trailer.
  // Change this with layout or payload changes so stale partial pages cannot resume
  // under a different layout contract.
 -constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xE7;
-+constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xE9;
++constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xEA;
  constexpr uint32_t HEADER_SIZE =
      sizeof(bool) + 4 * sizeof(uint32_t) + sizeof(PublisherFonts) + sizeof(SECTION_CACHE_MAGIC) + sizeof(uint8_t) +
      sizeof(int) + sizeof(float) + sizeof(bool) + sizeof(bool) + sizeof(uint8_t) + sizeof(uint16_t) + sizeof(uint16_t) +
+@@ -682,11 +684,11 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
+   std::string imageBasePath = epub->getCachePath() + "/img_" + std::to_string(spineIndex) + "_";
+
+   CssParser* cssParser = nullptr;
+-  if (embeddedStyle) {
++  {
+     cssParser = epub->getCssParser();
+     if (cssParser) {
+       const auto cssHeapBefore = MemoryBudget::snapshot();
+-      const bool cssLoaded = cssParser->loadFromCache();
++      const bool cssLoaded = cssParser->loadFromCache(!embeddedStyle);
+       const auto cssHeapAfter = MemoryBudget::snapshot();
+       LOG_DBG("SCT", "CSS cache load: ok=%u partial=%u rules=%u free=%u->%u delta=%d maxAlloc=%u->%u delta=%d",
+               cssLoaded ? 1U : 0U, cssParser->isCachePartial() ? 1U : 0U, static_cast<unsigned>(cssParser->ruleCount()),
+@@ -1026,11 +1028,11 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const SectionBuildOptions
+   ctx->contentBase = (lastSlash != std::string::npos) ? localPath.substr(0, lastSlash + 1) : "";
+   ctx->imageBasePath = epub->getCachePath() + "/img_" + std::to_string(spineIndex) + "_";
+
+-  if (embeddedStyle) {
++  {
+     ctx->cssParser = epub->getCssParser();
+     if (ctx->cssParser) {
+       const auto cssHeapBefore = MemoryBudget::snapshot();
+-      const bool cssLoaded = ctx->cssParser->loadFromCache();
++      const bool cssLoaded = ctx->cssParser->loadFromCache(!embeddedStyle);
+       const auto cssHeapAfter = MemoryBudget::snapshot();
+       LOG_DBG("SCT", "CSS cache load: ok=%u partial=%u rules=%u free=%u->%u delta=%d maxAlloc=%u->%u delta=%d",
+               cssLoaded ? 1U : 0U, ctx->cssParser->isCachePartial() ? 1U : 0U,
 diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
-index 61a2fb0..4f29d17 100644
+index 61a2fb0..2e1670a 100644
 --- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
 +++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
-@@ -1131,7 +1131,7 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
+@@ -451,8 +451,10 @@ void ChapterHtmlSlimParser::applyDirectionToEntry(StyleStackEntry& entry, const
+   }
+ }
+
+-void ChapterHtmlSlimParser::applyInlineFontSize(StyleStackEntry& entry, const CssStyle& css, const char* tag) {
+-  if (!embeddedStyle || isLightMode() || tableDepth || isHeaderOrBlock(tag) || !css.hasFontSize()) return;
++void ChapterHtmlSlimParser::applyInlineFontSize(StyleStackEntry& entry, const CssStyle& css, const char* tag,
++                                                bool generated) {
++  if ((!generated && (!embeddedStyle || isLightMode())) || tableDepth || isHeaderOrBlock(tag) || !css.hasFontSize())
++    return;
+   const auto base = renderer.getFontPointSize(fontId);
+   if (!base) return;
+   const float parent =
+@@ -1131,7 +1133,7 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
    }
 
    // Determine font style from depth-based tracking and CSS effective style
@@ -248,7 +293,7 @@ index 61a2fb0..4f29d17 100644
    const bool isItalic = italicUntilDepth < depth || effectiveItalic;
    const bool isUnderline = underlineUntilDepth < depth || effectiveUnderline;
    const bool isStrikethrough = strikethroughUntilDepth < depth || effectiveStrikethrough;
-@@ -1196,12 +1196,12 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
+@@ -1196,12 +1198,12 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
 
    // flush the buffer
    partWordBuffer[partWordBufferIndex] = '\0';
@@ -267,7 +312,34 @@ index 61a2fb0..4f29d17 100644
    currentTextRunBytes = static_cast<uint16_t>(
        std::min<size_t>(currentTextRunBytes + static_cast<size_t>(partWordBufferIndex), UINT16_MAX));
    partWordBufferIndex = 0;
-@@ -3763,6 +3763,28 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+@@ -2389,7 +2391,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+     cssStyle.defined.paddingTop = cssStyle.defined.paddingBottom = 1;
+     cssStyle.defined.paddingLeft = cssStyle.defined.paddingRight = 1;
+   }
+-  if (self->cssParser) {
++  if (self->embeddedStyle && self->cssParser) {
+     cssStyle.applyOver(self->usesSimpleCssLookup()
+                            ? self->cssParser->resolveStyle(name, classAttr)
+                            : self->cssParser->resolveStyle(name, classAttr, self->ancestorStack_, idAttr));
+@@ -2827,7 +2829,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+       // Skip hidden images and retain explicit block placement in all render modes.
+       bool displayBlockImage = false;
+       bool displayInlineImage = false;
+-      if (self->cssParser) {
++      if (self->embeddedStyle && self->cssParser) {
+         CssStyle imgDisplayStyle = self->usesSimpleCssLookup()
+                                        ? self->cssParser->resolveStyle("img", classAttr)
+                                        : self->cssParser->resolveStyle("img", classAttr, self->ancestorStack_);
+@@ -2939,7 +2941,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+                 const float emSize = static_cast<float>(self->renderer.getFontAscenderSize(self->fontId));
+                 CssStyle imgStyle;
+                 if (!self->isLightMode()) {
+-                  imgStyle = self->cssParser
++                  imgStyle = (self->embeddedStyle && self->cssParser)
+                                  ? (self->usesSimpleCssLookup()
+                                         ? self->cssParser->resolveStyle("img", classAttr)
+                                         : self->cssParser->resolveStyle("img", classAttr, self->ancestorStack_))
+@@ -3763,6 +3765,36 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
      }
    }
 
@@ -283,10 +355,18 @@ index 61a2fb0..4f29d17 100644
 +      if (length && length <= 256) {
 +        self->flushPartWordBuffer();
 +        self->nextWordContinues = false;
++        const auto savedSize = self->effectiveInlineFontSize;
++        if (!self->embeddedStyle || self->isLightMode()) {
++          const auto generatedStyle = self->cssParser->resolveStyle(name, classAttr, self->ancestorStack_, idAttr);
++          StyleStackEntry generatedSize;
++          self->applyInlineFontSize(generatedSize, generatedStyle, name, true);
++          if (generatedSize.fontSize) self->effectiveInlineFontSize = generatedSize.fontSize;
++        }
 +        self->syntheticCharacterData = true;
 +        self->generatedInk = self->cssParser->textLuminance(name, classAttr, self->ancestorStack_, idAttr);
 +        self->characterData(userData, value, static_cast<int>(length));
 +        self->flushPartWordBuffer();
++        self->effectiveInlineFontSize = savedSize;
 +        self->generatedInk = -1;
 +        self->syntheticCharacterData = false;
 +        self->nextWordContinues = false;
@@ -297,7 +377,7 @@ index 61a2fb0..4f29d17 100644
    self->pushCssAncestor(self->depth, name, classAttr, idAttr);
    self->depth += 1;
 diff --git a/test/chapter_html_slim_parser/CMakeLists.txt b/test/chapter_html_slim_parser/CMakeLists.txt
-index fc07914..5d2acb8 100644
+index fc07914..776c340 100644
 --- a/test/chapter_html_slim_parser/CMakeLists.txt
 +++ b/test/chapter_html_slim_parser/CMakeLists.txt
 @@ -19,6 +19,7 @@ target_include_directories(ChapterHtmlSlimParserTest PRIVATE
@@ -308,7 +388,7 @@ index fc07914..5d2acb8 100644
    ${REPO_ROOT}/lib/MiniBidi
    ${REPO_ROOT}/lib/Utf8
    ${REPO_ROOT}/lib/XmlParserUtils
-@@ -32,3 +33,24 @@ target_link_libraries(ChapterHtmlSlimParserTest PRIVATE
+@@ -32,3 +33,36 @@ target_link_libraries(ChapterHtmlSlimParserTest PRIVATE
  )
 
  gtest_discover_tests(ChapterHtmlSlimParserTest)
@@ -323,16 +403,28 @@ index fc07914..5d2acb8 100644
 +gtest_discover_tests(ChapterHeadingBoldTest)
 +
 +find_package(Python3 COMPONENTS Interpreter REQUIRED)
-+set(SELECTABLE_VERSE_WORDS ${CMAKE_CURRENT_BINARY_DIR}/SelectableVerseWords.inc)
++set(SELECTABLE_VERSE_WORDS ${CMAKE_CURRENT_BINARY_DIR}/SelectableVerseWords.inc ${CMAKE_CURRENT_BINARY_DIR}/TouchVerseWords.inc)
 +add_custom_command(OUTPUT ${SELECTABLE_VERSE_WORDS}
 +  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractSelectableVerseWords.py
-+    ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp ${SELECTABLE_VERSE_WORDS}
-+  DEPENDS ExtractSelectableVerseWords.py ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp)
++    ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp ${CMAKE_CURRENT_BINARY_DIR}/SelectableVerseWords.inc
++    ${REPO_ROOT}/src/activities/reader/DictionaryWordSelectActivity.cpp ${CMAKE_CURRENT_BINARY_DIR}/TouchVerseWords.inc
++  DEPENDS ExtractSelectableVerseWords.py ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp
++    ${REPO_ROOT}/src/activities/reader/DictionaryWordSelectActivity.cpp)
 +add_executable(GeneratedVerseTest GeneratedVerseTest.cpp ${HEADING_SOURCES} ${SELECTABLE_VERSE_WORDS})
 +target_include_directories(GeneratedVerseTest PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 +target_include_directories(GeneratedVerseTest PRIVATE ${HEADING_INCLUDES})
 +target_link_libraries(GeneratedVerseTest PRIVATE crosspoint_test_common GTest::gtest_main expat)
 +gtest_discover_tests(GeneratedVerseTest)
++
++set(WEIGHTED_VERSE_INK ${CMAKE_CURRENT_BINARY_DIR}/WeightedVerseInk.inc)
++add_custom_command(OUTPUT ${WEIGHTED_VERSE_INK}
++  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractWeightedVerseInk.py
++    ${REPO_ROOT}/lib/GfxRenderer/GfxRenderer.cpp ${WEIGHTED_VERSE_INK}
++  DEPENDS ExtractWeightedVerseInk.py ${REPO_ROOT}/lib/GfxRenderer/GfxRenderer.cpp)
++add_executable(WeightedVerseInkTest WeightedVerseInkTest.cpp ${WEIGHTED_VERSE_INK})
++target_include_directories(WeightedVerseInkTest PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${REPO_ROOT}/lib/GfxRenderer)
++target_link_libraries(WeightedVerseInkTest PRIVATE GTest::gtest_main)
++gtest_discover_tests(WeightedVerseInkTest)
 diff --git a/test/chapter_html_slim_parser/ChapterHeadingBoldTest.cpp b/test/chapter_html_slim_parser/ChapterHeadingBoldTest.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..f35882899240fd20b1f833da8e6a2f793053e70c
@@ -381,20 +473,20 @@ index 0000000000000000000000000000000000000000..f35882899240fd20b1f833da8e6a2f79
 +}
 +
 diff --git a/CHANGELOG.md b/CHANGELOG.md
-index cd4dba9..1ca1a31 100644
+index 08df35e..eab3ffb 100644
 --- a/CHANGELOG.md
 +++ b/CHANGELOG.md
 @@ -1,5 +1,7 @@
  ## [Unreleased]
 
-+- Render bounded CSS `:before`/`::before` attribute content, preserving small grey verse markers and italics without shifting source-text anchors. Keep generated verse numbers visible while excluding them from highlights and shared quote text.
++- Keep generated verse numbers with publisher styling disabled and preserve grey ink under font weight adjustments. Render bounded CSS `:before`/`::before` attribute content, preserving small grey verse markers and italics without shifting source-text anchors. Keep generated verse numbers visible while excluding them from highlights and shared quote text.
 +
  ### Fixed
 
  - Offer a configurable RAM icon and percentage beside the other status icons, with tappable diagnostics and migration of previous visibility preferences. Match neighbouring icon spacing and measure the actual percentage width instead of reserving unused space.
 diff --git a/docs/generated-verse-numbers.md b/docs/generated-verse-numbers.md
 new file mode 100644
-index 0000000..4886c74
+index 0000000..6e26a73
 --- /dev/null
 +++ b/docs/generated-verse-numbers.md
 @@ -0,0 +1,17 @@
@@ -411,7 +503,7 @@ index 0000000..4886c74
 +per-word vector or framebuffer. These entries are well-formed but never valid
 +source anchors. Grey glyphs use a small ordered dither in all render planes;
 +ordinary text retains its optimized blitter. CSS cache version 26 and section
-+version 120 rebuild older cached pages automatically.
++version 121 rebuild older cached pages automatically.
 +
 +Tests use the supplied Urantia EPUB stylesheet and all 13,322 marker titles in
 +local extracted fixtures. The copyrighted EPUB and extracts are not committed.
@@ -513,7 +605,7 @@ index e557310..62fa72b 100644
 
   private:
 diff --git a/lib/Epub/Epub/css/CssParser.cpp b/lib/Epub/Epub/css/CssParser.cpp
-index 94dfca2..6ddab51 100644
+index 94dfca2..8c4cc52 100644
 --- a/lib/Epub/Epub/css/CssParser.cpp
 +++ b/lib/Epub/Epub/css/CssParser.cpp
 @@ -1111,6 +1111,89 @@ bool CssParser::processRuleBlockWithStyle(std::string_view selectorGroup, const
@@ -699,8 +791,76 @@ index 94dfca2..6ddab51 100644
      if (pseudo != std::string_view::npos) subject = subject.substr(0, pseudo);
      if (!compoundMatches(subject, tagName, classAttr, idAttr)) continue;
      if (rule.ancestorSelector != "@" && !contextMatches(rule.ancestorSelector, ancestors)) continue;
+@@ -2014,7 +2148,7 @@ bool CssParser::saveToCache(const bool complete, const bool terminal) const {
+   return true;
+ }
+
+-bool CssParser::loadFromCache() {
++bool CssParser::loadFromCache(const bool generatedOnly) {
+   if (cachePath.empty()) {
+     return false;
+   }
+@@ -2088,7 +2222,8 @@ bool CssParser::loadFromCache() {
+     return static_cast<size_t>(file.available()) >= neededBytes;
+   };
+
+-  cacheRuleOffsets_.reserve(ruleCount);
++  const auto selectorIndexOffset = file.position();
++  if (!generatedOnly) cacheRuleOffsets_.reserve(ruleCount);
+   for (uint16_t i = 0; i < ruleCount; ++i) {
+     SelectorEntry entry{};
+     if (file.read(&entry, sizeof(entry)) != sizeof(entry)) {
+@@ -2096,10 +2231,10 @@ bool CssParser::loadFromCache() {
+       cacheRuleOffsets_.clear();
+       return false;
+     }
+-    cacheRuleOffsets_.push_back(entry);
++    if (!generatedOnly) cacheRuleOffsets_.push_back(entry);
+   }
+   cacheIndexLoaded_ = true;
+-  cachedRuleCount_ = cacheRuleOffsets_.size();
++  cachedRuleCount_ = ruleCount;
+
+   bool hydrateSimpleRules = false;
+   size_t hydratedRuleCount = 0;
+@@ -2112,7 +2247,7 @@ bool CssParser::loadFromCache() {
+                                                                      MIN_LARGEST_BLOCK_FOR_RULE_GROWTH)
+                                  : freeHeapBeforeHydrate >= MIN_FREE_HEAP_FOR_CSS_RULE_ARENA &&
+                                        freeHeapBeforeHydrate >= arenaBytes + CSS_RULE_ARENA_MIN_FREE_AFTER_ALLOC;
+-  if (ruleCount > 0 && admitted) {
++  if (ruleCount > 0 && admitted && !generatedOnly) {
+     if (cachedRuleArena_.init(arenaBytes)) {
+       cachedRules_ = arenaNewArray<CachedRule>(cachedRuleArena_, ruleCount);
+       hydrateSimpleRules = cachedRules_ != nullptr;
+@@ -2229,7 +2364,25 @@ bool CssParser::loadFromCache() {
+     }
+   }
+
+-  if (!readFontFaces(file)) return false;
++  if (generatedOnly) {
++    const bool hasGenerated =
++        std::any_of(descendantRules_.begin(), descendantRules_.end(),
++                    [](const DescendantRule& r) { return r.subjectSelector.find(":before\x1f") != std::string::npos; });
++    if (!hasGenerated) {
++      clear();
++      return true;
++    }
++    // Only content-bearing books need the compact disk lookup index. Plain
++    // publisher-style-disabled books retain no CSS rules or font-face arenas.
++    if (!file.seek(selectorIndexOffset)) return false;
++    cacheRuleOffsets_.reserve(ruleCount);
++    for (uint16_t i = 0; i < ruleCount; ++i) {
++      SelectorEntry entry{};
++      if (file.read(&entry, sizeof(entry)) != sizeof(entry)) return false;
++      cacheRuleOffsets_.push_back(entry);
++    }
++  }
++  if (!generatedOnly && !readFontFaces(file)) return false;
+   if (ruleCount > 0 && cachedRuleTableCount_ != cachedRuleCount_ &&
+       ESP.getFreeHeap() >= 16 * 1024 + sizeof(DiskRuleMemoEntry) * DISK_RULE_MEMO_COUNT &&
+       ESP.getMaxAllocHeap() >= sizeof(DiskRuleMemoEntry) * DISK_RULE_MEMO_COUNT) {
 diff --git a/lib/Epub/Epub/css/CssParser.h b/lib/Epub/Epub/css/CssParser.h
-index 4fb6b34..6234114 100644
+index 4fb6b34..2197866 100644
 --- a/lib/Epub/Epub/css/CssParser.h
 +++ b/lib/Epub/Epub/css/CssParser.h
 @@ -66,7 +66,7 @@ class CssParser {
@@ -726,6 +886,15 @@ index 4fb6b34..6234114 100644
    /**
     * Parse an inline style attribute string.
     * @param styleValue The value of a style="" attribute
+@@ -178,7 +185,7 @@ class CssParser {
+    * Clears any existing rules before loading.
+    * @return true if cache was loaded successfully
+    */
+-  bool loadFromCache();
++  bool loadFromCache(bool generatedOnly = false);
+
+   // Estimate the two most useful non-body bitmap sizes from cached stylesheet
+   // declarations without hydrating rules. Heading selectors take priority.
 @@ -197,6 +204,7 @@ class CssParser {
    static constexpr uint8_t CSS_CACHE_FLAG_RULE_LIMIT = 1 << 1;
    static constexpr uint8_t CSS_CACHE_FLAGS = CSS_CACHE_FLAG_PARTIAL | CSS_CACHE_FLAG_RULE_LIMIT;
@@ -735,7 +904,7 @@ index 4fb6b34..6234114 100644
      std::string ancestorSelector;  // e.g. "div", ".chapter", "section.body"
      std::string subjectSelector;   // e.g. "p", ".indent", "p.indent"
 diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
-index 455f016..81c3dc4 100644
+index 455f016..fac1da5 100644
 --- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
 +++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
 @@ -142,6 +142,7 @@ class ChapterHtmlSlimParser {
@@ -746,6 +915,15 @@ index 455f016..81c3dc4 100644
    XML_Parser activeParser = nullptr;
    FsFile parseFile_;
    size_t parseFileOffset_ = 0;
+@@ -196,7 +197,7 @@ class ChapterHtmlSlimParser {
+   bool effectiveSmallCaps = false;
+   bool effectivePreserveWhitespace = false;
+   uint8_t effectiveInlineFontSize = 0;
+-  void applyInlineFontSize(StyleStackEntry& entry, const CssStyle& css, const char* tag);
++  void applyInlineFontSize(StyleStackEntry& entry, const CssStyle& css, const char* tag, bool generated = false);
+
+   struct BoxScope {
+     int depth = 0;
 diff --git a/lib/GfxRenderer/GeneratedTextInk.h b/lib/GfxRenderer/GeneratedTextInk.h
 new file mode 100644
 index 0000000..9567e4d
@@ -761,7 +939,7 @@ index 0000000..9567e4d
 +}
 +}  // namespace generatedTextInk
 diff --git a/lib/GfxRenderer/GfxRenderer.cpp b/lib/GfxRenderer/GfxRenderer.cpp
-index 94ad7f8..0c22330 100644
+index 94ad7f8..3245b16 100644
 --- a/lib/GfxRenderer/GfxRenderer.cpp
 +++ b/lib/GfxRenderer/GfxRenderer.cpp
 @@ -1,4 +1,6 @@
@@ -771,7 +949,16 @@ index 94ad7f8..0c22330 100644
  #include "HighlightDither.h"
  #if CROSSINK_SCALABLE_FONTS
  #include <HalScalableFont.h>
-@@ -1074,6 +1076,17 @@ void GfxRenderer::drawGlyphBitmap(const uint8_t* bitmap, const int width, const
+@@ -941,6 +943,8 @@ static void renderCharWeighted(const GfxRenderer& renderer, GfxRenderer::RenderM
+
+       const int screenX = baseX + gx;
+       const int screenY = baseY + gy;
++      const auto ink = renderer.getTextInkLuminance();
++      if (ink && !generatedTextInk::pixel(ink, 3 - level, screenX, screenY)) continue;
+       if (!is2Bit || renderMode == GfxRenderer::BW) {
+         // Black (also paints over the greys in BW mode). 1-bit fonts draw in every pass, as unweighted.
+         renderer.drawPixel(screenX, screenY, pixelState);
+@@ -1074,6 +1078,17 @@ void GfxRenderer::drawGlyphBitmap(const uint8_t* bitmap, const int width, const
    const glyphBitmap::Plane plane = mode == BW              ? glyphBitmap::Plane::BW
                                     : mode == GRAYSCALE_MSB ? glyphBitmap::Plane::GrayMSB
                                                             : glyphBitmap::Plane::GrayLSB;
@@ -790,7 +977,7 @@ index 94ad7f8..0c22330 100644
  }
 
 diff --git a/lib/GfxRenderer/GfxRenderer.h b/lib/GfxRenderer/GfxRenderer.h
-index cedd016..28a6efb 100644
+index cedd016..4398a93 100644
 --- a/lib/GfxRenderer/GfxRenderer.h
 +++ b/lib/GfxRenderer/GfxRenderer.h
 @@ -129,6 +129,7 @@ class GfxRenderer {
@@ -818,12 +1005,20 @@ index cedd016..28a6efb 100644
    void drawText(int fontId, int x, int y, const char* text, bool black = true,
                  EpdFontFamily::Style style = EpdFontFamily::REGULAR,
                  BidiUtils::BidiBaseDir baseDir = BidiUtils::BidiBaseDir::AUTO, int8_t characterSpacing = 0) const;
+@@ -523,6 +534,7 @@ class GfxRenderer {
+   };
+
+   int8_t getTextWeight() const { return textWeight_; }
++  uint8_t getTextInkLuminance() const { return textInkLuminance_; }
+   void setTextWeight(const int8_t weight) const { textWeight_ = weight < -2 ? -2 : (weight > 2 ? 2 : weight); }
+   void setImageContrast(uint8_t contrast) { imageContrast_ = contrast; }
+   uint8_t getImageContrast() const { return imageContrast_; }
 diff --git a/test/chapter_html_slim_parser/ExtractSelectableVerseWords.py b/test/chapter_html_slim_parser/ExtractSelectableVerseWords.py
 new file mode 100644
-index 0000000..47e0981
+index 0000000..a4fc9cf
 --- /dev/null
 +++ b/test/chapter_html_slim_parser/ExtractSelectableVerseWords.py
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,23 @@
 +from pathlib import Path
 +import sys
 +source = Path(sys.argv[1]).read_text()
@@ -839,12 +1034,20 @@ index 0000000..47e0981
 +Path(sys.argv[2]).write_text(function('bool hasEmSpacePrefix(const char* text)') +
 +    function('template <typename Pages, typename Callback>\nbool forEachPageTextLine') +
 +    function('template <typename Pages, typename Callback>\nbool forEachVisiblePageWord'))
++
++# Execute the production touch selector's pre-numbering skip gate too.
++touch = Path(sys.argv[3]).read_text()
++a = touch.index('    for (uint16_t wordIndex = 0; wordIndex < sourceWordCount; ++wordIndex) {', touch.index('bool DictionaryWordSelectActivity::extractWords()'))
++b = touch.index('      const int wordFontId', a)
++Path(sys.argv[4]).write_text('std::vector<uint16_t> touchWordIndices(const TextBlock& value) {\n'
++  'const TextBlock* block=&value; const uint16_t sourceWordCount=block->wordCount(); int lastSelectableWordIndex=-2;\n'
++  'std::vector<uint16_t> result;\n' + touch[a:b] + 'result.push_back(wordIndex); } return result; }\n')
 diff --git a/test/chapter_html_slim_parser/GeneratedVerseTest.cpp b/test/chapter_html_slim_parser/GeneratedVerseTest.cpp
 new file mode 100644
-index 0000000..ee5a981
+index 0000000..d6e358f
 --- /dev/null
 +++ b/test/chapter_html_slim_parser/GeneratedVerseTest.cpp
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,240 @@
 +#include <Epub/Page.h>
 +#include <GfxRenderer.h>
 +#include <gtest/gtest.h>
@@ -864,6 +1067,7 @@ index 0000000..ee5a981
 +#include <MemoryBudget.h>
 +
 +#include "SelectableVerseWords.inc"
++#include "TouchVerseWords.inc"
 +
 +// The parser target uses lightweight page backends; visit the real laid-out lines.
 +struct VersePageView {
@@ -1020,6 +1224,7 @@ index 0000000..ee5a981
 +  std::stringstream html;
 +  html << htmlFile.rdbuf();
 +  ASSERT_FALSE(html.str().empty());
++  if (std::getenv("CRASHINK_TEST_NO_PUBLISHER_STYLES")) parser.embeddedStyle = false;
 +  // Exercise an entire real chapter beyond 30 pages, with a small viewport.
 +  renderer.textAdvancePerChar = 6;
 +  parser.viewportHeight = 200;
@@ -1044,6 +1249,14 @@ index 0000000..ee5a981
 +    for (const auto& element : page->elements) {
 +      if (element->getTag() != TAG_PageLine) continue;
 +      const auto& text = *static_cast<const PageLine&>(*element).getBlock();
++      const auto touchWords = touchWordIndices(text);
++      size_t touchCount = 0;
++      for (uint16_t i = 0; i < text.wordCount(); ++i) {
++        if (text.wordSourceRange(i).generated()) continue;
++        ASSERT_LT(touchCount, touchWords.size());
++        EXPECT_EQ(touchWords[touchCount++], i);
++      }
++      EXPECT_EQ(touchCount, touchWords.size());
 +      for (uint16_t i = 0; i < text.wordCount(); ++i) {
 +        if (text.wordSourceRange(i).generated()) {
 +          ++markers;
@@ -1059,8 +1272,21 @@ index 0000000..ee5a981
 +  EXPECT_GT(pages, 30u);
 +  EXPECT_GT(expected, 0u);
 +  EXPECT_EQ(markers, expected);
-+  EXPECT_GT(italicWords, 0u);
++  if (parser.embeddedStyle) EXPECT_GT(italicWords, 0u);
 +  EXPECT_FALSE(parser.lowMemoryAbort);
++}
++
++TEST_F(GeneratedVerseTest, GeneratedNumbersStaySmallAndGreyWithPublisherStylesDisabled) {
++  parser.embeddedStyle = false;
++  sheet("p{font-size:2em;font-style:italic}.psp{font-size:.68em;color:#767676}.psp:before{content:attr(title)}");
++  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
++  span("[1:0.1]");
++  ChapterHtmlSlimParser::characterData(&parser, " Body ", 6);
++  ASSERT_EQ(parser.currentTextBlock->words.size(), 2u);
++  EXPECT_EQ(TextBlock::unpackWordSize(parser.currentTextBlock->wordFontSizes[0]), 9);
++  EXPECT_EQ(parser.currentTextBlock->wordSourceOffsets[0], UINT32_MAX - 256 + 118);
++  EXPECT_EQ(parser.currentTextBlock->wordFontSizes[1], 0);
++  EXPECT_EQ(parser.currentTextBlock->wordStyles[1] & EpdFontFamily::ITALIC, 0);
 +}
 diff --git a/test/chapter_html_slim_parser/ParserLinkStubs.cpp b/test/chapter_html_slim_parser/ParserLinkStubs.cpp
 index 82c246f..a4e85ab 100644
@@ -1118,3 +1344,99 @@ index 82c246f..a4e85ab 100644
      std::copy(wordFlags.begin(), wordFlags.end(), flags);
      wordFlagsArr = flags;
      wordFlagsPresent = true;
+diff --git a/test/chapter_html_slim_parser/ExtractWeightedVerseInk.py b/test/chapter_html_slim_parser/ExtractWeightedVerseInk.py
+new file mode 100644
+index 0000000..cf20b89
+--- /dev/null
++++ b/test/chapter_html_slim_parser/ExtractWeightedVerseInk.py
+@@ -0,0 +1,5 @@
++from pathlib import Path
++import sys
++s=Path(sys.argv[1]).read_text()
++a=s.index('static void renderCharWeighted(');b=s.index('\ntemplate <TextRotation',a)
++Path(sys.argv[2]).write_text(s[a:b])
+diff --git a/test/chapter_html_slim_parser/WeightedVerseInkTest.cpp b/test/chapter_html_slim_parser/WeightedVerseInkTest.cpp
+new file mode 100644
+index 0000000..7666bf8
+--- /dev/null
++++ b/test/chapter_html_slim_parser/WeightedVerseInkTest.cpp
+@@ -0,0 +1,45 @@
++#include <gtest/gtest.h>
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include "GeneratedTextInk.h"
++struct EpdFontData {
++  bool is2Bit = false;
++};
++struct EpdGlyph {
++  int width = 4, height = 4, left = 0, top = 0;
++};
++struct GfxRenderer {
++  enum RenderMode { BW, GRAYSCALE_MSB, GRAYSCALE_LSB };
++  uint8_t tone = 0;
++  mutable std::array<bool, 256> pixels{};
++  uint8_t getTextInkLuminance() const { return tone; }
++  const uint8_t* getGlyphBitmap(const EpdFontData*, const EpdGlyph*) const {
++    static constexpr uint8_t bitmap[] = {255, 255, 255, 255};
++    return bitmap;
++  }
++  bool glyphIntersectsStrip(int, int, int, int) const { return true; }
++  void drawPixel(int x, int y, bool ink) const { pixels[y * 16 + x] = ink; }
++};
++#include "WeightedVerseInk.inc"
++TEST(WeightedVerseInk, BolderGlyphsKeepGreyInkInsteadOfBecomingBlack) {
++  const EpdFontData font;
++  const EpdGlyph glyph;
++  for (int weight : {-1, 1, 2}) {
++    GfxRenderer black;
++    renderCharWeighted(black, GfxRenderer::BW, &font, &glyph, 4, 4, true, weight);
++    GfxRenderer grey;
++    grey.tone = 118;
++    renderCharWeighted(grey, GfxRenderer::BW, &font, &glyph, 4, 4, true, weight);
++    int blackCount = 0, greyCount = 0;
++    for (int y = 0; y < 16; ++y)
++      for (int x = 0; x < 16; ++x) {
++        const bool expected = black.pixels[y * 16 + x] && generatedTextInk::pixel(118, 3, x, y);
++        EXPECT_EQ(grey.pixels[y * 16 + x], expected);
++        blackCount += black.pixels[y * 16 + x];
++        greyCount += grey.pixels[y * 16 + x];
++      }
++    EXPECT_GT(greyCount, 0);
++    EXPECT_LT(greyCount, blackCount);
++  }
++}
+diff --git a/test/memory_policy/CssArenaBackingTest.cpp b/test/memory_policy/CssArenaBackingTest.cpp
+index b2b6ecb..263df23 100644
+--- a/test/memory_policy/CssArenaBackingTest.cpp
++++ b/test/memory_policy/CssArenaBackingTest.cpp
+@@ -568,3 +568,29 @@ TEST_F(CssArenaBackingTest, TerminalFlagWithoutPartialIsMalformed) {
+   EXPECT_EQ(css.inspectCache(), CssParser::CacheStatus::Invalid);
+   EXPECT_FALSE(css.loadFromCache());
+ }
++TEST_F(CssArenaBackingTest, GeneratedVerseCacheRoundTrip) {
++  const std::string text = ".psp{font-size:.68em;color:#767676}.psp:before{content:attr(title)}";
++  Storage.put("verse.css", {text.begin(), text.end()});
++  CssParser css("book");
++  FsFile f;
++  ASSERT_TRUE(Storage.openFileForRead("test", "verse.css", f));
++  ASSERT_TRUE(css.loadFromStream(f));
++  f.close();
++  ASSERT_EQ(css.beforeAttribute("span", "psp", {}, ""), "title");
++  ASSERT_TRUE(css.saveToCache());
++  css.clear();
++  ASSERT_TRUE(css.loadFromCache(true));
++  EXPECT_EQ(css.beforeAttribute("span", "psp", {}, ""), "title");
++  EXPECT_EQ(css.textLuminance("span", "psp", {}, ""), 118);
++  EXPECT_TRUE(css.resolveStyle("span", "psp").hasFontSize());
++  css.clear();
++}
++
++TEST_F(CssArenaBackingTest, ContentOnlyLoadingKeepsNoStyleArenaForOrdinaryBooks) {
++  createCache();
++  CssParser css("book");
++  ASSERT_TRUE(css.loadFromCache(true));
++  EXPECT_TRUE(css.empty());
++  EXPECT_EQ(css.ruleCount(), 0u);
++  EXPECT_TRUE(fakeheap::live.empty());
++}
