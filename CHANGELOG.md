@@ -19,6 +19,8 @@
 
 ### Fixed
 
+- EPUB reading pre-indexes the next chapter or subchapter in the background with up to eight pages left. Page turns take priority, including when a chapter spans files or subchapters share a file.
+
 - Main app screens use the bottom ribbon for Home navigation; redundant top-left Home/Back icons and their invisible touch targets are removed. Nested settings and contextual pickers keep Back.
 
 - The File Transfer menu now includes the shared bottom app ribbon, with menu rows kept above it and File Transfer marked as selected.
