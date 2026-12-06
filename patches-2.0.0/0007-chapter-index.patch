@@ -196,7 +196,7 @@ index 0000000000000000000000000000000000000000..98124a8f23d7155a5fb6bad2a68754a9
 +  std::cout << "Collapsible chapter tests passed\n";
 +}
 diff --git a/CHANGELOG.md b/CHANGELOG.md
-index 1ca5840..c6f6f7e 100644
+index 1ca5840..0e14067 100644
 --- a/CHANGELOG.md
 +++ b/CHANGELOG.md
 @@ -5,10 +5,14 @@
@@ -209,7 +209,7 @@ index 1ca5840..c6f6f7e 100644
 
  ### Added
 
-+- Prepare the next indexed chapter, subchapter or section in one-page idle steps within three pages of its end, yielding the render lock between steps. Add assignable Previous index chunk and Next index chunk controls that follow the book’s indexing mode.
++- Prepare later indexed chapters, subchapters or sections immediately after opening the current chunk, in one-page idle steps governed by available RAM, yielding to input between steps and caching completed pages on SD. Marking an EPUB finished removes generated layout/content caches after open reader handles are released, preserving covers and user records. Add assignable Previous index chunk and Next index chunk controls that follow the book’s indexing mode.
 +
  - Support BOOX Picco and EEGO Reader A4 with touch, frontlight controls, and USB Drive support. Picco also supports its slide switch and tilt page turns.
  - Connect a reader to a computer running a compatible version of Inky to sync reading progress over USB. Reading stats and clippings can also sync using the computer’s internet connection.
@@ -479,10 +479,10 @@ index 233cfe4b335ed3f160b3efbc36ee4908ce3fc381..2827ea15cbba7d640dab4ced6eba326d
    GUI.drawSubHeader(renderer, row, progress);
 diff --git a/docs/full-chapter-indexing.md b/docs/full-chapter-indexing.md
 new file mode 100644
-index 0000000..2cb428a
+index 0000000..225ca3c
 --- /dev/null
 +++ b/docs/full-chapter-indexing.md
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,54 @@
 +# Full Chapter indexing
 +
 +Settings → Reader → Indexing Method and the reader drawer both offer:
@@ -524,13 +524,19 @@ index 0000000..2cb428a
 +
 +## Ahead-of-reading indexing and controls
 +
-+Full Section, Full Chapter and Full Subchapter prepare only the next selected chunk when at most three pages remain. Idle indexing writes pages straight to the SD cache; input cancels speculative work between pages. Same-file subchapters continue the current parser, while sibling files use one optional parser at a time. This does not change font/render mode on failure. Cached chunks are reused and no panel refresh is issued for indexing.
++Full Section, Full Chapter and Full Subchapter start preparing subsequent chunks as soon as the current chunk is ready. Idle indexing writes pages straight to the SD cache; input cancels speculative work between pages. Same-file subchapters continue the current parser, while sibling files use one optional parser at a time. This does not change font/render mode on failure. Cached chunks are reused and no panel refresh is issued for indexing.
 +
 +Controls → select a button, long press or chord → Previous index chunk or Next index chunk. Both actions follow the current book’s indexing method (Incremental uses the next EPUB section). Previous is inert at the start; Next is inert at the end of the book. Ordinary chapter navigation is unchanged.
 +
 +In side-button and swipe pickers, the two index-chunk actions sit directly below the Next/Previous Chapter pair. They are also available for two-finger and edge swipes.
 +
 +Index-ahead is queued after rendering and advanced by the main loop, one page per try-lock tick. It never loops through the entire chunk under the render lock. A sibling parser is suspended before foreground rendering or reader exit; same-file subchapters reuse the live parser and the standard incremental heap budget.
++
++There is no fixed chapter-count limit: each idle tick checks the normal layout RAM budget. Low RAM suspends and releases the optional sibling parser, preserving its partial cache; input and reader exit pause work. Completed chunks stay on SD, with only one active streaming parser.
++
++Past chapters have no retained Section owner or page list in RAM. The current visible Section and at most one future Section are live; completed future owners are released as the job advances. Older completed caches remain on SD for returning to a previous chapter without reindexing.
++
++Marking a closed EPUB finished removes only its generated layout/content directories. For an open book, cleanup waits until its reader releases all section handles on exit. Finished books do not run index-ahead. Covers and user records remain.
 diff --git a/lib/SupportInfo/SupportInfo.cpp b/lib/SupportInfo/SupportInfo.cpp
 index 0bfeaf1..d74ba32 100644
 --- a/lib/SupportInfo/SupportInfo.cpp
@@ -644,7 +650,7 @@ index 4f4e03c..3fd1cc2 100644
  bool isEpub(const std::string& path) {
    const auto n = path.size();
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index 02c1e05..0462c4b 100644
+index 02c1e05..65b2cba 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
 @@ -1,3 +1,6 @@
@@ -685,15 +691,17 @@ index 02c1e05..0462c4b 100644
    sdFontSystem.setContentSizeScales({512, 192});
    clippingPreparePage.reset();
    clippingPageMatches.reset();
-@@ -2933,6 +2942,7 @@ void EpubReaderActivity::onExit() {
+@@ -2933,7 +2942,9 @@ void EpubReaderActivity::onExit() {
  #if CROSSINK_SCALABLE_FONTS
    bookFontSystem.close();
  #endif
 +  stopIndexAhead();
    section.reset();
++  if (epub && BookReadingStats::peekCompleted(epub->getCachePath())) epub->trimReadingCache();
    if (epub && !saveLinkStack()) {
      LOG_ERR("ERS", "Failed to save link return stack on exit");
-@@ -2980,7 +2990,7 @@ void EpubReaderActivity::openReaderMenu() {
+   }
+@@ -2980,7 +2991,7 @@ void EpubReaderActivity::openReaderMenu() {
      chapterPageCountEstimated = section && (section->isBuilding() || section->isPartial());
      if (section && !previewActive) {
        float chapterProgress = 0.0f;
@@ -702,7 +710,7 @@ index 02c1e05..0462c4b 100644
      }
      bmSpine = static_cast<uint16_t>(currentSpineIndex);
      bmProgress = (section && totalPages > 0) ? static_cast<float>(section->currentPage) / totalPages : 0.0f;
-@@ -3688,10 +3698,10 @@ void EpubReaderActivity::loop() {
+@@ -3688,10 +3699,10 @@ void EpubReaderActivity::loop() {
    // rebuild is all cost (whole-chapter re-layout from page 0) and no benefit this session.
    {
      RenderLock lock(*this, RenderLock::Mode::Try);
@@ -716,7 +724,7 @@ index 02c1e05..0462c4b 100644
          section->currentPage + PARTIAL_REBUILD_START_MARGIN >= static_cast<int>(section->pageCount)) {
        releaseGrayscaleStripScratch();
        if (backgroundSectionBuildHasHeap()) {
-@@ -3727,7 +3737,7 @@ void EpubReaderActivity::loop() {
+@@ -3727,7 +3738,7 @@ void EpubReaderActivity::loop() {
    // skipLoopDelay(), so the loop only runs hot while a tick can actually happen.
    {
      RenderLock lock(*this, RenderLock::Mode::Try);
@@ -725,7 +733,7 @@ index 02c1e05..0462c4b 100644
          !backgroundBuildYieldForInput.load(std::memory_order_relaxed) && sectionBuildWantsTick() &&
          (section->isPartial() || section->activeBuildHasCaughtReadablePages())) {
        releaseGrayscaleStripScratch();
-@@ -3760,6 +3770,8 @@ void EpubReaderActivity::loop() {
+@@ -3760,6 +3771,8 @@ void EpubReaderActivity::loop() {
      }
    }
 
@@ -734,7 +742,7 @@ index 02c1e05..0462c4b 100644
    if (completionPromptQueued) {
      completionPromptQueued = false;
      completionPromptShown = true;
-@@ -4160,6 +4172,12 @@ bool EpubReaderActivity::handleTwoFingerSwipeAction(const CrossPointSettings::TW
+@@ -4160,6 +4173,12 @@ bool EpubReaderActivity::handleTwoFingerSwipeAction(const CrossPointSettings::TW
        if (ReaderUtils::changeReaderFontSizeWithFeedback(renderer, /*larger=*/false, FontSizeStepMode::Clamp))
          reindexCurrentSection();
        return true;
@@ -747,7 +755,7 @@ index 02c1e05..0462c4b 100644
      case CrossPointSettings::TWO_FINGER_SWIPE_NEXT_CHAPTER:
      case CrossPointSettings::TWO_FINGER_SWIPE_PREVIOUS_CHAPTER: {
        const int direction = action == CrossPointSettings::TWO_FINGER_SWIPE_NEXT_CHAPTER ? 1 : -1;
-@@ -5223,7 +5241,7 @@ bool EpubReaderActivity::getFrontlightPanelBookDetails(FrontlightPanelBookDetail
+@@ -5223,7 +5242,7 @@ bool EpubReaderActivity::getFrontlightPanelBookDetails(FrontlightPanelBookDetail
    bool chapterPageCountEstimated = section && (section->isBuilding() || section->isPartial());
    if (section && !activeFootnotePreview) {
      float chapterProgress = 0.0f;
@@ -756,7 +764,7 @@ index 02c1e05..0462c4b 100644
    }
    details.chapterPage = static_cast<uint32_t>(chapterPage);
    details.chapterPageCount = static_cast<uint32_t>(chapterPageCount);
-@@ -5233,6 +5251,9 @@ bool EpubReaderActivity::getFrontlightPanelBookDetails(FrontlightPanelBookDetail
+@@ -5233,6 +5252,9 @@ bool EpubReaderActivity::getFrontlightPanelBookDetails(FrontlightPanelBookDetail
 
  std::string EpubReaderActivity::currentChapterTitle() const {
    if (!epub) return {};
@@ -766,7 +774,7 @@ index 02c1e05..0462c4b 100644
    int titleSpineIndex = currentSpineIndex;
    int groupLastSpineIndex = currentSpineIndex;
    epub->resolveChapterGroupRange(currentSpineIndex, titleSpineIndex, groupLastSpineIndex);
-@@ -5888,6 +5909,12 @@ void EpubReaderActivity::executeReaderQuickAction(CrossPointSettings::LONG_PRESS
+@@ -5888,6 +5910,12 @@ void EpubReaderActivity::executeReaderQuickAction(CrossPointSettings::LONG_PRESS
        prepareManualRefresh();
        requestUpdate();
        break;
@@ -779,7 +787,7 @@ index 02c1e05..0462c4b 100644
      case CrossPointSettings::LONG_MENU_SYNC_READEST:
        onReaderMenuConfirm(EpubReaderMenuAction::READEST_SYNC);
        break;
-@@ -6014,6 +6041,12 @@ bool EpubReaderActivity::handleShortcutAction(const uint8_t rawAction) {
+@@ -6014,6 +6042,12 @@ bool EpubReaderActivity::handleShortcutAction(const uint8_t rawAction) {
      case CrossPointSettings::SHORT_PWRBTN::PREVIOUS_PAGE:
        requestManualPageTurn(false, "home_button");
        return true;
@@ -792,7 +800,7 @@ index 02c1e05..0462c4b 100644
      case CrossPointSettings::SHORT_PWRBTN::SYNC_READEST:
        onReaderMenuConfirm(EpubReaderMenuAction::READEST_SYNC);
        return true;
-@@ -6119,6 +6152,12 @@ bool EpubReaderActivity::handleShortcutAction(const CrossPointSettings::SHORT_PW
+@@ -6119,6 +6153,12 @@ bool EpubReaderActivity::handleShortcutAction(const CrossPointSettings::SHORT_PW
      case CrossPointSettings::SHORT_PWRBTN::PREVIOUS_PAGE:
        requestManualPageTurn(false, "shortcut");
        return true;
@@ -805,7 +813,7 @@ index 02c1e05..0462c4b 100644
      case CrossPointSettings::SHORT_PWRBTN::SYNC_READEST:
        onReaderMenuConfirm(EpubReaderMenuAction::READEST_SYNC);
        return true;
-@@ -6330,6 +6369,12 @@ bool EpubReaderActivity::executeShortPowerButtonAction() {
+@@ -6330,6 +6370,12 @@ bool EpubReaderActivity::executeShortPowerButtonAction() {
    }
 
    switch (SETTINGS.shortPwrBtn) {
@@ -818,7 +826,7 @@ index 02c1e05..0462c4b 100644
      case CrossPointSettings::SHORT_PWRBTN::SYNC_READEST:
        onReaderMenuConfirm(EpubReaderMenuAction::READEST_SYNC);
        return true;
-@@ -6474,6 +6519,12 @@ bool EpubReaderActivity::executeLongPowerButtonAction() {
+@@ -6474,6 +6520,12 @@ bool EpubReaderActivity::executeLongPowerButtonAction() {
        mappedInput.suppressNextPowerConfirmRelease();
        executeReaderQuickAction(CrossPointSettings::LONG_MENU_SYNC_PROGRESS);
        return true;
@@ -831,7 +839,7 @@ index 02c1e05..0462c4b 100644
      case CrossPointSettings::SHORT_PWRBTN::SYNC_READEST:
        onReaderMenuConfirm(EpubReaderMenuAction::READEST_SYNC);
        return true;
-@@ -6958,6 +7009,7 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn, const char* source) {
+@@ -6958,6 +7010,7 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn, const char* source) {
 
  // TODO: Failure handling
  void EpubReaderActivity::render(RenderLock&& lock) {
@@ -839,7 +847,7 @@ index 02c1e05..0462c4b 100644
  #if CROSSINK_SCALABLE_FONTS
    idleTtfReady.store(false, std::memory_order_relaxed);
    idleTtfJob.reset();
-@@ -7002,14 +7054,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+@@ -7002,14 +7055,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
      GUI.drawPopup(renderer, tr(STR_SAVE_PROGRESS_FAILED));
    };
 
@@ -855,6 +863,14 @@ index 02c1e05..0462c4b 100644
      openingFeedback.finish();
      queueLowMemoryLayoutAlert(true);
      GUI.drawPopup(renderer, tr(STR_EPUB_LAYOUT_MEMORY_TITLE));
+@@ -7112,7 +7158,6 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+   buildViewportHeight = viewportHeight;
+
+   if (!section) {
+-    preparedNextSpineIndex = -1;
+     // Section loading/indexing can need a large contiguous block. Return the
+     // render-only strip before starting that work.
+     releaseGrayscaleStripScratch();
 @@ -7121,7 +7166,8 @@ void EpubReaderActivity::render(RenderLock&& lock) {
              ESP.getFreeHeap(), ESP.getMaxAllocHeap());
      const int readerFontId = SETTINGS.getReaderFontId();
@@ -884,7 +900,7 @@ index 02c1e05..0462c4b 100644
      refreshStableTextProgress();
      refreshBookPageEstimate();
      refreshChapterGroupEstimate(viewportWidth, viewportHeight);
-@@ -7828,177 +7879,289 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+@@ -7828,177 +7879,300 @@ void EpubReaderActivity::render(RenderLock&& lock) {
    }
  }
 
@@ -1140,13 +1156,7 @@ index 02c1e05..0462c4b 100644
 -    }
 -    return succeeded;
 -  };
-+    const bool success = sibling->createSectionFile(spec, nullptr, nullptr, &lowMemory, options);
-+    if (!success) LOG_ERR("ERS", "Full Chapter indexing stopped at section %d (low-memory=%u)", spine, lowMemory);
-+    return success;
-+  });
-+  if (completed) chapterGroupEstimate.valid = false;
-+}
-
+-
 -  auto buildWithFallback = [&](const SectionBuildProfile& profile) {
 -    layoutAbortedForLowMemory = false;
 -    const bool succeeded = buildNextSection(profile);
@@ -1156,65 +1166,7 @@ index 02c1e05..0462c4b 100644
 -    releaseReaderSdFontCachesForLowMemory(
 -        renderer, "ERS",
 -        profile.safeMode ? "silent next-chapter safe mode indexing" : "silent next-chapter fallback indexing");
-+void EpubReaderActivity::silentIndexNextChapterIfNeeded(const uint16_t viewportWidth, const uint16_t viewportHeight) {
-+  if (SETTINGS.indexingMethod == CrossPointSettings::INDEXING_INCREMENTAL || activeFootnotePreview || !epub ||
-+      !section || section->pageCount == 0) return;
-+  int current = section->currentPage + 1, total = section->pageCount;
-+  const bool subchapter = SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_SUBCHAPTER;
-+  if (subchapter || SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_CHAPTER) {
-+    float progress = 0;
-+    bool estimated = true;
-+    if (!resolveReadingPageProgress(current, total, progress, estimated) || estimated) return;
-+  } else if (section->isBuilding() || section->isPartial()) return;
-+  if (!nextIndexChunk::nearEnd(current, total)) return;
-+  const auto mode = subchapter ? nextIndexChunk::Mode::Subchapter :
-+      SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_CHAPTER ? nextIndexChunk::Mode::Chapter :
-+                                                                          nextIndexChunk::Mode::Section;
-+  const auto next = nextIndexChunk::resolve(*epub, *section, mode, currentSpineIndex, section->currentPage);
-+  if (next.first < 0 || next.first >= epub->getSpineItemsCount()) return;
-+  const auto signature = section->layoutSignature();
-+  if (preparedNextSpineIndex == next.first && preparedNextToc == next.toc && preparedNextSignature == signature &&
-+      preparedNextViewportWidth == viewportWidth && preparedNextViewportHeight == viewportHeight) return;
-+  indexAheadFirst = next.first;
-+  indexAheadLast = next.last;
-+  indexAheadToc = next.toc;
-+  indexAheadNext = next.next;
-+  indexAheadCursor = next.first;
-+  indexAheadSubchapter = subchapter;
-+}
-+
-+void EpubReaderActivity::stopIndexAhead() {
-+  // Called under RenderLock, before a foreground parser can borrow shared CSS.
-+  indexAheadSection.reset(); // Section destructor commits any useful partial.
-+  indexAheadCursor = -1;
-+}
-+
-+void EpubReaderActivity::idleIndexNextChunk() {
-+  if (mappedInput.hasPendingActivity() || backgroundBuildYieldForInput.load(std::memory_order_relaxed)) return;
-+  RenderLock lock(*this, RenderLock::Mode::Try);
-+  if (!lock.ownsLock() || !backgroundBuildCanUsePageBuffer() || !section || indexAheadCursor < 0) return;
-+  if (activeFootnotePreview || !epub || indexAheadCursor > indexAheadLast) { stopIndexAhead(); return; }
-+  releaseGrayscaleStripScratch();
-+  // Reusing a live same-file parser does not require the old 88/96KB new-parser
-+  // threshold. The normal incremental-layout budget still protects each tick.
-+  if (!backgroundSectionBuildHasHeap()) return;
-+  const bool same = indexAheadCursor == currentSpineIndex;
-+  const auto mode = normalizeRenderMode(SETTINGS.epubRenderMode);
-+  const int font = activeSectionFontId ? activeSectionFontId : SETTINGS.getReaderFontId();
-+  const auto spec = readerRenderSpecForProfile(font, buildViewportWidth, buildViewportHeight, buildProfileForRenderMode(mode));
-+  const subchapterIndexing::Scope scope{indexAheadToc, indexAheadNext, indexAheadFirst, indexAheadLast};
-+  bool loaded = same || bool(indexAheadSection);
-+  if (!same && !indexAheadSection) {
-+    if (section->isBuilding()) section->suspendBuild();
-+    indexAheadSection = makeUniqueNoThrow<Section>(epub, indexAheadCursor, renderer, sectionCacheSuffixForRenderMode(mode));
-+    if (!indexAheadSection) { LOG_ERR("ERS", "OOM: index-ahead owner"); stopIndexAhead(); return; }
-+    loaded = indexAheadSection->loadSectionFile(spec);
-+  }
-+  Section* part = same ? section.get() : indexAheadSection.get();
-+  const auto ready = [&]() {
-+    return indexAheadSubchapter ? subchapterIndexing::pages(*epub, *part, scope, indexAheadCursor).ready :
-+                                  !part->isBuilding() && !part->isPartial();
-   };
+-  };
 -  SectionFallbackResult fallbackResult;
 -  const SectionBuildAttempt initialAttempt = buildWithFallback(buildProfileForRenderMode(selectedRenderMode));
 -  if (!prefetchCancelled) {
@@ -1234,19 +1186,72 @@ index 02c1e05..0462c4b 100644
 -                              ReaderUtils::readerForegroundBlack(), EpdFontFamily::BOLD);
 -    renderer.displayBuffer();
 -  }
--
++    const bool success = sibling->createSectionFile(spec, nullptr, nullptr, &lowMemory, options);
++    if (!success) LOG_ERR("ERS", "Full Chapter indexing stopped at section %d (low-memory=%u)", spine, lowMemory);
++    return success;
++  });
++  if (completed) chapterGroupEstimate.valid = false;
++}
+
 -  if (prefetchCancelled) {
--    return;
--  }
++void EpubReaderActivity::silentIndexNextChapterIfNeeded(const uint16_t viewportWidth, const uint16_t viewportHeight) {
++  if (SETTINGS.indexingMethod == CrossPointSettings::INDEXING_INCREMENTAL || activeFootnotePreview || !epub ||
++      !section || section->pageCount == 0 || stats.isCompleted) return;
++  const bool subchapter = SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_SUBCHAPTER;
++  if (subchapter) {
++    if (!subchapterPages.exact || subchapterPages.spine != currentSpineIndex) return;
++  } else if (section->isBuilding() || section->isPartial()) return;
++  const auto mode = subchapter ? nextIndexChunk::Mode::Subchapter :
++      SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_CHAPTER ? nextIndexChunk::Mode::Chapter :
++                                                                          nextIndexChunk::Mode::Section;
++  const auto next = nextIndexChunk::resolve(*epub, *section, mode, currentSpineIndex, section->currentPage);
++  if (next.first < 0 || next.first >= epub->getSpineItemsCount()) return;
++  indexAheadFirst = next.first;
++  indexAheadLast = next.last;
++  indexAheadToc = next.toc;
++  indexAheadNext = next.next;
++  indexAheadCursor = next.first;
++  indexAheadSubchapter = subchapter;
++}
++
++void EpubReaderActivity::stopIndexAhead() {
++  // Called under RenderLock, before a foreground parser can borrow shared CSS.
++  indexAheadSection.reset(); // Section destructor commits any useful partial.
++  indexAheadCursor = -1;
++}
++
++void EpubReaderActivity::idleIndexNextChunk() {
++  if (mappedInput.hasPendingActivity() || backgroundBuildYieldForInput.load(std::memory_order_relaxed)) return;
++  RenderLock lock(*this, RenderLock::Mode::Try);
++  if (!lock.ownsLock() || !backgroundBuildCanUsePageBuffer() || !section || indexAheadCursor < 0) return;
++  if (activeFootnotePreview || stats.isCompleted || !epub || indexAheadCursor > indexAheadLast) { stopIndexAhead(); return; }
++  releaseGrayscaleStripScratch();
++  // Reusing a live same-file parser does not require the old 88/96KB new-parser
++  // threshold. The normal incremental-layout budget still protects each tick.
++  if (!backgroundSectionBuildHasHeap()) {
++    indexAheadSection.reset(); // Commit partial and return optional RAM while paused.
+     return;
+   }
 -
 -  if (!buildSucceeded) {
 -    LOG_ERR("ERS", "Failed silent indexing for chapter: %d", nextSpineIndex);
--    return;
--  }
--
--  // A grouped sibling just changed from missing/partial to exact. Re-scan on the
--  // next reader render so the tilde can disappear without doing file I/O in the
--  // status-bar drawing function itself.
++  const bool same = indexAheadCursor == currentSpineIndex;
++  const auto mode = normalizeRenderMode(SETTINGS.epubRenderMode);
++  const int font = activeSectionFontId ? activeSectionFontId : SETTINGS.getReaderFontId();
++  const auto spec = readerRenderSpecForProfile(font, buildViewportWidth, buildViewportHeight, buildProfileForRenderMode(mode));
++  const subchapterIndexing::Scope scope{indexAheadToc, indexAheadNext, indexAheadFirst, indexAheadLast};
++  bool loaded = same || bool(indexAheadSection);
++  if (!same && !indexAheadSection) {
++    if (section->isBuilding()) section->suspendBuild();
++    indexAheadSection = makeUniqueNoThrow<Section>(epub, indexAheadCursor, renderer, sectionCacheSuffixForRenderMode(mode));
++    if (!indexAheadSection) { LOG_ERR("ERS", "OOM: index-ahead owner"); stopIndexAhead(); return; }
++    loaded = indexAheadSection->loadSectionFile(spec);
++  }
++  Section* part = same ? section.get() : indexAheadSection.get();
++  const auto ready = [&]() {
++    return indexAheadSubchapter ? subchapterIndexing::pages(*epub, *part, scope, indexAheadCursor).ready :
++                                  !part->isBuilding() && !part->isPartial();
++  };
 +  const uint32_t loansBefore = renderer.frameBufferLoanCount();
 +  if (!loaded || !ready()) {
 +    SectionBuildOptions options;
@@ -1260,17 +1265,36 @@ index 02c1e05..0462c4b 100644
 +    if (!ready()) return;
 +  }
 +  if (same) part->releaseBuildFile();
-+  indexAheadSection.reset();
-+  ++indexAheadCursor;
-+  if (indexAheadCursor <= indexAheadLast) return;
-+  preparedNextSpineIndex = indexAheadFirst;
-+  preparedNextToc = indexAheadToc;
-+  preparedNextSignature = section->layoutSignature();
-+  preparedNextViewportWidth = buildViewportWidth;
-+  preparedNextViewportHeight = buildViewportHeight;
++  if (indexAheadCursor < indexAheadLast) {
++    indexAheadSection.reset();
++    ++indexAheadCursor;
+     return;
+   }
+-
+-  // A grouped sibling just changed from missing/partial to exact. Re-scan on the
+-  // next reader render so the tilde can disappear without doing file I/O in the
+-  // status-bar drawing function itself.
++  const auto chunkMode = indexAheadSubchapter ? nextIndexChunk::Mode::Subchapter :
++      SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_CHAPTER ? nextIndexChunk::Mode::Chapter :
++                                                                          nextIndexChunk::Mode::Section;
++  const auto bounds = subchapterIndexing::pages(*epub, *part, scope, indexAheadCursor);
++  const int lastPage = indexAheadSubchapter ? bounds.end - 1 : int(part->pageCount) - 1;
++  const auto following = nextIndexChunk::resolve(*epub, *part, chunkMode, indexAheadCursor, std::max(0, lastPage));
    chapterGroupEstimate.valid = false;
-+  LOG_DBG("ERS", "Index-ahead ready: spine=%d toc=%d", indexAheadFirst, indexAheadToc);
-+  indexAheadCursor = -1;
++  LOG_DBG("ERS", "Index-ahead cached: spine=%d toc=%d", indexAheadFirst, indexAheadToc);
++  if (following.first < 0 || following.first >= epub->getSpineItemsCount() ||
++      (following.first == indexAheadFirst && following.toc == indexAheadToc)) {
++    stopIndexAhead();
++    return;
++  }
++  // Continue while RAM permits. Retain the same streaming parser when the next
++  // subchapter shares its file; completed pages live on SD, never in a RAM queue.
++  if (following.first != indexAheadCursor) indexAheadSection.reset();
++  indexAheadFirst = following.first;
++  indexAheadLast = following.last;
++  indexAheadToc = following.toc;
++  indexAheadNext = following.next;
++  indexAheadCursor = following.first;
 +}
 
 -  if (safeModeBuildSucceeded) {
@@ -1319,7 +1343,7 @@ index 02c1e05..0462c4b 100644
  }
 
  void EpubReaderActivity::cancelSilentPrefetchForInput() {
-@@ -9430,7 +9593,7 @@ void EpubReaderActivity::renderStatusBar() const {
+@@ -9430,7 +9604,7 @@ void EpubReaderActivity::renderStatusBar() const {
    float chapterProgress = sectionProgress;
    bool pageCountEstimated = section->isBuilding() || section->isPartial();
    if (!activeFootnotePreview) {
@@ -1328,7 +1352,7 @@ index 02c1e05..0462c4b 100644
    }
 
    const auto topBar = SETTINGS.readerStatusBar(ReaderStatusBarPosition::Top);
-@@ -9467,15 +9630,8 @@ void EpubReaderActivity::renderStatusBar() const {
+@@ -9467,15 +9641,8 @@ void EpubReaderActivity::renderStatusBar() const {
    }
  #endif
    else if (uses(ReaderStatusBarItem::TitleChapter)) {
@@ -1346,7 +1370,7 @@ index 02c1e05..0462c4b 100644
    }
 
    const int bookmarkPageCount = estimatedPageCount > 0 ? estimatedPageCount : 1;
-@@ -9548,8 +9704,16 @@ void EpubReaderActivity::refreshChapterGroupEstimate(const uint16_t viewportWidt
+@@ -9548,8 +9715,16 @@ void EpubReaderActivity::refreshChapterGroupEstimate(const uint16_t viewportWidt
 
    int firstSpineIndex = currentSpineIndex;
    int lastSpineIndex = currentSpineIndex;
@@ -1365,7 +1389,7 @@ index 02c1e05..0462c4b 100644
      chapterGroupEstimate = {};
      return;
    }
-@@ -9577,6 +9741,7 @@ void EpubReaderActivity::refreshChapterGroupEstimate(const uint16_t viewportWidt
+@@ -9577,6 +9752,7 @@ void EpubReaderActivity::refreshChapterGroupEstimate(const uint16_t viewportWidt
    mix(SETTINGS.wordSpacing);
    mix(SETTINGS.characterSpacing);
    mix(SETTINGS.epubRenderMode);
@@ -1374,21 +1398,22 @@ index 02c1e05..0462c4b 100644
        chapterGroupEstimate.settingsSignature == signature) {
      return;
 diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
-index 400109a..55ac1dc 100644
+index 400109a..6bc5ccc 100644
 --- a/src/activities/reader/EpubReaderActivity.h
 +++ b/src/activities/reader/EpubReaderActivity.h
-@@ -442,6 +442,28 @@ class EpubReaderActivity final : public Activity {
+@@ -441,9 +441,26 @@ class EpubReaderActivity final : public Activity {
+   bool grayscaleStripScratchInPsram = false;
    // Trigger/memoization concept adapted from Sichroteph/YACP commit
    // 3f3c5fc42e794c021edb9832856ef98c2d2065b9 (MIT).
-   int preparedNextSpineIndex = -1;
-+  int preparedNextToc = -1;
+-  int preparedNextSpineIndex = -1;
+-  uint16_t preparedNextViewportWidth = 0;
+-  uint16_t preparedNextViewportHeight = 0;
 +  int indexAheadFirst = -1, indexAheadLast = -1, indexAheadToc = -1, indexAheadNext = -1, indexAheadCursor = -1;
 +  bool indexAheadSubchapter = false;
 +  // One streaming sibling parser, released before foreground rendering/exit.
 +  std::unique_ptr<Section> indexAheadSection;
 +  void idleIndexNextChunk();
 +  void stopIndexAhead();
-+  uint32_t preparedNextSignature = 0;
 +  void moveToNextIndexChunk(bool forward = true);
 +  int fullChapterCheckedSpine = -1;
 +  int fullChapterFirst = -1;
@@ -1403,10 +1428,10 @@ index 400109a..55ac1dc 100644
 +  void indexFullSubchapterIfNeeded(uint16_t viewportWidth, uint16_t viewportHeight);
 +  void queueLowMemoryLayoutAlert(bool goHomeOnBack);
 +  bool resolveReadingPageProgress(int& current, int& total, float& progress, bool& estimated) const;
-   uint16_t preparedNextViewportWidth = 0;
-   uint16_t preparedNextViewportHeight = 0;
 
-@@ -657,6 +679,7 @@ class EpubReaderActivity final : public Activity {
+   bool renderContents(std::unique_ptr<Page> page, int fontId, int orientedMarginTop, int orientedMarginRight,
+                       int orientedMarginBottom, int orientedMarginLeft, bool updatePanel);
+@@ -657,6 +674,7 @@ class EpubReaderActivity final : public Activity {
    // Mirrors the tick condition in loop(): catch-up phase, or watermark inside the window.
    // Caller must own RenderLock: render() can replace or finalize section.
    bool sectionBuildWantsTick() const {
@@ -1795,7 +1820,7 @@ index 0000000..c4a03ca
 +}  // namespace subchapterIndexing
 diff --git a/test/subchapter_indexing/CMakeLists.txt b/test/subchapter_indexing/CMakeLists.txt
 new file mode 100644
-index 0000000..2adb36f
+index 0000000..10afb36
 --- /dev/null
 +++ b/test/subchapter_indexing/CMakeLists.txt
 @@ -0,0 +1,19 @@
@@ -1812,7 +1837,7 @@ index 0000000..2adb36f
 +set(IDLE_INDEX ${CMAKE_CURRENT_BINARY_DIR}/IdleIndex.inc)
 +add_custom_command(OUTPUT ${IDLE_INDEX}
 + COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractIdleIndex.py ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp ${IDLE_INDEX}
-+ DEPENDS ExtractIdleIndex.py ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp)
++ DEPENDS ExtractIdleIndex.py ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp ${REPO_ROOT}/lib/Epub/Epub.cpp)
 +add_executable(idle_index_test IdleIndexTest.cpp ${IDLE_INDEX})
 +target_include_directories(idle_index_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 +target_compile_features(idle_index_test PRIVATE cxx_std_17)
@@ -1858,10 +1883,10 @@ index 0000000..8327c69
 +print(f"Extracted {len(spine)} spine references and {len(rows)} TOC entries from {source.name}")
 diff --git a/test/subchapter_indexing/SubchapterEpubTest.cpp b/test/subchapter_indexing/SubchapterEpubTest.cpp
 new file mode 100644
-index 0000000..530442c
+index 0000000..47f0a20
 --- /dev/null
 +++ b/test/subchapter_indexing/SubchapterEpubTest.cpp
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,190 @@
 +#include <Epub/Page.h>
 +#include <GfxRenderer.h>
 +#include <gtest/gtest.h>
@@ -2052,13 +2077,6 @@ index 0000000..530442c
 +    }
 +}
 +
-+TEST(NextIndexChunk, StartsWithinThreePagesAndDoesNotTriggerUnknownTotals) {
-+  EXPECT_FALSE(nextIndexChunk::nearEnd(0, 0));
-+  EXPECT_FALSE(nextIndexChunk::nearEnd(26, 30));
-+  EXPECT_TRUE(nextIndexChunk::nearEnd(27, 30));
-+  EXPECT_TRUE(nextIndexChunk::nearEnd(30, 30));
-+  EXPECT_TRUE(nextIndexChunk::nearEnd(1, 1));
-+}
 diff --git a/src/QuickActions.h b/src/QuickActions.h
 index 2329db5..6102c84 100644
 --- a/src/QuickActions.h
@@ -2149,17 +2167,16 @@ index 57fc5f7..63fa3db 100644
        {CrossPointSettings::SIDE_ROTATE_COUNTERCLOCKWISE, StrId::STR_LONG_PRESS_BEHAVIOR_ORIENTATION},
 diff --git a/src/activities/reader/NextIndexChunk.h b/src/activities/reader/NextIndexChunk.h
 new file mode 100644
-index 0000000..9d101cf
+index 0000000..d8792b5
 --- /dev/null
 +++ b/src/activities/reader/NextIndexChunk.h
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,94 @@
 +#pragma once
 +#include <cstdint>
 +#include <optional>
 +#include "SubchapterIndexing.h"
 +namespace nextIndexChunk {
 +enum class Mode { Section, Chapter, Subchapter };
-+inline bool nearEnd(int current, int total) { return total > 0 && current > 0 && total - current <= 3; }
 +template <typename Book, typename Section>
 +subchapterIndexing::Scope resolve(const Book& book, const Section& section, Mode mode, int spine, int page) {
 +  subchapterIndexing::Scope next;
@@ -2350,23 +2367,35 @@ index 4ae52cf..e04fe3f 100644
      case CrossPointSettings::TWO_FINGER_SWIPE_INCREASE_FONT_SIZE:
 diff --git a/test/subchapter_indexing/ExtractIdleIndex.py b/test/subchapter_indexing/ExtractIdleIndex.py
 new file mode 100644
-index 0000000..c3be9c5
+index 0000000..9978ce0
 --- /dev/null
 +++ b/test/subchapter_indexing/ExtractIdleIndex.py
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,15 @@
 +from pathlib import Path
 +import sys
 +source=Path(sys.argv[1]).read_text()
 +a=source.index('void EpubReaderActivity::idleIndexNextChunk()');b=source.index('\nvoid EpubReaderActivity::moveToNextIndexChunk',a)
 +body=source[a:b].replace('EpubReaderActivity::','AheadHarness::').replace('subchapterIndexing::','Boundary::').replace('Section*','FakeSection*').replace('makeUniqueNoThrow<Section>','makeUniqueNoThrow<FakeSection>')
 +Path(sys.argv[2]).write_text(body)
++
++start=source.index('void EpubReaderActivity::silentIndexNextChapterIfNeeded(')
++end=source.index('\nvoid EpubReaderActivity::stopIndexAhead()',start)
++with Path(sys.argv[2]).open('a') as out:out.write(source[start:end].replace('EpubReaderActivity::','AheadHarness::'))
++
++# Execute the production allowlisted cache cleanup against fake storage.
++epub=(Path(sys.argv[1]).parents[3]/'lib/Epub/Epub.cpp').read_text()
++a=epub.index('bool Epub::trimReadingCache() const');b=epub.index('bool Epub::clearCache()',a)
++with Path(sys.argv[2]).open('a') as out:out.write(epub[a:b].replace('Epub::','CacheHarness::'))
 diff --git a/test/subchapter_indexing/IdleIndexTest.cpp b/test/subchapter_indexing/IdleIndexTest.cpp
 new file mode 100644
-index 0000000..7a99ed8
+index 0000000..017f779
 --- /dev/null
 +++ b/test/subchapter_indexing/IdleIndexTest.cpp
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,104 @@
 +#include <cassert>
++#include <algorithm>
++#include <set>
++#include <string>
 +#include <atomic>
 +#include <memory>
 +#include <cstdint>
@@ -2375,9 +2404,11 @@ index 0000000..7a99ed8
 +#define LOG_ERR(...) ((void)0)
 +#define LOG_DBG(...) ((void)0)
 +struct FakeSection {
-+ int pageCount=0, ticks=0, goal=8; bool building=false, partial=true, fail=false;
-+ template<class... T> FakeSection(T&&...) {}
-+ FakeSection()=default;
++ int currentPage=0,pageCount=0, ticks=0, goal=8; bool building=false, partial=true, fail=false;
++ inline static int live=0;
++ template<class... T> FakeSection(T&&...) {++live;}
++ FakeSection(){++live;}
++ ~FakeSection(){--live;}
 + bool isBuilding(){return building;} bool isPartial(){return partial;}
 + bool loadSectionFile(int){return false;}
 + bool startBuild(int, int){building=true;return true;}
@@ -2388,19 +2419,31 @@ index 0000000..7a99ed8
 +};
 +struct SectionBuildOptions {bool deferAdvancePrewarm=false; operator int()const{return 0;}};
 +template<class T,class... A> std::unique_ptr<T> makeUniqueNoThrow(A&&... a){return std::make_unique<T>(std::forward<A>(a)...);}
-+namespace Boundary {struct Scope{int toc,next,first,last;};struct Bounds{bool ready;};template<class B> Bounds pages(B&,FakeSection& s,Scope,int){return {s.pageCount>=3};}}
-+struct {int epubRenderMode=0;int getReaderFontId(){return 0;}} SETTINGS;
++namespace Boundary {struct Scope{int toc,next,first,last;};struct Bounds{bool ready;int end=3;};template<class B> Bounds pages(B&,FakeSection& s,Scope,int){return {s.pageCount>=3};}}
++struct CrossPointSettings {enum {INDEXING_INCREMENTAL,INDEXING_FULL_SECTION,INDEXING_FULL_CHAPTER,INDEXING_FULL_SUBCHAPTER};};
++struct {int indexingMethod=CrossPointSettings::INDEXING_FULL_SECTION;int epubRenderMode=0;int getReaderFontId(){return 0;}} SETTINGS;
 +int normalizeRenderMode(int n){return n;}int buildProfileForRenderMode(int n){return n;}
 +int readerRenderSpecForProfile(int,int,int,int){return 0;}int sectionCacheSuffixForRenderMode(int){return 0;}
 +struct FakeRenderer {unsigned frameBufferLoanCount(){return 0;}};
 +struct Input {bool pending=false;bool hasPendingActivity(){return pending;}};
 +struct RenderLock {enum class Mode{Try};static bool available;bool held;template<class T>RenderLock(T&,Mode):held(available){}bool ownsLock(){return held;}};
 +bool RenderLock::available=true;
++namespace nextIndexChunk {enum class Mode{Subchapter,Chapter,Section};template<class B> Boundary::Scope resolve(B&,FakeSection&,Mode,int spine,int){if(spine>=4)return {-1,-1,-1,-1};return {-1,-1,spine+1,spine+1};}}
++struct {
++ std::set<std::string> files{"/book/.layout","/book/.content","/book/progress.bin","/book/highlights.bin","/book/settings.bin","/book/cover.bmp"};
++ bool exists(const char* p){return files.count(p);}
++ bool removeDir(const char* p){return files.erase(p)==1;}
++} Storage;
++struct CacheHarness {
++ std::string cacheSubdirectory(const char* name)const{return std::string("/book/.")+name;}
++ bool trimReadingCache()const;
++};
 +struct AheadHarness {
++ struct {bool isCompleted=false;}stats;
 + Input mappedInput; FakeRenderer renderer;
 + std::atomic<bool> backgroundBuildYieldForInput{false};
 + std::unique_ptr<FakeSection> section=std::make_unique<FakeSection>(),indexAheadSection;
-+ int book=0;int*epub=&book;bool activeFootnotePreview=false,heap=true,buffer=true;
++ struct Book {int getSpineItemsCount(){return 5;}} book;Book*epub=&book;bool activeFootnotePreview=false,heap=true,buffer=true;
 + int indexAheadFirst=1,indexAheadLast=1,indexAheadToc=-1,indexAheadNext=-1,indexAheadCursor=1;
 + bool indexAheadSubchapter=false;int currentSpineIndex=0,activeSectionFontId=0,buildViewportWidth=448,buildViewportHeight=714;
 + int preparedNextSpineIndex=-1,preparedNextToc=-1,preparedNextSignature=0,preparedNextViewportWidth=0,preparedNextViewportHeight=0;
@@ -2409,22 +2452,84 @@ index 0000000..7a99ed8
 + bool backgroundBuildCanUsePageBuffer(){return buffer;}bool backgroundSectionBuildHasHeap(){return heap;}
 + void releaseGrayscaleStripScratch(){}void invalidatePageBufferAfterBuild(unsigned){}
 + void stopIndexAhead(){indexAheadSection.reset();indexAheadCursor=-1;}
++ struct {bool exact=false;int spine=0;}subchapterPages;
++ void silentIndexNextChapterIfNeeded(uint16_t,uint16_t);
 + void idleIndexNextChunk();
 +};
 +#include "IdleIndex.inc"
 +int main(){
++ assert(CacheHarness{}.trimReadingCache());
++ assert(Storage.files.size()==4);
++ assert(Storage.files.count("/book/progress.bin") && Storage.files.count("/book/highlights.bin"));
++ assert(Storage.files.count("/book/settings.bin") && Storage.files.count("/book/cover.bmp"));
++
++ AheadHarness initial;initial.indexAheadCursor=-1;initial.section->pageCount=8;initial.section->partial=false;
++ initial.stats.isCompleted=true;initial.silentIndexNextChapterIfNeeded(448,714);assert(initial.indexAheadCursor==-1);
++ initial.stats.isCompleted=false;
++ initial.silentIndexNextChapterIfNeeded(448,714);assert(initial.indexAheadCursor==1); // First visible page, not near the end.
++ SETTINGS.indexingMethod=CrossPointSettings::INDEXING_FULL_SUBCHAPTER;
++ initial.indexAheadCursor=-1;initial.silentIndexNextChapterIfNeeded(448,714);assert(initial.indexAheadCursor==-1);
++ initial.subchapterPages.exact=true;initial.silentIndexNextChapterIfNeeded(448,714);assert(initial.indexAheadCursor==1);
++ SETTINGS.indexingMethod=CrossPointSettings::INDEXING_INCREMENTAL;
++ initial.indexAheadCursor=-1;initial.silentIndexNextChapterIfNeeded(448,714);assert(initial.indexAheadCursor==-1);
++ SETTINGS.indexingMethod=CrossPointSettings::INDEXING_FULL_SECTION;
++
 + AheadHarness h;
 + h.mappedInput.pending=true;h.idleIndexNextChunk();assert(!h.indexAheadSection);
 + h.mappedInput.pending=false;RenderLock::available=false;h.idleIndexNextChunk();assert(!h.indexAheadSection);
 + RenderLock::available=true;h.heap=false;h.idleIndexNextChunk();assert(!h.indexAheadSection);
 + h.heap=true;
-+ for(int n=1;n<8;++n){h.idleIndexNextChunk();assert(h.indexAheadSection);assert(h.indexAheadSection->ticks==n);assert(h.preparedNextSpineIndex==-1);}
-+ h.idleIndexNextChunk();assert(!h.indexAheadSection);assert(h.preparedNextSpineIndex==1);assert(h.indexAheadCursor==-1);
++ for(int n=1;n<8;++n){h.idleIndexNextChunk();assert(h.indexAheadSection);assert(h.indexAheadSection->ticks==n);assert(h.indexAheadCursor==1);}
++ h.idleIndexNextChunk();assert(!h.indexAheadSection);assert(h.indexAheadCursor==2);
++ h.idleIndexNextChunk();assert(h.indexAheadSection->ticks==1);
++ h.heap=false;h.idleIndexNextChunk();assert(!h.indexAheadSection);assert(h.indexAheadCursor==2);
++ h.heap=true;
++ const int baseline=FakeSection::live;
++ for(int n=0;n<24;++n){h.idleIndexNextChunk();assert(FakeSection::live<=baseline+1);}
++ assert(FakeSection::live==baseline);
++ assert(h.indexAheadCursor==-1); // Chained through chapters 2, 3 and 4 to EOF.
 + // Reuse a live parser for the same-file subchapter: one page per call, no
 + // sibling owner, stop at the next boundary instead of parsing the whole file.
 + AheadHarness same;same.indexAheadFirst=same.indexAheadLast=same.indexAheadCursor=0;same.indexAheadSubchapter=true;same.section->building=true;
 + for(int n=1;n<=3;++n){same.idleIndexNextChunk();assert(same.section->ticks==n);assert(!same.indexAheadSection);}
-+ assert(same.preparedNextSpineIndex==0);assert(same.section->pageCount==3);assert(same.section->isBuilding());
++ assert(same.indexAheadCursor==1);assert(same.section->pageCount==3);assert(same.section->isBuilding());
 + AheadHarness failure;failure.idleIndexNextChunk();failure.indexAheadSection->fail=true;failure.idleIndexNextChunk();assert(failure.indexAheadCursor==-1);assert(failure.preparedNextSpineIndex==-1);
 + puts("Production idle index: input/lock/heap yielding, streaming completion, same-file bounded reuse and failure passed");
 +}
+diff --git a/lib/Epub/Epub.cpp b/lib/Epub/Epub.cpp
+index a9c2a53..19dfe08 100644
+--- a/lib/Epub/Epub.cpp
++++ b/lib/Epub/Epub.cpp
+@@ -1170,6 +1170,20 @@ bool Epub::loadSyncMetadata(SyncMetadata& metadata) {
+   return parseContentOpf(bookMetadata, false, false, true, nullptr, &metadata);
+ }
+
++bool Epub::trimReadingCache() const {
++  // Allowlist only generated pagination and inflated chapter text. Metadata,
++  // covers, progress, bookmarks, highlights and sync records stay untouched.
++  bool success = true;
++  for (const char* name : {"layout", "content"}) {
++    const auto path = cacheSubdirectory(name);
++    if (Storage.exists(path.c_str()) && !Storage.removeDir(path.c_str())) {
++      LOG_ERR("EPB", "Could not trim generated cache: %s", path.c_str());
++      success = false;
++    }
++  }
++  return success;
++}
++
+ bool Epub::clearCache() const {
+   if (!Storage.exists(cachePath.c_str())) {
+     return true;
+diff --git a/lib/Epub/Epub.h b/lib/Epub/Epub.h
+index 0d66bbe..d8453a9 100644
+--- a/lib/Epub/Epub.h
++++ b/lib/Epub/Epub.h
+@@ -160,6 +160,7 @@ class Epub {
+   bool loadXLocations();
+   OpenFailure getLastLoadFailure() const { return lastLoadFailure; }
+   bool clearCache() const;
++  bool trimReadingCache() const;
+   void setupCacheDir() const;
+   const std::string& getCachePath() const;
+   std::string cacheSubdirectory(const char* name) const;
