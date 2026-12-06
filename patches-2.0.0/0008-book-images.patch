@@ -8,7 +8,7 @@ index 0e14067..0a693d0 100644
 
 +- Prepare book-image pixel caches ahead of reading with cancellable cache-only decoding, without refreshing the panel.
 +
- - Prepare later indexed chapters, subchapters or sections immediately after opening the current chunk, in one-page idle steps governed by available RAM, yielding to input between steps and caching completed pages on SD. Marking an EPUB finished removes generated layout/content caches after open reader handles are released, preserving covers and user records. Add assignable Previous index chunk and Next index chunk controls that follow the book’s indexing mode.
+ - Prepare later indexed chapters, subchapters or sections immediately after opening the current chunk, in one-page idle steps governed by available RAM, yielding to input between steps and caching completed pages on SD. Marking an EPUB finished removes generated layout/content caches after open reader handles are released, preserving covers and user records. Prioritize completed swipe routing over background work and require a 250 ms input-free period; do not commit speculative caches on touch-down. Add assignable Previous index chunk and Next index chunk controls that follow the book’s indexing mode.
 
  - Support BOOX Picco and EEGO Reader A4 with touch, frontlight controls, and USB Drive support. Picco also supports its slide switch and tilt page turns.
 @@ -70,6 +72,8 @@
@@ -847,7 +847,7 @@ index 6ef38b5dd041b82f2e45547211f86ad74f342a6b..e0bd3770a1ce7ac29173c7867e0856d9
 
  // Reader-owned, reusable scratch. Prefer one complete mask in PSRAM, but keep
 diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
-index 6bc5ccc..fa3f0c8 100644
+index f0dcb02..c49a7a3 100644
 --- a/src/activities/reader/EpubReaderActivity.h
 +++ b/src/activities/reader/EpubReaderActivity.h
 @@ -93,6 +93,10 @@ class EpubReaderActivity final : public Activity {
@@ -861,10 +861,10 @@ index 6bc5ccc..fa3f0c8 100644
      uint8_t extraParagraphSpacing = 1;
      uint8_t forceParagraphIndents = 0;
      uint8_t focusReadingEnabled = 0;
-@@ -446,6 +450,9 @@ class EpubReaderActivity final : public Activity {
-   // One streaming sibling parser, released before foreground rendering/exit.
-   std::unique_ptr<Section> indexAheadSection;
+@@ -448,6 +452,9 @@ class EpubReaderActivity final : public Activity {
    void idleIndexNextChunk();
+   uint32_t lastReaderInputAt = 0;
+   bool readerBackgroundWorkAllowed() const;
 +  bool prepareAheadImages(Section& part, int& page);
 +  int currentImageAheadPage = -1;
 +  int futureImageAheadPage = 0;
@@ -1397,10 +1397,10 @@ index 0ee58845a3a1c93adc4d28f0342573673b3387df..30872dfb7dcd155e7b0c8abeea1c3a38
 
  TEST(ReaderDrawerModel, ChangeMaskSeparatesPreviewRelayoutAndOrientation) {
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index 65b2cba..e5a2003 100644
+index dd1fc38..4050d0f 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
-@@ -5,6 +5,7 @@
+@@ -6,6 +6,7 @@
  #include "clippings/HighlightMerge.h"
  #include "HighlightTouchPolicy.h"
  #include "EpubReaderActivity.h"
@@ -1408,7 +1408,7 @@ index 65b2cba..e5a2003 100644
 
  #include <Arduino.h>
  #include <BidiUtils.h>
-@@ -146,13 +147,13 @@ constexpr uint8_t PRE_TEXT_DARKNESS_READER_SETTINGS_FILE_VERSION = 13;
+@@ -147,13 +148,13 @@ constexpr uint8_t PRE_TEXT_DARKNESS_READER_SETTINGS_FILE_VERSION = 13;
  constexpr uint8_t PRE_TWO_TONE_AA_READER_SETTINGS_FILE_VERSION = 14;
  constexpr uint8_t PRE_RULED_LINES_READER_SETTINGS_FILE_VERSION = 15;
  constexpr uint8_t PRE_WORD_HOLD_ACTION_READER_SETTINGS_FILE_VERSION = 16;
@@ -1424,7 +1424,7 @@ index 65b2cba..e5a2003 100644
  constexpr unsigned long RENDER_MODE_TOAST_MS = 1500UL;
  constexpr unsigned long MIN_MANUAL_PAGE_TURN_GAP_MS = 200UL;
  // Shared dwell time for the transient bookmark/completed/tilt confirmations.
-@@ -1403,6 +1404,10 @@ void captureReaderSettings(EpubReaderActivity::ReaderSettingsSnapshot& out) {
+@@ -1404,6 +1405,10 @@ void captureReaderSettings(EpubReaderActivity::ReaderSettingsSnapshot& out) {
    out.textWeight = SETTINGS.textWeight;
    out.imageRendering = SETTINGS.imageRendering;
    out.imageGrayscale = SETTINGS.imageGrayscale;
@@ -1435,7 +1435,7 @@ index 65b2cba..e5a2003 100644
    out.extraParagraphSpacing = SETTINGS.extraParagraphSpacing;
    out.forceParagraphIndents = SETTINGS.forceParagraphIndents;
    out.focusReadingEnabled = SETTINGS.focusReadingEnabled;
-@@ -1448,6 +1453,10 @@ void applyReaderSettings(const EpubReaderActivity::ReaderSettingsSnapshot& in) {
+@@ -1449,6 +1454,10 @@ void applyReaderSettings(const EpubReaderActivity::ReaderSettingsSnapshot& in) {
    SETTINGS.imageRendering =
        in.imageRendering < CrossPointSettings::IMAGE_RENDERING_COUNT ? in.imageRendering : SETTINGS.imageRendering;
    SETTINGS.imageGrayscale = in.imageGrayscale ? 1 : 0;
@@ -1446,7 +1446,7 @@ index 65b2cba..e5a2003 100644
    SETTINGS.extraParagraphSpacing = in.extraParagraphSpacing ? 1 : 0;
    SETTINGS.forceParagraphIndents = in.forceParagraphIndents ? 1 : 0;
    SETTINGS.focusReadingEnabled = in.focusReadingEnabled ? 1 : 0;
-@@ -1492,14 +1501,16 @@ constexpr uint32_t PUBLISHER_FONTS_OVERRIDE = 1U << 21;
+@@ -1493,14 +1502,16 @@ constexpr uint32_t PUBLISHER_FONTS_OVERRIDE = 1U << 21;
  constexpr uint32_t TEXT_DARKNESS_OVERRIDE = 1U << 22;
  constexpr uint32_t TWO_TONE_TEXT_AA_OVERRIDE = 1U << 23;
  constexpr uint32_t RULED_LINES_OVERRIDE = 1U << 24;
@@ -1468,7 +1468,7 @@ index 65b2cba..e5a2003 100644
  constexpr uint32_t SAFE_MODE_SETTING_OVERRIDES = (1U << 9) | (1U << 15) | (1U << 16);
 
  uint32_t changedReaderSettingsMask(const ReaderSettingsSnapshot& current, const ReaderSettingsSnapshot& global) {
-@@ -1511,6 +1522,9 @@ uint32_t changedReaderSettingsMask(const ReaderSettingsSnapshot& current, const
+@@ -1512,6 +1523,9 @@ uint32_t changedReaderSettingsMask(const ReaderSettingsSnapshot& current, const
    if (std::strcmp(current.sdFontFamilyName, global.sdFontFamilyName) != 0) mask |= SD_FONT_FAMILY_OVERRIDE;
    if (current.textWeight != global.textWeight) mask |= TEXT_WEIGHT_OVERRIDE;
    if (current.invertImagesDark != global.invertImagesDark) mask |= INVERT_IMAGES_OVERRIDE;
@@ -1478,7 +1478,7 @@ index 65b2cba..e5a2003 100644
    return mask;
  }
 
-@@ -1527,6 +1541,9 @@ void applyReaderSettingsOverrides(ReaderSettingsSnapshot& target, const ReaderSe
+@@ -1528,6 +1542,9 @@ void applyReaderSettingsOverrides(ReaderSettingsSnapshot& target, const ReaderSe
    }
    if (mask & TEXT_WEIGHT_OVERRIDE) target.textWeight = book.textWeight;
    if (mask & INVERT_IMAGES_OVERRIDE) target.invertImagesDark = book.invertImagesDark;
@@ -1488,7 +1488,7 @@ index 65b2cba..e5a2003 100644
  }
 
  using BookReaderSettingsData = EpubReaderActivity::BookReaderSettingsData;
-@@ -1705,7 +1722,7 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
+@@ -1706,7 +1723,7 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
      ok = readU8(file, snapshot.ruledLines) && snapshot.ruledLines <= 3;
    }
    uint8_t wordHoldAction = CrossPointSettings::WORD_HOLD_USE_GLOBAL;
@@ -1497,7 +1497,7 @@ index 65b2cba..e5a2003 100644
      ok = readU8(file, wordHoldAction);
    }
    if (ok) {
-@@ -1716,6 +1733,10 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
+@@ -1717,6 +1734,10 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
      // Invert Images in Dark Mode is one more trailing byte; files without it keep the global value.
      uint8_t storedInvertImages = 0;
      if (readU8(file, storedInvertImages)) snapshot.invertImagesDark = storedInvertImages ? 1 : 0;
@@ -1508,7 +1508,7 @@ index 65b2cba..e5a2003 100644
    }
    file.close();
    if (!ok) {
-@@ -1795,7 +1816,10 @@ bool saveBookReaderSettingsFile(const std::string& cachePath, const BookReaderSe
+@@ -1796,7 +1817,10 @@ bool saveBookReaderSettingsFile(const std::string& cachePath, const BookReaderSe
        writeU8(file, normalizedReaderSettings.textDarkness <= 2 ? normalizedReaderSettings.textDarkness : 0) &&
        writeU8(file, normalizedReaderSettings.twoToneTextAA != 0) &&
        writeU8(file, normalizedReaderSettings.ruledLines <= 3 ? normalizedReaderSettings.ruledLines : 0) &&
@@ -1520,7 +1520,7 @@ index 65b2cba..e5a2003 100644
    file.close();
    if (!ok) {
      LOG_ERR("ERS", "Short write saving reader settings");
-@@ -3771,6 +3795,12 @@ void EpubReaderActivity::loop() {
+@@ -4136,6 +4160,12 @@ void EpubReaderActivity::loop() {
      }
    }
 
@@ -1532,8 +1532,8 @@ index 65b2cba..e5a2003 100644
 +  }
    idleIndexNextChunk();
 
-   if (completionPromptQueued) {
-@@ -4383,6 +4413,30 @@ bool EpubReaderActivity::handleTouchDictionaryLookup() {
+
+@@ -4394,6 +4424,30 @@ bool EpubReaderActivity::handleTouchDictionaryLookup() {
    }
 
    touchDictionaryLookupHandled = true;
@@ -1564,7 +1564,7 @@ index 65b2cba..e5a2003 100644
    openWordSelect(/*framebufferContainsPage=*/true, touchX, touchY, /*autoLookupInitialWord=*/true);
    return true;
  }
-@@ -7846,6 +7900,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+@@ -7857,6 +7911,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
        MemoryBudget::logHeapShape("dict.reader_redrawn");
      }
      if (!activeFootnotePreview) pluginEvents.rendered(static_cast<int>(getCurrentBookProgressPercent() * 100));
@@ -1572,7 +1572,7 @@ index 65b2cba..e5a2003 100644
      pageShownAtMs = activeFootnotePreview ? 0UL : millis();
      startDailyReadingInterval();
    }
-@@ -8067,9 +8122,32 @@ void EpubReaderActivity::silentIndexNextChapterIfNeeded(const uint16_t viewportW
+@@ -8078,9 +8133,32 @@ void EpubReaderActivity::silentIndexNextChapterIfNeeded(const uint16_t viewportW
    indexAheadToc = next.toc;
    indexAheadNext = next.next;
    indexAheadCursor = next.first;
@@ -1605,7 +1605,7 @@ index 65b2cba..e5a2003 100644
  void EpubReaderActivity::stopIndexAhead() {
    // Called under RenderLock, before a foreground parser can borrow shared CSS.
    indexAheadSection.reset(); // Section destructor commits any useful partial.
-@@ -8117,10 +8195,14 @@ void EpubReaderActivity::idleIndexNextChunk() {
+@@ -8139,10 +8217,14 @@ void EpubReaderActivity::idleIndexNextChunk() {
      part->releaseBuildFile();
      if (!ready()) return;
    }
@@ -1620,7 +1620,7 @@ index 65b2cba..e5a2003 100644
      return;
    }
    const auto chunkMode = indexAheadSubchapter ? nextIndexChunk::Mode::Subchapter :
-@@ -8138,7 +8220,10 @@ void EpubReaderActivity::idleIndexNextChunk() {
+@@ -8160,7 +8242,10 @@ void EpubReaderActivity::idleIndexNextChunk() {
    }
    // Continue while RAM permits. Retain the same streaming parser when the next
    // subchapter shares its file; completed pages live on SD, never in a RAM queue.
@@ -1632,7 +1632,7 @@ index 65b2cba..e5a2003 100644
    indexAheadFirst = following.first;
    indexAheadLast = following.last;
    indexAheadToc = following.toc;
-@@ -8465,6 +8550,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8487,6 +8572,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      }
    } timing;
  #endif
@@ -1641,7 +1641,7 @@ index 65b2cba..e5a2003 100644
  #if CROSSINK_APP_CAP_TOUCH
    if (mappedInput.hasTouchHardware()) {
      if (!touchReaderPreviewAllocationAttempted) {
-@@ -8540,7 +8627,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8562,7 +8649,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    // the final page will immediately replace.
    bool deferQueuedTurnRendering = false;
    if (updatePanel) {
@@ -1650,7 +1650,7 @@ index 65b2cba..e5a2003 100644
      if (canDeferRendering && pendingManualPageTurns.hasPending()) {
        queuedTurnRendering.beginDecision();
        deferQueuedTurnRendering = queuedTurnRendering.finishDecision(pendingManualPageTurns.hasPending());
-@@ -8564,6 +8651,12 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8586,6 +8673,12 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      if (showOpeningFeedback()) renderer.clearScreen(ReaderUtils::readerBackgroundColor());
      openingFeedback.finish();
    }
@@ -1663,7 +1663,7 @@ index 65b2cba..e5a2003 100644
 
    // Optional, render-lifetime physical mask (~48 KiB on X4 Pro), allocated
    // only for reversed highlights in PSRAM. Reuse it for all gray passes.
-@@ -8604,9 +8697,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8626,9 +8719,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    const auto composePageBuffer = [&]() {
      const GfxRenderer::TextWeightScope weightScope(renderer, SETTINGS.textWeightOffset());
      drawTextAndRules();
@@ -1675,7 +1675,7 @@ index 65b2cba..e5a2003 100644
      } else {
        page->renderImages(renderer, fontId, orientedMarginLeft, orientedMarginTop, foregroundBlack,
                           SETTINGS.imageGrayscale);
-@@ -8626,19 +8718,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8648,19 +8740,8 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      finalizeBufferComposition();
      renderer.protectGrayscaleHighlights(highlightGrayProtection.get());
    };
@@ -1697,7 +1697,7 @@ index 65b2cba..e5a2003 100644
      GfxRenderer::FrameBufferLoan loan(renderer);
      page->prepareImageCaches(needsImageGrayscale);
      loan.end();
-@@ -8727,40 +8808,67 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8749,40 +8830,67 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      pagesUntilFullRefresh = 1;
      return true;
    };
@@ -1797,7 +1797,7 @@ index 65b2cba..e5a2003 100644
    }
    const bool needsAnyGrayscale = needsTextGrayscale || needsImageGrayscale;
    if (needsAnyGrayscale && !pageHasImages &&
-@@ -8771,56 +8879,9 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8793,56 +8901,9 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      return true;
    const bool tiledGrayscale = needsAnyGrayscale && renderer.supportsStripGrayscale();
    const bool overlapRefresh =
@@ -1857,7 +1857,7 @@ index 65b2cba..e5a2003 100644
        // Cleanup turns still need the stronger HALF pass, but X3 grayscale
        // overlays settle better if the OEM precondition step runs before the
        // gray planes are written.
-@@ -10168,6 +10229,7 @@ bool EpubReaderActivity::drawCurrentPageToBuffer(const std::string& filePath, Gf
+@@ -10190,6 +10251,7 @@ bool EpubReaderActivity::drawCurrentPageToBuffer(const std::string& filePath, Gf
      ImageBlock::setExtractor(nullptr, nullptr, nullptr);
    }
    renderer.clearScreen(ReaderUtils::readerBackgroundColor());
