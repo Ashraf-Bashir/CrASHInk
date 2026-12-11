@@ -1,7 +1,66 @@
+diff --git a/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h b/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
+index e5d5d853895dfc1dc7f1ede0320a15496e5c51e0..5e25a7fb7cce84602835b1e89f43a877f4ea149d 100644
+--- a/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
++++ b/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
+@@ -30,6 +30,8 @@ struct GrayscaleCapabilities {
+   bool stagingWhileBusy = false;
+ 
+   bool regionalDirect = false;
++  // The text overlay combines its two masks into one gray shade.
++  bool singleToneTextOverlay = false;
+ 
+   constexpr bool supported() const { return encoding != GrayscaleEncoding::Unsupported; }
+ };
+diff --git a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
+index ea10f144ad9fcb48c7961b81df88fbe9ce10e047..0045e17692f68e5aebdf2b45431eedd12e6045e2 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
++++ b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
+@@ -1021,7 +1021,13 @@ void Ssd1677Driver::seedPreviousFrame(EpdBus& bus, const uint8_t* buf) {
+ 
+ void Ssd1677Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback, bool turnOff) {
+   if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready()) {
+-    if (fallback != RefreshMode::Fast || _needsInitialFull) display(bus, fb, nullptr, fallback, false);
++    if (!_needsInitialFull && fallback == RefreshMode::Half && BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro) {
++      // Drive every white pixel in the final AA waveform on automatic cleanup.
++      // Keep the separately requested Full and mandatory recovery refreshes.
++      _textAa.invalidate();
++    } else if (fallback != RefreshMode::Fast || _needsInitialFull) {
++      display(bus, fb, nullptr, fallback, false);
++    }
+     _absoluteInput = false;
+     _textAa.begin(fb);
+     return;
+@@ -1123,9 +1129,11 @@ void Ssd1677Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, co
+     bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
+     bus.data(0xCC);
+     bus.cmd(CMD_MASTER_ACTIVATION);
++    // The mask uploads are complete. Update CPU-only charge history while
++    // the panel is driving; discard that history if the refresh times out.
++    _textAa.finish(textDose(_textLut, 0), textDose(_textLut, 2), textDose(_textLut, 1), textDose(_textLut, 3));
+     bus.waitRefreshComplete("SSD1677 one-pass text AA");
+     if (bus.isBusy()) { _textAa.invalidate(); _needsInitialFull = true; return; }
+-    _textAa.finish(textDose(_textLut, 0), textDose(_textLut, 2), textDose(_textLut, 1), textDose(_textLut, 3));
+     _isScreenOn = true;
+     _needsInitialFull = _needsGrayClear = false;
+     _inGrayscaleMode = true;
+diff --git a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h
+index acc44bd897f5944b4fe25087ff91cf5e6f6190d6..4ea356a808c19d51476d0006c28bf3668b357297 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h
++++ b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h
+@@ -128,7 +128,7 @@ class Ssd1677Driver : public PanelDriver {
+ 
+   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override {
+     if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready())
+-      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
++      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false, false, true};
+     if (mode == GrayscaleMode::Absolute && _cfg.absoluteGrayscale)
+       return {GrayscaleEncoding::AbsolutePlanes, GrayscaleBase::Combined, true, false, false};
+     if (mode != GrayscaleMode::Overlay || !_cfg.overlayGrayscale) return {};
 diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
+index 5985f739763576cd06816c646e184a43ae35f3f9..d329f2fb0b45b10a937cc16f5a1a5dc02741f61f 100644
 --- a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
 +++ b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
-@@ -601,7 +601,13 @@
+@@ -601,7 +601,13 @@ void Uc8179Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode
      restoreBwConfiguration(bus);
      _directGrayPass = false;
      _directGrayPlanes = 0;
@@ -16,7 +75,7 @@ diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp b/libs/disp
      _absoluteInput = false;
      _textAa.begin(fb);
      return;
-@@ -742,10 +748,12 @@
+@@ -742,10 +748,12 @@ void Uc8179Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, con
      bus.data(7);
      if (!_isScreenOn) { bus.cmd(CMD_POWER_ON); bus.waitBusy("8179 text power"); _isScreenOn = true; }
      bus.cmd(CMD_DISPLAY_REFRESH);
@@ -30,10 +89,33 @@ diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp b/libs/disp
      _needFullClear = false;
      _oldPlaneValid = false;
      _bwPlanesSynced = false;
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
+index cccc4e62a548540064dd265a13b2e65a2a2ae3de..c31603749f79795c478ecd8d6d010a1660a6f502 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
+@@ -90,7 +90,7 @@ class Uc8179Driver : public PanelDriver {
+   void preconditionGrayscale(EpdBus& bus, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
+   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override {
+     if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready())
+-      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
++      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false, false, true};
+     if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
+       return {GrayscaleEncoding::AbsolutePlanes,
+               mode == GrayscaleMode::Direct ? GrayscaleBase::Combined : GrayscaleBase::Separate,
 diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
+index 32ccd32ac4662c42dc6dcc2e95719b56eb55fefb..18eee3148606a1920b823358cad5257ebfa25928 100644
 --- a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
 +++ b/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
-@@ -615,7 +615,13 @@
+@@ -602,7 +602,7 @@ void Uc8279X4Driver::deepSleep(EpdBus& bus) {
+ // plane1/MSB -> DTM2 (0x13).
+ GrayscaleCapabilities Uc8279X4Driver::grayscaleCapabilities(GrayscaleMode mode) const {
+   if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready())
+-    return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
++    return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false, false, true};
+   // Firmware 26110201 adds an explicit ZHX quality packet for Pro 0x67.
+   if (BoardConfig::ACTIVE.displayControllerVariant == 0x67 && !selectImagePacket()) return {};
+   if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
+@@ -615,7 +615,13 @@ GrayscaleCapabilities Uc8279X4Driver::grayscaleCapabilities(GrayscaleMode mode)
  void Uc8279X4Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback,
                                      bool turnOff) {
    if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready()) {
@@ -48,7 +130,7 @@ diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp b/libs/di
      _absoluteInput = false;
      _textAa.begin(fb);
      return;
-@@ -772,10 +778,12 @@
+@@ -772,10 +778,12 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
      bus.data(_cfg.psr0);
      bus.data(textPsr1);
      bus.cmd(CMD_DISPLAY_REFRESH);
@@ -62,41 +144,11 @@ diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp b/libs/di
      bus.cmd(CMD_PLL);
      bus.data(_cfg.pll);
      _needFullClear = false;
-diff --git a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
---- a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
-+++ b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
-@@ -1021,7 +1021,13 @@
-
- void Ssd1677Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback, bool turnOff) {
-   if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready()) {
--    if (fallback != RefreshMode::Fast || _needsInitialFull) display(bus, fb, nullptr, fallback, false);
-+    if (!_needsInitialFull && fallback == RefreshMode::Half && BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro) {
-+      // Drive every white pixel in the final AA waveform on automatic cleanup.
-+      // Keep the separately requested Full and mandatory recovery refreshes.
-+      _textAa.invalidate();
-+    } else if (fallback != RefreshMode::Fast || _needsInitialFull) {
-+      display(bus, fb, nullptr, fallback, false);
-+    }
-     _absoluteInput = false;
-     _textAa.begin(fb);
-     return;
-@@ -1123,9 +1129,11 @@
-     bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
-     bus.data(0xCC);
-     bus.cmd(CMD_MASTER_ACTIVATION);
-+    // The mask uploads are complete. Update CPU-only charge history while
-+    // the panel is driving; discard that history if the refresh times out.
-+    _textAa.finish(textDose(_textLut, 0), textDose(_textLut, 2), textDose(_textLut, 1), textDose(_textLut, 3));
-     bus.waitRefreshComplete("SSD1677 one-pass text AA");
-     if (bus.isBusy()) { _textAa.invalidate(); _needsInitialFull = true; return; }
--    _textAa.finish(textDose(_textLut, 0), textDose(_textLut, 2), textDose(_textLut, 1), textDose(_textLut, 3));
-     _isScreenOn = true;
-     _needsInitialFull = _needsGrayClear = false;
-     _inGrayscaleMode = true;
 diff --git a/libs/display/FreeInkDisplay/test/host/test_pro.cpp b/libs/display/FreeInkDisplay/test/host/test_pro.cpp
+index 9f794cc8ed68c7f34b44d49e062d8f83d6fd9055..4bc9003025bbcf9337ea0b417981b2095d3b6c16 100644
 --- a/libs/display/FreeInkDisplay/test/host/test_pro.cpp
 +++ b/libs/display/FreeInkDisplay/test/host/test_pro.cpp
-@@ -538,11 +538,11 @@
+@@ -538,11 +538,11 @@ static void testDirectSleep() {
      assert(activations() == 1);
      display.cleanupGrayscaleBuffers(bw.data());
      display._bus.clear();
@@ -110,7 +162,14 @@ diff --git a/libs/display/FreeInkDisplay/test/host/test_pro.cpp b/libs/display/F
    }
    display._bus.clear();
    assert(display.displayGrayscaleBase(GrayscaleMode::Direct));
-@@ -1081,7 +1081,9 @@
+@@ -1076,12 +1076,15 @@ static void testOnePassText() {
+   const auto imageEncoding = d.grayscaleCapabilities(GrayscaleMode::Absolute).encoding;
+   d.setReaderRefresh(true);
+   const auto caps = d.grayscaleCapabilities();
+-  assert(caps.base == GrayscaleBase::Combined && caps.stripUploads && !caps.asyncBase);
++  assert(caps.base == GrayscaleBase::Combined && caps.stripUploads && !caps.asyncBase && caps.singleToneTextOverlay);
++  assert(!d.grayscaleCapabilities(GrayscaleMode::Absolute).singleToneTextOverlay);
+   assert(d.grayscaleCapabilities(GrayscaleMode::Absolute).encoding == imageEncoding);
    for (bool off : {false, true}) {
      base[1] = off ? 0x0f : 0xf0; // the next page must replace, not overlay, the previous text
      bus.clear();
@@ -121,7 +180,7 @@ diff --git a/libs/display/FreeInkDisplay/test/host/test_pro.cpp b/libs/display/F
      for (unsigned y = 0; y < 480; y += 80) {
        d.writeGrayscalePlaneStrip(bus, GrayPlane::Lsb, lsb.data() + y * 100, y, 80);
        d.writeGrayscalePlaneStrip(bus, GrayPlane::Msb, msb.data() + y * 100, y, 80);
-@@ -1091,6 +1093,7 @@
+@@ -1091,6 +1094,7 @@ static void testOnePassText() {
      assert(d._textAa.onPanel() && !d._textAa.active());
      assert(d._textAa.high()[0] == 0x1f);
      assert(d._textAa.high()[1] == base[1]);

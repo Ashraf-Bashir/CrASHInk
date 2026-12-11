@@ -32,8 +32,15 @@ patches, never an additional migration-fixes or miscellaneous patch.
 | `0015-epub-styling.patch` | EPUB publisher styling and layout rules |
 | `0016-wifi-firmware-updater.patch` | Authenticated Wi-Fi firmware receiving and signature checks |
 
-SDK patches are kept under the matching version's `sdk/` directory. Their
-ownership is grayscale display support and authenticated HTTPS respectively.
+CrossInk v2.0.0 also has `0017-one-pass-text-antialiasing.patch` for the
+reader's single-refresh text rendering and its low-cost, output-identical
+shortcut for eligible text-only pages. It follows the highlight and image
+patches because they also modify the reader's display pipeline.
+
+SDK patches are kept under the matching version's `sdk/` directory. They
+cover grayscale display and authenticated HTTPS, plus the v2.0.0-only
+`sdk/0003-one-pass-text-antialiasing.patch` for the matching driver refresh
+and capability.
 They are pinned to that upstream release's SDK gitlink, not another version's
 SDK. The old and new firmware share the signing identity, but not patch files
 or automatically selected upstream revisions.
