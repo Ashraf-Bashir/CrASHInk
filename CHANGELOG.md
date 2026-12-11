@@ -20,6 +20,7 @@
 ### Fixed
 
 - Pin imported EPUB highlights to verified passage boundaries so changing font size or crossing a page break does not shade neighboring words. Preserve highlight colors and existing notes.
+- Preserve compact left and right insets on publisher-styled quote blocks even when Publisher Formatting is off, without restoring large margins.
 
 - X4 Pro text antialiasing shows the final EPUB text in one refresh, including routine cleanup. It no longer paints an intermediate page on those turns. Eligible text-only pages also skip the redundant grayscale raster pass without changing the displayed tones.
 

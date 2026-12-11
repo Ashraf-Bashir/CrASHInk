@@ -296,7 +296,7 @@ index 12a6bb00e8129620ee9a4fb1867ac687cfd86ec5..652c20ce7351c39f95152e4bddad2beb
    mix(spec.focusReadingEnabled);
    mix(spec.guideReadingEnabled);
 diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
-index d39ac9fa213f08ada4867bfa215c8a85da6beeb0..805b9f2843f8a7b0c09637150aa65999491cde0c 100644
+index d39ac9f..6253192 100644
 --- a/lib/Epub/Epub/Section.cpp
 +++ b/lib/Epub/Epub/Section.cpp
 @@ -52,11 +52,13 @@ constexpr uint32_t SECTION_CACHE_MAGIC = 0x535843FF;  // bytes: 0xFF, "CXS"
@@ -319,9 +319,9 @@ index d39ac9fa213f08ada4867bfa215c8a85da6beeb0..805b9f2843f8a7b0c09637150aa65999
  
  uint32_t wordLayoutIdentity(const ReaderRenderSpec& spec, const std::string& language) {
    uint32_t identity = spec.hyphenationEnabled ? Hyphenator::patternIdentity(language) : 0u;
-+  // Both full and suspended layout caches need the compact quote margins.
++  // Both full and suspended layout caches need CSS-authored compact quote margins.
 +  // Don't rebuild sections that already use publisher layout.
-+  if (!spec.embeddedStyle) identity ^= 0x7ADC491Bu;
++  if (!spec.embeddedStyle) identity ^= 0xF5A06D2Bu;
  #if CROSSINK_SCALABLE_FONTS
    // Cached drop caps store their source font size and the width reserved for wrapping.
    if (spec.embeddedStyle && spec.renderMode != EpubRenderMode::Light) identity ^= 0xD40C4401u;
@@ -397,7 +397,7 @@ index e5573105b73d9abb8138975a7f3bd69547b6922c..62fa72b479d2217f58073d4f7248419c
  
   private:
 diff --git a/lib/Epub/Epub/css/CssParser.cpp b/lib/Epub/Epub/css/CssParser.cpp
-index 94dfca26596b5ab648c09d16e77fcf359327b4e8..8c4cc528b63d116910114df210725bd5e1134d92 100644
+index 94dfca2..f341703 100644
 --- a/lib/Epub/Epub/css/CssParser.cpp
 +++ b/lib/Epub/Epub/css/CssParser.cpp
 @@ -1111,6 +1111,89 @@ bool CssParser::processRuleBlockWithStyle(std::string_view selectorGroup, const
@@ -588,7 +588,7 @@ index 94dfca26596b5ab648c09d16e77fcf359327b4e8..8c4cc528b63d116910114df210725bd5
  }
  
 -bool CssParser::loadFromCache() {
-+bool CssParser::loadFromCache(const bool generatedOnly) {
++bool CssParser::loadFromCache(const bool readerHintsOnly) {
    if (cachePath.empty()) {
      return false;
    }
@@ -598,7 +598,7 @@ index 94dfca26596b5ab648c09d16e77fcf359327b4e8..8c4cc528b63d116910114df210725bd5
  
 -  cacheRuleOffsets_.reserve(ruleCount);
 +  const auto selectorIndexOffset = file.position();
-+  if (!generatedOnly) cacheRuleOffsets_.reserve(ruleCount);
++  if (!readerHintsOnly) cacheRuleOffsets_.reserve(ruleCount);
    for (uint16_t i = 0; i < ruleCount; ++i) {
      SelectorEntry entry{};
      if (file.read(&entry, sizeof(entry)) != sizeof(entry)) {
@@ -607,7 +607,7 @@ index 94dfca26596b5ab648c09d16e77fcf359327b4e8..8c4cc528b63d116910114df210725bd5
        return false;
      }
 -    cacheRuleOffsets_.push_back(entry);
-+    if (!generatedOnly) cacheRuleOffsets_.push_back(entry);
++    if (!readerHintsOnly) cacheRuleOffsets_.push_back(entry);
    }
    cacheIndexLoaded_ = true;
 -  cachedRuleCount_ = cacheRuleOffsets_.size();
@@ -620,39 +620,98 @@ index 94dfca26596b5ab648c09d16e77fcf359327b4e8..8c4cc528b63d116910114df210725bd5
                                   : freeHeapBeforeHydrate >= MIN_FREE_HEAP_FOR_CSS_RULE_ARENA &&
                                         freeHeapBeforeHydrate >= arenaBytes + CSS_RULE_ARENA_MIN_FREE_AFTER_ALLOC;
 -  if (ruleCount > 0 && admitted) {
-+  if (ruleCount > 0 && admitted && !generatedOnly) {
++  if (ruleCount > 0 && admitted && !readerHintsOnly) {
      if (cachedRuleArena_.init(arenaBytes)) {
        cachedRules_ = arenaNewArray<CachedRule>(cachedRuleArena_, ruleCount);
        hydrateSimpleRules = cachedRules_ != nullptr;
-@@ -2229,7 +2364,25 @@ bool CssParser::loadFromCache() {
+@@ -2133,6 +2268,10 @@ bool CssParser::loadFromCache() {
+   // every selector lookup during page building. Selector text is only needed
+   // while computing the compact lookup fingerprints, so it stays on the stack.
+   char selectorBuf[MAX_SELECTOR_LENGTH];
++  bool collectInsetRules = readerHintsOnly;
++  // The cache payload ends with its property mask followed by fontFamily.
++  // Read only compact offsets for rules that can affect horizontal insets.
++  constexpr uint32_t insetFlags = (1u << 7) | (1u << 8) | (1u << 11) | (1u << 12);
+   for (uint16_t i = 0; i < ruleCount; ++i) {
+     const uint32_t recordStart = file.position();
+     uint16_t selectorLen = 0;
+@@ -2162,11 +2301,32 @@ bool CssParser::loadFromCache() {
+       const std::string_view selectorView(selectorBuf, selectorLen);
+       cachedRules_[hydratedRuleCount++] = {selectorHash(selectorView), selectorSecondaryHash(selectorView), selectorLen,
+                                            style};
+-    } else {
+-      if (!file.seek(nextRecord)) {
++    } else if (collectInsetRules) {
++      uint8_t payload[CSS_FIXED_STYLE_BYTES];
++      if (file.read(selectorBuf, selectorLen) != selectorLen ||
++          file.read(payload, sizeof(payload)) != static_cast<int>(sizeof(payload))) {
+         cacheRuleOffsets_.clear();
+         return false;
+       }
++      uint32_t defined = 0;
++      memcpy(&defined, payload + sizeof(payload) - 2 * sizeof(uint32_t), sizeof(defined));
++      if ((defined & insetFlags) != 0) {
++        if (cacheRuleOffsets_.size() == cacheRuleOffsets_.capacity()) {
++          const auto capacity = std::min<size_t>(ruleCount, std::max<size_t>(8, cacheRuleOffsets_.capacity() * 2));
++          if (!MemoryBudget::canAllocateInternal(capacity * sizeof(SelectorEntry), MIN_FREE_HEAP_FOR_RULE_GROWTH,
++                                                MIN_LARGEST_BLOCK_FOR_RULE_GROWTH)) {
++            LOG_DBG("CSS", "Skipping optional quote inset styles at low heap");
++            decltype(cacheRuleOffsets_){}.swap(cacheRuleOffsets_);
++            collectInsetRules = false;
++          } else {
++            cacheRuleOffsets_.reserve(capacity);
++          }
++        }
++        if (collectInsetRules) cacheRuleOffsets_.push_back({selectorHash({selectorBuf, selectorLen}), recordStart});
++      }
++    } else if (!file.seek(nextRecord)) {
++      cacheRuleOffsets_.clear();
++      return false;
+     }
+   }
+   if (hydrateSimpleRules) {
+@@ -2229,8 +2389,37 @@ bool CssParser::loadFromCache() {
      }
    }
  
 -  if (!readFontFaces(file)) return false;
-+  if (generatedOnly) {
+-  if (ruleCount > 0 && cachedRuleTableCount_ != cachedRuleCount_ &&
++  if (readerHintsOnly) {
 +    const bool hasGenerated =
 +        std::any_of(descendantRules_.begin(), descendantRules_.end(),
 +                    [](const DescendantRule& r) { return r.subjectSelector.find(":before\x1f") != std::string::npos; });
-+    if (!hasGenerated) {
-+      clear();
-+      return true;
-+    }
-+    // Only content-bearing books need the compact disk lookup index. Plain
-+    // publisher-style-disabled books retain no CSS rules or font-face arenas.
-+    if (!file.seek(selectorIndexOffset)) return false;
-+    cacheRuleOffsets_.reserve(ruleCount);
-+    for (uint16_t i = 0; i < ruleCount; ++i) {
-+      SelectorEntry entry{};
-+      if (file.read(&entry, sizeof(entry)) != sizeof(entry)) return false;
-+      cacheRuleOffsets_.push_back(entry);
++    if (hasGenerated) {
++      // Generated text also uses publisher font sizes and other rule metadata.
++      // Keep its existing full, disk-backed index, without hydrating styles.
++      if (!file.seek(selectorIndexOffset)) return false;
++      cacheRuleOffsets_.clear();
++      cacheRuleOffsets_.reserve(ruleCount);
++      for (uint16_t i = 0; i < ruleCount; ++i) {
++        SelectorEntry entry{};
++        if (file.read(&entry, sizeof(entry)) != sizeof(entry)) return false;
++        cacheRuleOffsets_.push_back(entry);
++      }
++    } else {
++      std::erase_if(descendantRules_, [](const DescendantRule& rule) {
++        const auto& style = rule.style;
++        return !(style.hasMarginLeft() || style.hasMarginRight() || style.hasPaddingLeft() || style.hasPaddingRight());
++      });
++      if (cacheRuleOffsets_.empty() && descendantRules_.empty()) {
++        clear();
++        return true;
++      }
++      std::sort(cacheRuleOffsets_.begin(), cacheRuleOffsets_.end(),
++                [](const SelectorEntry& left, const SelectorEntry& right) { return left.hash < right.hash; });
++      cachedRuleCount_ = cacheRuleOffsets_.size();
 +    }
 +  }
-+  if (!generatedOnly && !readFontFaces(file)) return false;
-   if (ruleCount > 0 && cachedRuleTableCount_ != cachedRuleCount_ &&
++  if (!readerHintsOnly && !readFontFaces(file)) return false;
++  if (cachedRuleTableCount_ != cachedRuleCount_ &&
        ESP.getFreeHeap() >= 16 * 1024 + sizeof(DiskRuleMemoEntry) * DISK_RULE_MEMO_COUNT &&
        ESP.getMaxAllocHeap() >= sizeof(DiskRuleMemoEntry) * DISK_RULE_MEMO_COUNT) {
+     // Allocate once per loaded fallback cache, not once per selector. A bounded
 diff --git a/lib/Epub/Epub/css/CssParser.h b/lib/Epub/Epub/css/CssParser.h
-index 4fb6b3443a7ffefc95f2364b0ca9b190d299f975..21978661bb1cf3e8473f11e8505392e885e47e3a 100644
+index 4fb6b34..0344f02 100644
 --- a/lib/Epub/Epub/css/CssParser.h
 +++ b/lib/Epub/Epub/css/CssParser.h
 @@ -66,7 +66,7 @@ class CssParser {
@@ -678,16 +737,17 @@ index 4fb6b3443a7ffefc95f2364b0ca9b190d299f975..21978661bb1cf3e8473f11e8505392e8
    /**
     * Parse an inline style attribute string.
     * @param styleValue The value of a style="" attribute
-@@ -178,7 +185,7 @@ class CssParser {
+@@ -178,7 +185,8 @@ class CssParser {
     * Clears any existing rules before loading.
     * @return true if cache was loaded successfully
     */
 -  bool loadFromCache();
-+  bool loadFromCache(bool generatedOnly = false);
++  // Reader hints keep quote insets and generated text, without a style arena.
++  bool loadFromCache(bool readerHintsOnly = false);
  
    // Estimate the two most useful non-body bitmap sizes from cached stylesheet
    // declarations without hydrating rules. Heading selectors take priority.
-@@ -197,6 +204,7 @@ class CssParser {
+@@ -197,6 +205,7 @@ class CssParser {
    static constexpr uint8_t CSS_CACHE_FLAG_RULE_LIMIT = 1 << 1;
    static constexpr uint8_t CSS_CACHE_FLAGS = CSS_CACHE_FLAG_PARTIAL | CSS_CACHE_FLAG_RULE_LIMIT;
  
@@ -696,7 +756,7 @@ index 4fb6b3443a7ffefc95f2364b0ca9b190d299f975..21978661bb1cf3e8473f11e8505392e8
      std::string ancestorSelector;  // e.g. "div", ".chapter", "section.body"
      std::string subjectSelector;   // e.g. "p", ".indent", "p.indent"
 diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
-index 61a2fb01e46d0457e34e248dd5286acb323ec7e4..92f7426b21fe639226834fc052f4db86918fb782 100644
+index 61a2fb0..aa88ab5 100644
 --- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
 +++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
 @@ -451,8 +451,10 @@ void ChapterHtmlSlimParser::applyDirectionToEntry(StyleStackEntry& entry, const
@@ -767,31 +827,58 @@ index 61a2fb01e46d0457e34e248dd5286acb323ec7e4..92f7426b21fe639226834fc052f4db86
                                   ? (self->usesSimpleCssLookup()
                                          ? self->cssParser->resolveStyle("img", classAttr)
                                          : self->cssParser->resolveStyle("img", classAttr, self->ancestorStack_))
-@@ -3352,6 +3354,23 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+@@ -3352,6 +3354,50 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
      stripPublisherSpacing(userAlignmentBlockStyle);
    }
  
-+  // Keep the visual distinction of marked block quotes without restoring
-+  // publisher padding or giant margins on a narrow reading screen.
++  // Keep compact block-quote insets, including publishers that encode a
++  // quote as an ordinary paragraph/div with CSS rather than a quote tag.
 +  if (!self->embeddedStyle && !self->tableDepth && self->blockStyleCount_ > 0) {
-+    const bool isQuoteClass =
-+        (strcmp(name, "div") == 0 || strcmp(name, "p") == 0) &&
-+        (attributeContainsToken(classAttr.data(), "quote") || attributeContainsToken(classAttr.data(), "blockquote") ||
-+         attributeContainsToken(classAttr.data(), "block-quote") || attributeContainsToken(classAttr.data(), "quotation"));
-+    if (strcmp(name, "blockquote") == 0 || isQuoteClass) {
-+      // About two thirds of an em, capped at 2.5% of the viewport per side.
-+      // Let descendants inherit it and don't stack an inset for nested wrappers.
-+      const int inset = std::min(self->viewportWidth / 40, (static_cast<int>(emSize) * 2 + 1) / 3);
-+      const auto& parent = self->blockStyleBuf_[self->blockStyleCount_ - 1];
-+      userAlignmentBlockStyle.marginLeft = static_cast<int16_t>(std::max(0, inset - parent.leftInset()));
-+      userAlignmentBlockStyle.marginRight = static_cast<int16_t>(std::max(0, inset - parent.rightInset()));
++    const bool quoteContainer = strcmp(name, "div") == 0 || strcmp(name, "p") == 0;
++    const bool semanticQuote =
++        strcmp(name, "blockquote") == 0 ||
++        (quoteContainer &&
++         (attributeContainsToken(classAttr.data(), "quote") || attributeContainsToken(classAttr.data(), "blockquote") ||
++          attributeContainsToken(classAttr.data(), "block-quote") ||
++          attributeContainsToken(classAttr.data(), "quotation") ||
++          attributeContainsToken(epubTypeAttr, "z3998:quotation")));
++    // Roughly two thirds of an em, capped at 2.5% of the viewport per side.
++    const int cap = std::min(self->viewportWidth / 40, (static_cast<int>(emSize) * 2 + 1) / 3);
++    const auto& parent = self->blockStyleBuf_[self->blockStyleCount_ - 1];
++    if (cap > 0 && (parent.leftInset() < cap || parent.rightInset() < cap)) {
++      int left = semanticQuote ? cap : 0;
++      int right = semanticQuote ? cap : 0;
++      if (!semanticQuote && quoteContainer &&
++          (!styleAttr.empty() || (self->cssParser && !self->cssParser->empty()))) {
++        auto style = self->cssParser
++                         ? self->cssParser->resolveStyle(name, classAttr, self->ancestorStack_, idAttr)
++                         : CssStyle{};
++        if (!styleAttr.empty()) style.applyOver(CssParser::parseInlineStyle(styleAttr));
++        const auto horizontal = [&](const CssLength& margin, const CssLength& padding) {
++          return margin.toPixels(emSize, self->viewportWidth) + padding.toPixels(emSize, self->viewportWidth);
++        };
++        const auto declaredLeft = horizontal(style.marginLeft, style.paddingLeft);
++        const auto declaredRight = horizontal(style.marginRight, style.paddingRight);
++        if (declaredLeft >= 1 && declaredRight >= 1) {
++          // A generic tag rule may set page-wide body/prose margins. Keep
++          // only a paired inset introduced by an authored block rule.
++          const auto plainStyle = self->cssParser ? self->cssParser->resolveStyle(name, "") : CssStyle{};
++          if (declaredLeft > horizontal(plainStyle.marginLeft, plainStyle.paddingLeft) ||
++              declaredRight > horizontal(plainStyle.marginRight, plainStyle.paddingRight)) {
++            left = static_cast<int>(std::min(declaredLeft, static_cast<float>(cap)));
++            right = static_cast<int>(std::min(declaredRight, static_cast<float>(cap)));
++          }
++        }
++      }
++      userAlignmentBlockStyle.marginLeft = static_cast<int16_t>(std::max(0, left - parent.leftInset()));
++      userAlignmentBlockStyle.marginRight = static_cast<int16_t>(std::max(0, right - parent.rightInset()));
 +    }
 +  }
 +
    // <html> and <body> are transparent to the block layout stack, but CSS
    // text-indent is inherited by descendant paragraphs. Preserve that value on
    // the root style so ordinary child-block merging applies paragraph overrides.
-@@ -3763,6 +3782,36 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+@@ -3763,6 +3809,36 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
      }
    }
  
@@ -2186,10 +2273,10 @@ index aaa7ed84ddc74a9b2ac8fac547cba4c450465c40..884d80df92ae82e7f960c7d9a8f29088
    auto src = makeUniqueNoThrow<ChunkSource>();
 diff --git a/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp b/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e07643e8d5789e1c9047977e1edeb5eb869c1d28
+index 0000000..1ca6e11
 --- /dev/null
 +++ b/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,170 @@
 +#include <Epub/Page.h>
 +#include <GfxRenderer.h>
 +#include <gtest/gtest.h>
@@ -2231,7 +2318,8 @@ index 0000000000000000000000000000000000000000..e07643e8d5789e1c9047977e1edeb5eb
 +  parser.embeddedStyle = false;
 +  const XML_Char* oversized[] = {"style", "margin: 4em 8em; padding: 3em; text-indent: 2em", nullptr};
 +
-+  ChapterHtmlSlimParser::startElement(&parser, "p", oversized);
++  const XML_Char* prose[] = {"style", "margin: 4em 0; text-indent: 2em", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "p", prose);
 +  ChapterHtmlSlimParser::characterData(&parser, "Before", 6);
 +  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().totalHorizontalInset(), 0);
 +  ChapterHtmlSlimParser::endElement(&parser, "p");
@@ -2282,6 +2370,68 @@ index 0000000000000000000000000000000000000000..e07643e8d5789e1c9047977e1edeb5eb
 +  ChapterHtmlSlimParser::startElement(&parser, "p", unrelatedClass);
 +  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().totalHorizontalInset(), 0);
 +  ChapterHtmlSlimParser::endElement(&parser, "p");
++}
++
++TEST_F(BlockquoteLayoutTest, LayoutOffKeepsPairedInsetsFromArbitraryPublisherClassesAndInlineStyles) {
++  parser.embeddedStyle = false;
++  cssParser.rulesBySelector_["p"] = CssParser::parseInlineStyle("margin: 3em 1em");
++  cssParser.rulesBySelector_[".calibre17"] =
++      CssParser::parseInlineStyle("margin-left: 2em; margin-right: 1em; margin-top: 6em; text-indent: 2em");
++  const XML_Char* wrapped[] = {"class", "calibre17", nullptr};
++  const XML_Char* neutral[] = {"class", "bodytext", nullptr};
++
++  ChapterHtmlSlimParser::startElement(&parser, "p", neutral);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().totalHorizontalInset(), 0);
++  ChapterHtmlSlimParser::characterData(&parser, "Before", 6);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++
++  ChapterHtmlSlimParser::startElement(&parser, "div", wrapped);
++  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
++  const auto styled = parser.currentTextBlock->getBlockStyle();
++  EXPECT_EQ(styled.leftInset(), 8);
++  EXPECT_EQ(styled.rightInset(), 8);
++  EXPECT_EQ(styled.topInset(), 0);
++  EXPECT_FALSE(styled.textIndentDefined);
++  ChapterHtmlSlimParser::characterData(&parser, "Styled", 6);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++  ChapterHtmlSlimParser::endElement(&parser, "div");
++
++  const XML_Char* inlineStyle[] = {"style", "margin-left: 4em; padding-right: .25em; padding-top: 6em", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "div", inlineStyle);
++  const auto inlined = parser.currentTextBlock->getBlockStyle();
++  EXPECT_EQ(inlined.leftInset(), 8);
++  EXPECT_EQ(inlined.rightInset(), 3);  // Preserve the smaller inset rather than widening it.
++  EXPECT_EQ(inlined.topInset(), 0);
++  ChapterHtmlSlimParser::characterData(&parser, "Inlined", 7);
++  ChapterHtmlSlimParser::endElement(&parser, "div");
++
++  ChapterHtmlSlimParser::startElement(&parser, "p", neutral);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().totalHorizontalInset(), 0);
++  ChapterHtmlSlimParser::characterData(&parser, "After", 5);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++  parser.makePages();
++
++  ASSERT_EQ(parser.currentPage->elements.size(), 4u);
++  EXPECT_EQ(parser.currentPage->elements[0]->xPos, 0);
++  EXPECT_EQ(parser.currentPage->elements[1]->xPos, 8);
++  EXPECT_EQ(parser.currentPage->elements[2]->xPos, 8);
++  EXPECT_EQ(parser.currentPage->elements[3]->xPos, 0);
++}
++
++TEST_F(BlockquoteLayoutTest, LayoutOffIgnoresOneSidedInsetsAndNestedReset) {
++  parser.embeddedStyle = false;
++  parser.viewportWidth = 160;
++  const XML_Char* positive[] = {"style", "margin: 0 2em", nullptr};
++  const XML_Char* oneSided[] = {"style", "margin-left: 3em; padding-right: 0", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "div", oneSided);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().totalHorizontalInset(), 0);
++  ChapterHtmlSlimParser::endElement(&parser, "div");
++  ChapterHtmlSlimParser::startElement(&parser, "div", positive);
++  ChapterHtmlSlimParser::startElement(&parser, "div", positive);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().leftInset(), 4);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().rightInset(), 4);
++  ChapterHtmlSlimParser::endElement(&parser, "div");
++  ChapterHtmlSlimParser::endElement(&parser, "div");
 +}
 +
 +TEST_F(BlockquoteLayoutTest, PublisherLayoutOnKeepsAsymmetricQuoteMargins) {
@@ -3102,10 +3252,10 @@ index 0000000000000000000000000000000000000000..b95061420dacff91e1c24a33fc558073
 +b=s.index('  // Own the complete',a)
 +Path(sys.argv[2]).with_name('DictionaryFontRetry.inc').write_text(s[a:b])
 diff --git a/test/memory_policy/CssArenaBackingTest.cpp b/test/memory_policy/CssArenaBackingTest.cpp
-index b2b6ecbfdf37ea754928eacdaf8e7a965d059b7b..263df2309c7851ddfdbd9ceef771cd988bdb12e9 100644
+index b2b6ecb..66f7b86 100644
 --- a/test/memory_policy/CssArenaBackingTest.cpp
 +++ b/test/memory_policy/CssArenaBackingTest.cpp
-@@ -568,3 +568,29 @@ TEST_F(CssArenaBackingTest, TerminalFlagWithoutPartialIsMalformed) {
+@@ -568,3 +568,58 @@ TEST_F(CssArenaBackingTest, TerminalFlagWithoutPartialIsMalformed) {
    EXPECT_EQ(css.inspectCache(), CssParser::CacheStatus::Invalid);
    EXPECT_FALSE(css.loadFromCache());
  }
@@ -3133,6 +3283,35 @@ index b2b6ecbfdf37ea754928eacdaf8e7a965d059b7b..263df2309c7851ddfdbd9ceef771cd98
 +  ASSERT_TRUE(css.loadFromCache(true));
 +  EXPECT_TRUE(css.empty());
 +  EXPECT_EQ(css.ruleCount(), 0u);
++  EXPECT_TRUE(fakeheap::live.empty());
++}
++
++TEST_F(CssArenaBackingTest, ReaderHintsRetainOnlyHorizontalStylesAndExplicitResetsWithoutAnArena) {
++  const std::string text = ".calibre17{margin:0 2em;color:red}"
++                           "div.calibre17{padding-right:1em}"
++                           ".calibre18{font-style:italic}"
++                           ".reset{margin-right:0}"
++                           "section.chapter p.extract{padding:0 1em}";
++  Storage.put("quote.css", {text.begin(), text.end()});
++  CssParser css("book");
++  FsFile f;
++  ASSERT_TRUE(Storage.openFileForRead("test", "quote.css", f));
++  ASSERT_TRUE(css.loadFromStream(f));
++  f.close();
++  ASSERT_TRUE(css.saveToCache());
++  css.clear();
++  ASSERT_TRUE(css.loadFromCache(true));
++  const auto style = css.resolveStyle("div", "calibre17");
++  EXPECT_EQ(style.marginLeft.toPixelsInt16(10), 20);
++  EXPECT_EQ(style.marginRight.toPixelsInt16(10), 20);
++  EXPECT_EQ(style.paddingRight.toPixelsInt16(10), 10);
++  EXPECT_FALSE(css.resolveStyle("p", "calibre18").hasFontStyle());
++  const auto reset = css.resolveStyle("div", "calibre17 reset");
++  EXPECT_TRUE(reset.hasMarginRight());
++  EXPECT_EQ(reset.marginRight.toPixelsInt16(10), 0);
++  const std::vector<CssAncestorEntry> ancestors{{0, "section", "chapter", ""}};
++  EXPECT_EQ(css.resolveStyle("p", "extract", ancestors).paddingLeft.toPixelsInt16(10), 10);
++  css.clear();
 +  EXPECT_TRUE(fakeheap::live.empty());
 +}
 diff --git a/test/reader_drawer_model/ReaderDrawerModelTest.cpp b/test/reader_drawer_model/ReaderDrawerModelTest.cpp
