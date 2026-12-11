@@ -3,9 +3,11 @@
 Pinned upstream: `2cdd6117568c8877c3180d5fac8d5b20e55d1ac7` (`v2.0.0`).
 Pinned SDK: `f7fa9b6871192ea27d8aa37a03beaa749462c3ab`.
 
-Apply all 18 firmware patches in filename order, then the three patches inside
+Apply all 17 firmware patches in filename order, then the three patches inside
 the FreeInk SDK checkout. Never mix these with `patches-1.6.1`. See the
 [domain map](../docs/development/crashink-patch-domains.md).
+
+Fonts and EPUB layout share `0004-reader-typography-and-epub-styling.patch`.
 
 The final firmware and SDK patches each group the one-pass text refresh and
 its drawing optimization. They remain separate because the build applies them

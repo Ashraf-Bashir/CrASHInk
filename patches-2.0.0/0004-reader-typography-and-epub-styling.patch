@@ -1,0 +1,3209 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 65b1fbf11affec86d383d211d9f8f2cc8b127a72..4e3a300a72f9177357dc2cd655be8780bc6d25d5 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,3 +1,5 @@
++- Keep generated verse numbers with publisher styling disabled and preserve grey ink under font weight adjustments. Render bounded CSS `:before`/`::before` attribute content, preserving small grey verse markers and italics without shifting source-text anchors. Keep generated verse numbers visible while excluding them from highlights and shared quote text.
++
+ - crASHink adds a reader Library shortcut and independent frontlight leakage borders.
+ 
+ ## [v2.0.0] - 2026-11-24
+@@ -57,6 +59,9 @@
+ ### Fixed
+ 
+ - Offer a configurable RAM icon and percentage beside the other status icons, with tappable diagnostics and migration of previous visibility preferences. Match neighbouring icon spacing and measure the actual percentage width instead of reserving unused space.
++- Use PSRAM for compressed-dictionary history and admit PSRAM-backed dictionary fonts with 40 KiB of internal headroom while retaining the non-PSRAM safety gate. Keep dictionary glyph caches alive through selection overlays and place compressed-font pixel buffers in PSRAM when available. Restore the requested Arabic dictionary font after network use instead of silently drawing with the Latin reader font.
++
++- Keep Settings lists and Font Options clear of the shared bottom app ribbon, including calibrated edges.
+ 
+ - Fix an occasional reboot when putting an X3 or X4 to sleep with plugins enabled (#973).
+ - Index EPUBs faster when many table-of-contents entries point to the same chapter file or chapter files are stored out of reading order.
+diff --git a/docs/crashink-memory-review.md b/docs/crashink-memory-review.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b8ec1ee16146f8d457dc897ee7a27a76805001b
+--- /dev/null
++++ b/docs/crashink-memory-review.md
+@@ -0,0 +1,52 @@
++# Memory review: patched 1.6.1 versus patched 2.0.0
++
++The archived 1.6.1 patch stack was replayed from its pinned commit
++9914146eeae7b46b300f475a16c32426fc02ec1f. This is a source comparison,
++not an on-device before/after RAM benchmark.
++
++| Area | 1.6.1 | 2.0.0 / correction |
++| --- | --- | --- |
++| Quote sharing | 12 KiB worker stack, HTTP cleanup, Wi-Fi shutdown, durable SD outbox | Same mechanism before this fix; no newly introduced share-worker leak established. Release failure-path job payloads before announcing completion. |
++| TLS | HTTP client uses framework TLS allocator | Current X4 Pro framework selects internal-memory TLS. Fixed 512-byte HTTP streaming buffers and critical-starvation checks keep unsafe shares queued. Normal post-Wi-Fi heap shapes proceed to the fallible HTTP/TLS client; the earlier speculative 112 KiB/32 KiB threshold was too strict. |
++| Share JSON | Child-list JSON in PSRAM; other documents on default heap | All sharing JSON documents now explicitly use PSRAM. Failed metadata serialization is rejected before publishing a job. |
++| Compressed fonts | Allocate/free inflate scratch per group | 2.0 reuses one call-local scratch buffer, reducing allocation churn. Pixel payloads, hot group and scratch now prefer PSRAM, with the existing default fallback on non-PSRAM devices. |
++| Dictionary rendering | Prewarm scope ends before word overlay | Same lifetime bug persisted in 2.0; now survives through overlay drawing. Regression test uses the actual render block. This does not prove it was the sole cause of the reported corruption. |
++| Scalable fonts | Bounded PSRAM workspace and pixel arena | Same capacity constants; new implementation adds bounded cache admission and inactive-font release. No reason found to halve these arenas indiscriminately. |
++| Highlight geometry | Reserves metadata for 10,000 words up front | Short auto-highlights now reserve only their known word count; other selections start at 512 and grow with heap checks. The 10,000-word limit remains. |
++| Diagnostics | Serial heap figures | Optional, allocation-free RAM icon and percentage in the configurable status row. On-demand pool totals, largest free block, ten smallest task stack headrooms. No polling worker or periodic e-ink refresh. |
++
++The current SDK does not enable per-task heap allocation tracking. Task stack
++headroom is minimum free stack, **not total RAM consumption**, and is labelled
++accordingly. Task numbers are copied from the scheduler snapshot; task-name
++pointers are deliberately not dereferenced after a worker may have exited.
++
++## Hardware verification
++
++On X4 Pro, record the RAM indicator and `share.start`/`share.cleaned` serial
++pool snapshots. Repeatedly share a quote, wait for Wi-Fi to disappear, then
++look up words, including selecting words inside dictionary definitions.
++Expect legible fonts, no monotonic heap loss, no heap-integrity errors, and
++queued shares preserved if internal RAM cannot admit TLS. A first network
++connection may initialize shared framework infrastructure; distinguish that
++one-time change from a leak growing on every share. No cache reset is needed.
++
++Test new and existing highlight endpoint drags at both screen edges, in both
++orientations. Brief contact gaps must not save early; deliberate edge dwell
++must turn one page without skipping pages while the finger is stationary.
++
++## Arabic dictionary follow-up
++
++A different Arabic dictionary font must be restored after painting the Latin
++reader background. Bitmap-font admission now permits PSRAM-backed loading
++without demanding an unrelated 32 KiB internal block, while retaining internal
++headroom checks. Definition rendering prewarms scalable fonts as well as
++bitmap SD fonts, detects an Arabic page backed by a Latin-only family, and
++tries one clean reload of the requested family. Failures no longer silently
++show replacement boxes; a retry is available, and one automatic retry follows
++completion of an overlapping quote share. The activity owns its font-family
++name and its lookup controller borrows the activity-owned cache path.
++
++Regression tests reproduce the Latin-only Arabic fallback using real Arabic
++shaping, exercise successful/failed family reload and one-shot post-share
++retry, and cover fragmented internal RAM with and without PSRAM. They do not
++replace testing the user's installed Arabic font and SD card on hardware.
+diff --git a/docs/file-formats.md b/docs/file-formats.md
+index 905bd3669f7f52f27319fdda4aea564445a46623..1474a2ed4f1784b72ba836509487955885f0def4 100644
+--- a/docs/file-formats.md
++++ b/docs/file-formats.md
+@@ -1181,7 +1181,19 @@ and at their exact dimensions; mismatches fall back to the source EPUB image.
+ 
+ ## `section.bin`
+ 
+-### Version 118 (current release)
++### Version 121 (current release)
++
++Generated verse content is preserved even with publisher styling disabled, and grey ink also applies to weighted glyphs. Complete sections use 121 and partial sections use `0xEA`, invalidating earlier pages without verse numbers.
++
++### Version 120
++
++Complete sections use version 120 and partial sections use `0xE9`. Generated inline attribute text retains its publisher size and grey ink. Its source-range entry uses start `UINT32_MAX` and end `0..255` for ink luminance; it never contributes source coordinates or selectable quote text. Both complete and partial layouts rebuild once.
++
++### Version 119
++
++Complete sections use version 119 and partial sections use `0xE8`. Heading words remain bold even when publisher CSS or nested spans specify normal weight. Bold glyph widths can change wrapping, so both complete and suspended layouts rebuild once; reading progress and clippings are preserved.
++
++### Version 118
+ 
+ Complete sections use version 118 and partial sections use `0xE7`. Block-styled spans can affect pagination. In the optional per-word font-size byte, bits 0–5 store the point size, bit 6 marks a black background on the preceding space, and bit 7 hides the glyphs while retaining their layout width.
+ 
+diff --git a/docs/generated-verse-numbers.md b/docs/generated-verse-numbers.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e26a7368677cc661e84312d4851546dba90f7d5
+--- /dev/null
++++ b/docs/generated-verse-numbers.md
+@@ -0,0 +1,17 @@
++# Generated verse numbers
++
++The EPUB styling patch supports bounded `:before` / `::before` `content: attr(name)`
++for ordinary inline elements. Attribute names are limited to 31 ASCII identifier
++bytes and values to 256 bytes. Rules share the existing capped CSS selector/cache
++storage; no DOM or per-verse metadata list is retained. Empty/absent/hidden values
++are not emitted. Normal inline font-size and italic styling are retained.
++
++Generated text has no DOM coordinates. It uses reserved source-range metadata
++(start UINT32_MAX, end luminance 0..255) to retain its grey ink without a new
++per-word vector or framebuffer. These entries are well-formed but never valid
++source anchors. Grey glyphs use a small ordered dither in all render planes;
++ordinary text retains its optimized blitter. CSS cache version 26 and section
++version 121 rebuild older cached pages automatically.
++
++Tests use the supplied Urantia EPUB stylesheet and all 13,322 marker titles in
++local extracted fixtures. The copyrighted EPUB and extracts are not committed.
+diff --git a/lib/EpdFont/FontDecompressor.cpp b/lib/EpdFont/FontDecompressor.cpp
+index 13ab102a9627c9eb2732cbd10b5446c2c3cc9a9c..bc20eeae9890ec83b3418fc0cac29e5735eecce3 100644
+--- a/lib/EpdFont/FontDecompressor.cpp
++++ b/lib/EpdFont/FontDecompressor.cpp
+@@ -8,6 +8,19 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
++namespace {
++// Glyph pixels and inflate scratch are byte-addressed, never DMA/ISR buffers.
++// Prefer X4 Pro PSRAM; retain the existing default-heap path without PSRAM.
++HeapByteBuffer fontPixelBuffer(size_t bytes) {
++  const auto psram = byteHeapSnapshot(MemoryPool::Psram);
++  if (psram.total && bytes <= psram.free && psram.free - bytes >= 128u * 1024u) {
++    auto buffer = makePsramByteBufferNoThrow(bytes);
++    if (buffer) return buffer;
++  }
++  return makeDefaultByteBufferNoThrow(bytes);
++}
++}  // namespace
++
+ FontDecompressor::~FontDecompressor() { deinit(); }
+ 
+ bool FontDecompressor::init() {
+@@ -50,7 +63,7 @@ bool FontDecompressor::ensureCapacity(uint8_t*& buf, uint32_t& capacity, uint32_
+   // Grow-only, free-then-malloc: every caller fully rewrites the buffer after a grow, so the
+   // old contents are dead -- freeing first gives the allocator its best shot on a tight heap.
+   free(buf);
+-  buf = static_cast<uint8_t*>(malloc(needed));  // owned by FontDecompressor, freed in freeHotGroup()
++  buf = fontPixelBuffer(needed).release();  // owned by FontDecompressor, freed in freeHotGroup()
+   capacity = buf ? needed : 0;
+   return buf != nullptr;
+ }
+@@ -363,7 +376,7 @@ int FontDecompressor::prewarmCache(const EpdFontData* fontData, const char* utf8
+ 
+   // Step 3: Allocate page buffer and lookup table
+   PageSlot& slot = pageSlots[pageSlotCount];
+-  slot.buffer = static_cast<uint8_t*>(malloc(totalBytes));
++  slot.buffer = fontPixelBuffer(totalBytes).release();
+   slot.glyphs = static_cast<PageGlyphEntry*>(malloc(glyphCount * sizeof(PageGlyphEntry)));
+   if (!slot.buffer || !slot.glyphs) {
+     LOG_ERR("FDC", "Failed to allocate page buffer (%u bytes, %u glyphs)", totalBytes, glyphCount);
+@@ -479,7 +492,7 @@ int FontDecompressor::prewarmCache(const EpdFontData* fontData, const char* utf8
+ 
+     if (!tempBuf || tempCapacity < group.uncompressedSize) {
+       tempBuf.reset();
+-      tempBuf = makeDefaultByteBufferNoThrow(group.uncompressedSize);
++      tempBuf = fontPixelBuffer(group.uncompressedSize);
+       tempCapacity = tempBuf ? group.uncompressedSize : 0;
+     }
+     if (!tempBuf) {
+diff --git a/lib/Epub/Epub.cpp b/lib/Epub/Epub.cpp
+index a9c2a537eeb33aaba1e24c45ae6bb9b23ddd5aa1..66403d791ccb828929a38b581b539325a5916050 100644
+--- a/lib/Epub/Epub.cpp
++++ b/lib/Epub/Epub.cpp
+@@ -906,6 +906,7 @@ bool Epub::openProtection() const {
+ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss, const XLocationLoadMode xLocationLoadMode,
+                 const bool cacheCumulativeSpineSizes) {
+   zipDirectoryCache.clear();
++  stylesheetLoadingEnabled = !skipLoadingCss;
+   lastLoadFailure = OpenFailure::InvalidOrUnreadable;
+   // Enforce access before loading any previously rendered cache.
+   if (!openProtection()) {
+diff --git a/lib/Epub/Epub.h b/lib/Epub/Epub.h
+index 0d66bbe79f73c9f6ae7ad71b2d06f842d0c44692..24eaa1620b0adf2f6351546a1e12e31c4280a8c2 100644
+--- a/lib/Epub/Epub.h
++++ b/lib/Epub/Epub.h
+@@ -108,6 +108,7 @@ class Epub {
+   bool referencePagesUseCharacters = false;
+   bool xLocationsLoaded = false;
+   mutable ZipDirectoryCache zipDirectoryCache;
++  bool stylesheetLoadingEnabled = true;
+   OpenFailure lastLoadFailure = OpenFailure::None;
+   bool sourceSpineMapDeclared = false;
+   enum class CssParseStatus : uint8_t {
+@@ -250,7 +251,7 @@ class Epub {
+   bool findCurrentSpineForSource(int sourceIndex, uint8_t containerDepth, const char* childName,
+                                  uint16_t sourceSiblingIndex, int& currentSpineIndex,
+                                  uint16_t& currentSiblingIndex) const;
+-  CssParser* getCssParser() const { return cssParser.get(); }
++  CssParser* getCssParser() const { return stylesheetLoadingEnabled ? cssParser.get() : nullptr; }
+   int resolveHrefToSpineIndex(const std::string& href) const;
+ 
+  private:
+diff --git a/lib/Epub/Epub/ParsedText.cpp b/lib/Epub/Epub/ParsedText.cpp
+index 621eb7f8073e993022bcbe1f25e51c51d9ff736e..cca0fbc4a92fe6806293acc86ea21dcbaf3539ce 100644
+--- a/lib/Epub/Epub/ParsedText.cpp
++++ b/lib/Epub/Epub/ParsedText.cpp
+@@ -691,7 +691,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
+                          const uint32_t visibleTextOffset, const uint32_t referenceTextOffset,
+                          const int16_t leadingPadding, const bool noSpaceBefore, const uint8_t pointSize,
+                          const uint32_t fontFamily, const bool hasSourceText, const uint32_t sourceTextOffset,
+-                         const std::vector<SourceGap>& sourceGaps) {
++                         const std::vector<SourceGap>& sourceGaps, const int generatedInk) {
+   if (word.empty()) return;
+ 
+   // The device fonts carry no combining-mark positioning, so EPUB text stored in NFD
+@@ -788,7 +788,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
+             {tokenIndex, static_cast<uint16_t>(correction.normalizedIndex - normalizedStart), correction.extra});
+     }
+     pushVisibleOffset(tokenVisibleOffset);
+-    wordSourceOffsets.push_back(sourceStart);
++    wordSourceOffsets.push_back(!hasSourceText && generatedInk >= 0 ? UINT32_MAX - 256 + generatedInk : sourceStart);
+     wordHasSourceText.push_back(hasSourceText);
+     if (trackReferenceOffsets) wordReferenceOffsets.push_back(tokenReferenceOffset);
+     if (!rubyTexts.empty()) {
+@@ -1653,7 +1653,8 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
+   }
+   const uint32_t prefixCharacters = remainderOffset - visibleOffsetAt(wordIndex);
+   const uint32_t sourceCharacters = sourceLengthAt(wordIndex, prefixCharacters);
+-  const uint32_t remainderSourceOffset = wordSourceOffsets[wordIndex] + sourceCharacters;
++  const uint32_t remainderSourceOffset =
++      wordSourceOffsets[wordIndex] + (wordHasSourceText[wordIndex] ? sourceCharacters : 0);
+   splitSourceCorrections(wordIndex, prefixCharacters);
+   words[wordIndex].resize(chosenOffset);
+   if (chosenNeedsHyphen) {
+@@ -1791,7 +1792,8 @@ bool ParsedText::splitTokenAtCodepointBoundary(const size_t wordIndex, const int
+   }
+   const uint32_t prefixCharacters = remainderOffset - visibleOffsetAt(wordIndex);
+   const uint32_t sourceCharacters = sourceLengthAt(wordIndex, prefixCharacters);
+-  const uint32_t remainderSourceOffset = wordSourceOffsets[wordIndex] + sourceCharacters;
++  const uint32_t remainderSourceOffset =
++      wordSourceOffsets[wordIndex] + (wordHasSourceText[wordIndex] ? sourceCharacters : 0);
+   splitSourceCorrections(wordIndex, prefixCharacters);
+   words[wordIndex].resize(chosenOffset);
+   const FocusTokenMetadata prefixFocus = computeFocusMetadata(words[wordIndex], style, focusReadingEnabled);
+@@ -1880,6 +1882,10 @@ bool ParsedText::extractLine(Arena& scratchArena, const size_t breakIndex, const
+   for (size_t i = 0; i < lineWordCount; ++i) {
+     const size_t sourceIndex = lastBreakAt + i;
+     TextBlock::SourceRange source{wordSourceOffsets[sourceIndex], wordSourceOffsets[sourceIndex]};
++    if (!wordHasSourceText[sourceIndex] && wordSourceOffsets[sourceIndex] >= UINT32_MAX - 256 &&
++        wordSourceOffsets[sourceIndex] < UINT32_MAX) {
++      source = {UINT32_MAX, wordSourceOffsets[sourceIndex] - (UINT32_MAX - 256)};
++    }
+     if (wordHasSourceText[sourceIndex]) {
+       source.start = wordSourceOffsets[sourceIndex];
+       const auto characters = countCodepoints(words[sourceIndex]) -
+diff --git a/lib/Epub/Epub/ParsedText.h b/lib/Epub/Epub/ParsedText.h
+index 31e1f4a1f08f56cd7b31e7fc16ce3e337ecc4321..c7f01d23f849a65384d26187ae8044ed4759ccd3 100644
+--- a/lib/Epub/Epub/ParsedText.h
++++ b/lib/Epub/Epub/ParsedText.h
+@@ -176,7 +176,8 @@ class ParsedText {
+                bool backgroundBlack = false, uint8_t linkId = 0, uint32_t visibleTextOffset = 0,
+                uint32_t referenceTextOffset = 0, int16_t leadingPadding = 0, bool noSpaceBefore = false,
+                uint8_t pointSize = 0, uint32_t fontFamily = 0, bool hasSourceText = true,
+-               uint32_t sourceTextOffset = UINT32_MAX, const std::vector<SourceGap>& sourceGaps = {});
++               uint32_t sourceTextOffset = UINT32_MAX, const std::vector<SourceGap>& sourceGaps = {},
++               int generatedInk = -1);
+   void addInlineImage(uint16_t id, uint16_t width, uint16_t height, bool attachToPrevious, uint32_t visibleTextOffset,
+                       uint32_t referenceTextOffset);
+   const std::vector<InlineImagePlacement>& currentLineImages() const { return lineImagesScratch; }
+diff --git a/lib/Epub/Epub/ReaderRenderSpec.h b/lib/Epub/Epub/ReaderRenderSpec.h
+index 12a6bb00e8129620ee9a4fb1867ac687cfd86ec5..652c20ce7351c39f95152e4bddad2beb636dc101 100644
+--- a/lib/Epub/Epub/ReaderRenderSpec.h
++++ b/lib/Epub/Epub/ReaderRenderSpec.h
+@@ -33,6 +33,7 @@ struct ReaderRenderSpec {
+   PublisherFonts publisherFonts = PublisherFonts::Off;
+   uint32_t publisherFontSignature = 0;
+   EpubRenderMode renderMode = EpubRenderMode::CrossInkDefault;
++  bool skipStylesheet = false;
+ };
+ 
+ inline uint32_t readerRenderSpecSignature(const ReaderRenderSpec& spec) {
+@@ -50,6 +51,7 @@ inline uint32_t readerRenderSpecSignature(const ReaderRenderSpec& spec) {
+   mix(spec.viewportHeight);
+   mix(spec.hyphenationEnabled);
+   mix(spec.embeddedStyle);
++  mix(spec.skipStylesheet);
+   mix(spec.imageRendering);
+   mix(spec.focusReadingEnabled);
+   mix(spec.guideReadingEnabled);
+diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
+index d39ac9fa213f08ada4867bfa215c8a85da6beeb0..805b9f2843f8a7b0c09637150aa65999491cde0c 100644
+--- a/lib/Epub/Epub/Section.cpp
++++ b/lib/Epub/Epub/Section.cpp
+@@ -52,11 +52,13 @@ constexpr uint32_t SECTION_CACHE_MAGIC = 0x535843FF;  // bytes: 0xFF, "CXS"
+ // v114: Lower ruled text by a pixel while preserving descender clearance.
+ // v115: Center the main letter body between rules independently of descenders.
+ // v118: Block spans affect pagination and word sizes carry inline paint flags.
+-constexpr uint8_t SECTION_FILE_VERSION = 118;
++// v119: Heading words remain bold even under publisher normal-weight overrides.
++// v120: Generated inline text carries ink without contributing source coordinates.
++constexpr uint8_t SECTION_FILE_VERSION = 121;
+ // Suspended incremental build: valid pages plus LUTs and a parse-watermark trailer.
+ // Change this with layout or payload changes so stale partial pages cannot resume
+ // under a different layout contract.
+-constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xE7;
++constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xEA;
+ constexpr uint32_t HEADER_SIZE =
+     sizeof(bool) + 4 * sizeof(uint32_t) + sizeof(PublisherFonts) + sizeof(SECTION_CACHE_MAGIC) + sizeof(uint8_t) +
+     sizeof(int) + sizeof(float) + sizeof(bool) + sizeof(bool) + sizeof(uint8_t) + sizeof(uint16_t) + sizeof(uint16_t) +
+@@ -72,6 +74,9 @@ constexpr size_t LOW_MEMORY_SECTION_HTML_STREAM_CHUNK_SIZE = 1024;
+ 
+ uint32_t wordLayoutIdentity(const ReaderRenderSpec& spec, const std::string& language) {
+   uint32_t identity = spec.hyphenationEnabled ? Hyphenator::patternIdentity(language) : 0u;
++  // Both full and suspended layout caches need the compact quote margins.
++  // Don't rebuild sections that already use publisher layout.
++  if (!spec.embeddedStyle) identity ^= 0x7ADC491Bu;
+ #if CROSSINK_SCALABLE_FONTS
+   // Cached drop caps store their source font size and the width reserved for wrapping.
+   if (spec.embeddedStyle && spec.renderMode != EpubRenderMode::Light) identity ^= 0xD40C4401u;
+@@ -682,11 +687,11 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
+   std::string imageBasePath = epub->getCachePath() + "/img_" + std::to_string(spineIndex) + "_";
+ 
+   CssParser* cssParser = nullptr;
+-  if (embeddedStyle) {
++  {
+     cssParser = epub->getCssParser();
+     if (cssParser) {
+       const auto cssHeapBefore = MemoryBudget::snapshot();
+-      const bool cssLoaded = cssParser->loadFromCache();
++      const bool cssLoaded = cssParser->loadFromCache(!embeddedStyle);
+       const auto cssHeapAfter = MemoryBudget::snapshot();
+       LOG_DBG("SCT", "CSS cache load: ok=%u partial=%u rules=%u free=%u->%u delta=%d maxAlloc=%u->%u delta=%d",
+               cssLoaded ? 1U : 0U, cssParser->isCachePartial() ? 1U : 0U, static_cast<unsigned>(cssParser->ruleCount()),
+@@ -1026,11 +1031,11 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const SectionBuildOptions
+   ctx->contentBase = (lastSlash != std::string::npos) ? localPath.substr(0, lastSlash + 1) : "";
+   ctx->imageBasePath = epub->getCachePath() + "/img_" + std::to_string(spineIndex) + "_";
+ 
+-  if (embeddedStyle) {
++  {
+     ctx->cssParser = epub->getCssParser();
+     if (ctx->cssParser) {
+       const auto cssHeapBefore = MemoryBudget::snapshot();
+-      const bool cssLoaded = ctx->cssParser->loadFromCache();
++      const bool cssLoaded = ctx->cssParser->loadFromCache(!embeddedStyle);
+       const auto cssHeapAfter = MemoryBudget::snapshot();
+       LOG_DBG("SCT", "CSS cache load: ok=%u partial=%u rules=%u free=%u->%u delta=%d maxAlloc=%u->%u delta=%d",
+               cssLoaded ? 1U : 0U, ctx->cssParser->isCachePartial() ? 1U : 0U,
+diff --git a/lib/Epub/Epub/WordSpacing.h b/lib/Epub/Epub/WordSpacing.h
+index dc8565cd1189595e7f5dd492a40cbd8330b7ea0d..eba2e4b1eae7765197fa064aac46ba938ab3df82 100644
+--- a/lib/Epub/Epub/WordSpacing.h
++++ b/lib/Epub/Epub/WordSpacing.h
+@@ -8,7 +8,7 @@ namespace WordSpacing {
+ constexpr uint8_t MAX_VALUE = 8;
+ constexpr int MIN_LEVEL = -4;
+ constexpr int MAX_LEVEL = 4;
+-inline int level(const uint8_t value) { return value <= 4 ? value : -std::min<int>(value - 4, 4); }
++inline int level(const uint8_t value) { return value >= 252 ? static_cast<int8_t>(value) : value <= 4 ? value : -std::min<int>(value - 4, 4); }
+ inline uint8_t fromLevel(const int value) {
+   const int bounded = std::clamp(value, MIN_LEVEL, MAX_LEVEL);
+   return static_cast<uint8_t>(bounded < 0 ? 4 - bounded : bounded);
+diff --git a/lib/Epub/Epub/blocks/TextBlock.cpp b/lib/Epub/Epub/blocks/TextBlock.cpp
+index 885e62bbd927269adb79e354afa17260cbbe4df2..79afe7383a44526bc2fec7fae5433c056b007322 100644
+--- a/lib/Epub/Epub/blocks/TextBlock.cpp
++++ b/lib/Epub/Epub/blocks/TextBlock.cpp
+@@ -375,6 +375,9 @@ void TextBlock::renderOrMeasure(const GfxRenderer& renderer, int fontId, const i
+       const char* word = visibleWordText(i);
+       const uint16_t wordLen = visibleWordTextLen(i);
+       const int wordX = wordXpos(i) + x;
++      const auto generated = wordSourceRange(i);
++      const GfxRenderer::TextInkScope inkScope(renderer,
++                                               generated.generated() ? static_cast<uint8_t>(generated.end) : 0);
+       const EpdFontFamily::Style currentStyle = wordStyle(i);
+       const uint8_t boundary = focusBoundary(i);
+       const auto baseDir =
+diff --git a/lib/Epub/Epub/blocks/TextBlock.h b/lib/Epub/Epub/blocks/TextBlock.h
+index e5573105b73d9abb8138975a7f3bd69547b6922c..62fa72b479d2217f58073d4f7248419c2bab81fe 100644
+--- a/lib/Epub/Epub/blocks/TextBlock.h
++++ b/lib/Epub/Epub/blocks/TextBlock.h
+@@ -21,7 +21,10 @@ class TextBlock final : public Block {
+     uint32_t end = UINT32_MAX;
+     bool known() const { return start <= end && end != UINT32_MAX; }
+     bool valid() const { return known() && start < end; }
+-    bool wellFormed() const { return known() || (start == UINT32_MAX && end == UINT32_MAX); }
++    // A generated token has no DOM source. Its reserved empty-source tag
++    // carries the publisher's ink luminance without another per-word array.
++    bool generated() const { return start == UINT32_MAX && end <= 255; }
++    bool wellFormed() const { return known() || generated() || (start == UINT32_MAX && end == UINT32_MAX); }
+   };
+ 
+  private:
+diff --git a/lib/Epub/Epub/css/CssParser.cpp b/lib/Epub/Epub/css/CssParser.cpp
+index 94dfca26596b5ab648c09d16e77fcf359327b4e8..8c4cc528b63d116910114df210725bd5e1134d92 100644
+--- a/lib/Epub/Epub/css/CssParser.cpp
++++ b/lib/Epub/Epub/css/CssParser.cpp
+@@ -1111,6 +1111,89 @@ bool CssParser::processRuleBlockWithStyle(std::string_view selectorGroup, const
+   return !limitReached;
+ }
+ 
++void CssParser::addGeneratedMetadata(std::string_view selectors, std::string_view attribute, int luminance) {
++  forEachDelimitedToken(
++      selectors, [](char c) { return c == ','; },
++      [&](std::string_view sel) {
++        sel = trimCssWhitespace(sel);
++        bool before = false;
++        for (auto suffix : {std::string_view("::before"), std::string_view(":before")})
++          if (sel.size() >= suffix.size() && sel.substr(sel.size() - suffix.size()) == suffix) {
++            sel.remove_suffix(suffix.size());
++            before = true;
++            break;
++          }
++        if (sel.empty() || sel.find_first_of("+[:~") != std::string_view::npos || sel.size() > MAX_SELECTOR_LENGTH - 48)
++          return;
++        if ((before && attribute.empty()) || (!before && luminance < 0)) return;
++        const auto split = sel.find_last_of(" \t\r\n>");
++        const auto prefix = split == std::string_view::npos
++                                ? std::string_view("@")
++                                : trimCssWhitespace(sel.substr(0, split + (sel[split] == '>' ? 1 : 0)));
++        const auto subject = split == std::string_view::npos ? sel : sel.substr(split + 1);
++        if (subject.empty()) return;
++        // Reuse capped, serialized selector entries. Only matching stylesheet rules
++        // own these small strings, never one allocation per verse/HTML element.
++        std::string key(subject);
++        key += before ? ":before\x1f" : ":ink\x1f";
++        key += before ? std::string(attribute) : std::to_string(luminance);
++        auto found = std::find_if(descendantRules_.begin(), descendantRules_.end(), [&](const DescendantRule& r) {
++          return r.ancestorSelector == prefix && r.subjectSelector == key;
++        });
++        if (found != descendantRules_.end()) descendantRules_.erase(found);
++        if (descendantRules_.size() >= MAX_DESCENDANT_RULES || ESP.getFreeHeap() < MIN_FREE_HEAP_FOR_RULE_GROWTH ||
++            ESP.getMaxAllocHeap() < MIN_LARGEST_BLOCK_FOR_RULE_GROWTH) {
++          LOG_ERR("CSS", "Generated metadata rule limit/headroom reached");
++          return;
++        }
++        if (descendantRules_.capacity() == descendantRules_.size())
++          descendantRules_.reserve(
++              std::min<size_t>(MAX_DESCENDANT_RULES, std::max<size_t>(4, descendantRules_.size() * 2)));
++        descendantRules_.push_back({std::string(prefix), std::move(key), CssStyle{}});
++      });
++}
++
++std::string_view CssParser::beforeAttribute(std::string_view tag, std::string_view classes,
++                                            const std::vector<CssAncestorEntry>& ancestors, std::string_view id) const {
++  std::string_view result;
++  uint32_t best = 0;
++  for (const auto& r : descendantRules_) {
++    const auto marker = r.subjectSelector.find(":before\x1f");
++    if (marker == std::string::npos) continue;
++    const auto subject = std::string_view(r.subjectSelector).substr(0, marker);
++    if (!compoundMatches(subject, tag, classes, id) ||
++        (r.ancestorSelector != "@" && !contextMatches(r.ancestorSelector, ancestors)))
++      continue;
++    const auto score =
++        selectorSpecificity(subject) + (r.ancestorSelector == "@" ? 0 : selectorSpecificity(r.ancestorSelector));
++    if (score >= best) {
++      best = score;
++      result = std::string_view(r.subjectSelector).substr(marker + 8);
++    }
++  }
++  return result;
++}
++uint8_t CssParser::textLuminance(std::string_view tag, std::string_view classes,
++                                 const std::vector<CssAncestorEntry>& ancestors, std::string_view id) const {
++  uint8_t result = 0;
++  uint32_t best = 0;
++  for (const auto& r : descendantRules_) {
++    const auto marker = r.subjectSelector.find(":ink\x1f");
++    if (marker == std::string::npos) continue;
++    const auto subject = std::string_view(r.subjectSelector).substr(0, marker);
++    if (!compoundMatches(subject, tag, classes, id) ||
++        (r.ancestorSelector != "@" && !contextMatches(r.ancestorSelector, ancestors)))
++      continue;
++    const auto score =
++        selectorSpecificity(subject) + (r.ancestorSelector == "@" ? 0 : selectorSpecificity(r.ancestorSelector));
++    if (score >= best) {
++      best = score;
++      result = static_cast<uint8_t>(atoi(r.subjectSelector.c_str() + marker + 5));
++    }
++  }
++  return result;
++}
++
+ // Main parsing entry point
+ 
+ bool CssParser::loadFromStream(FsFile& source, const std::string_view baseDir) {
+@@ -1141,6 +1224,51 @@ bool CssParser::loadFromStream(FsFile& source, const std::string_view baseDir) {
+   bool skippingRule = false;
+   bool stopParsing = false;
+   CssStyle currentStyle;
++  std::array<char, 32> generatedAttribute{};
++  int generatedLuminance = -1;
++  const auto declaration = [&](std::string_view decl) {
++    parseDeclarationIntoStyle(decl, currentStyle);
++    const auto colon = decl.find(':');
++    if (colon == std::string_view::npos) return;
++    const auto name = trimCssWhitespace(decl.substr(0, colon));
++    auto value = trimCssWhitespace(stripTrailingImportant(decl.substr(colon + 1)));
++    if (iequalsAscii(name, "content")) {
++      generatedAttribute.fill(0);
++      generatedAttribute[0] = '-';
++    }
++    if (iequalsAscii(name, "content") && value.size() > 6 && value.substr(0, 5) == "attr(" && value.back() == ')') {
++      value = trimCssWhitespace(value.substr(5, value.size() - 6));
++      if (!value.empty() && value.size() < generatedAttribute.size() &&
++          std::all_of(value.begin(), value.end(), [](char c) {
++            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
++          })) {
++        std::copy(value.begin(), value.end(), generatedAttribute.begin());
++        generatedAttribute[value.size()] = 0;
++      }
++    } else if (iequalsAscii(name, "color")) {
++      if (value.size() == 7 && value[0] == '#') {
++        const auto digit = [](char c) {
++          return c >= '0' && c <= '9'   ? c - '0'
++                 : c >= 'a' && c <= 'f' ? c - 'a' + 10
++                 : c >= 'A' && c <= 'F' ? c - 'A' + 10
++                                        : -1;
++        };
++        int rgb[3]{};
++        bool valid = true;
++        for (int i = 0; i < 3; ++i) {
++          const int a = digit(value[1 + i * 2]), b = digit(value[2 + i * 2]);
++          valid &= a >= 0 && b >= 0;
++          rgb[i] = std::max(0, a * 16 + b);
++        }
++        if (valid) generatedLuminance = (rgb[0] * 77 + rgb[1] * 150 + rgb[2] * 29) >> 8;
++      } else if (iequalsAscii(value, "gray") || iequalsAscii(value, "grey"))
++        generatedLuminance = 128;
++      else if (iequalsAscii(value, "black"))
++        generatedLuminance = 0;
++      else if (iequalsAscii(value, "white"))
++        generatedLuminance = 255;
++    }
++  };
+ 
+   auto handleChar = [&](const char c) {
+     if (inAtRule) {
+@@ -1187,6 +1315,8 @@ bool CssParser::loadFromStream(FsFile& source, const std::string_view baseDir) {
+       if (c == '{') {
+         bodyDepth = 1;
+         currentStyle = CssStyle{};
++        generatedAttribute.fill(0);
++        generatedLuminance = -1;
+         declBuffer.clear();
+         if (selector.size() > MAX_SELECTOR_LENGTH * 4) {
+           skippingRule = true;
+@@ -1206,10 +1336,11 @@ bool CssParser::loadFromStream(FsFile& source, const std::string_view baseDir) {
+       --bodyDepth;
+       if (bodyDepth == 0) {
+         if (!skippingRule && !declBuffer.empty()) {
+-          parseDeclarationIntoStyle(declBuffer, currentStyle);
++          declaration(declBuffer);
+         }
+         if (!skippingRule) {
+           stopParsing = !processRuleBlockWithStyle(selector, currentStyle);
++          if (!stopParsing) addGeneratedMetadata(selector, generatedAttribute.data(), generatedLuminance);
+         }
+         selector.clear();
+         declBuffer.clear();
+@@ -1224,7 +1355,7 @@ bool CssParser::loadFromStream(FsFile& source, const std::string_view baseDir) {
+     if (!skippingRule) {
+       if (c == ';') {
+         if (!declBuffer.empty()) {
+-          parseDeclarationIntoStyle(declBuffer, currentStyle);
++          declaration(declBuffer);
+           declBuffer.clear();
+         }
+       } else {
+@@ -1306,6 +1437,9 @@ CssStyle CssParser::resolveStyle(std::string_view tagName, std::string_view clas
+     std::string_view subject = rule.subjectSelector;
+     const auto pseudo = subject.find(':');
+     if ((pseudo != std::string_view::npos) != firstLetter) continue;
++    if (pseudo != std::string_view::npos && subject.substr(pseudo) != ":first-letter" &&
++        subject.substr(pseudo) != "::first-letter")
++      continue;
+     if (pseudo != std::string_view::npos) subject = subject.substr(0, pseudo);
+     if (!compoundMatches(subject, tagName, classAttr, idAttr)) continue;
+     if (rule.ancestorSelector != "@" && !contextMatches(rule.ancestorSelector, ancestors)) continue;
+@@ -2014,7 +2148,7 @@ bool CssParser::saveToCache(const bool complete, const bool terminal) const {
+   return true;
+ }
+ 
+-bool CssParser::loadFromCache() {
++bool CssParser::loadFromCache(const bool generatedOnly) {
+   if (cachePath.empty()) {
+     return false;
+   }
+@@ -2088,7 +2222,8 @@ bool CssParser::loadFromCache() {
+     return static_cast<size_t>(file.available()) >= neededBytes;
+   };
+ 
+-  cacheRuleOffsets_.reserve(ruleCount);
++  const auto selectorIndexOffset = file.position();
++  if (!generatedOnly) cacheRuleOffsets_.reserve(ruleCount);
+   for (uint16_t i = 0; i < ruleCount; ++i) {
+     SelectorEntry entry{};
+     if (file.read(&entry, sizeof(entry)) != sizeof(entry)) {
+@@ -2096,10 +2231,10 @@ bool CssParser::loadFromCache() {
+       cacheRuleOffsets_.clear();
+       return false;
+     }
+-    cacheRuleOffsets_.push_back(entry);
++    if (!generatedOnly) cacheRuleOffsets_.push_back(entry);
+   }
+   cacheIndexLoaded_ = true;
+-  cachedRuleCount_ = cacheRuleOffsets_.size();
++  cachedRuleCount_ = ruleCount;
+ 
+   bool hydrateSimpleRules = false;
+   size_t hydratedRuleCount = 0;
+@@ -2112,7 +2247,7 @@ bool CssParser::loadFromCache() {
+                                                                      MIN_LARGEST_BLOCK_FOR_RULE_GROWTH)
+                                  : freeHeapBeforeHydrate >= MIN_FREE_HEAP_FOR_CSS_RULE_ARENA &&
+                                        freeHeapBeforeHydrate >= arenaBytes + CSS_RULE_ARENA_MIN_FREE_AFTER_ALLOC;
+-  if (ruleCount > 0 && admitted) {
++  if (ruleCount > 0 && admitted && !generatedOnly) {
+     if (cachedRuleArena_.init(arenaBytes)) {
+       cachedRules_ = arenaNewArray<CachedRule>(cachedRuleArena_, ruleCount);
+       hydrateSimpleRules = cachedRules_ != nullptr;
+@@ -2229,7 +2364,25 @@ bool CssParser::loadFromCache() {
+     }
+   }
+ 
+-  if (!readFontFaces(file)) return false;
++  if (generatedOnly) {
++    const bool hasGenerated =
++        std::any_of(descendantRules_.begin(), descendantRules_.end(),
++                    [](const DescendantRule& r) { return r.subjectSelector.find(":before\x1f") != std::string::npos; });
++    if (!hasGenerated) {
++      clear();
++      return true;
++    }
++    // Only content-bearing books need the compact disk lookup index. Plain
++    // publisher-style-disabled books retain no CSS rules or font-face arenas.
++    if (!file.seek(selectorIndexOffset)) return false;
++    cacheRuleOffsets_.reserve(ruleCount);
++    for (uint16_t i = 0; i < ruleCount; ++i) {
++      SelectorEntry entry{};
++      if (file.read(&entry, sizeof(entry)) != sizeof(entry)) return false;
++      cacheRuleOffsets_.push_back(entry);
++    }
++  }
++  if (!generatedOnly && !readFontFaces(file)) return false;
+   if (ruleCount > 0 && cachedRuleTableCount_ != cachedRuleCount_ &&
+       ESP.getFreeHeap() >= 16 * 1024 + sizeof(DiskRuleMemoEntry) * DISK_RULE_MEMO_COUNT &&
+       ESP.getMaxAllocHeap() >= sizeof(DiskRuleMemoEntry) * DISK_RULE_MEMO_COUNT) {
+diff --git a/lib/Epub/Epub/css/CssParser.h b/lib/Epub/Epub/css/CssParser.h
+index 4fb6b3443a7ffefc95f2364b0ca9b190d299f975..21978661bb1cf3e8473f11e8505392e885e47e3a 100644
+--- a/lib/Epub/Epub/css/CssParser.h
++++ b/lib/Epub/Epub/css/CssParser.h
+@@ -66,7 +66,7 @@ class CssParser {
+ 
+   // Bump when CSS cache format or rules change; section caches are invalidated when this changes
+   static constexpr uint32_t CSS_CACHE_MAGIC = 0x435843FF;  // bytes: 0xFF, "CXC"
+-  static constexpr uint8_t CSS_CACHE_VERSION = 25;
++  static constexpr uint8_t CSS_CACHE_VERSION = 26;
+ 
+   // Source text is streamed, never loaded as one allocation. PSRAM readers
+   // can admit larger publisher stylesheets; rule-count and internal-heap
+@@ -106,6 +106,13 @@ class CssParser {
+                                       const std::vector<CssAncestorEntry>& ancestors = {}, std::string_view idAttr = {},
+                                       bool firstLetter = false) const;
+ 
++  // Borrowed metadata views; no per-element allocation. Generated text is
++  // resolved separately so pseudo-element rules never style ordinary text.
++  std::string_view beforeAttribute(std::string_view tag, std::string_view classes,
++                                   const std::vector<CssAncestorEntry>& ancestors, std::string_view id) const;
++  uint8_t textLuminance(std::string_view tag, std::string_view classes, const std::vector<CssAncestorEntry>& ancestors,
++                        std::string_view id) const;
++
+   /**
+    * Parse an inline style attribute string.
+    * @param styleValue The value of a style="" attribute
+@@ -178,7 +185,7 @@ class CssParser {
+    * Clears any existing rules before loading.
+    * @return true if cache was loaded successfully
+    */
+-  bool loadFromCache();
++  bool loadFromCache(bool generatedOnly = false);
+ 
+   // Estimate the two most useful non-body bitmap sizes from cached stylesheet
+   // declarations without hydrating rules. Heading selectors take priority.
+@@ -197,6 +204,7 @@ class CssParser {
+   static constexpr uint8_t CSS_CACHE_FLAG_RULE_LIMIT = 1 << 1;
+   static constexpr uint8_t CSS_CACHE_FLAGS = CSS_CACHE_FLAG_PARTIAL | CSS_CACHE_FLAG_RULE_LIMIT;
+ 
++  void addGeneratedMetadata(std::string_view selectors, std::string_view attribute, int luminance);
+   struct DescendantRule {
+     std::string ancestorSelector;  // e.g. "div", ".chapter", "section.body"
+     std::string subjectSelector;   // e.g. "p", ".indent", "p.indent"
+diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
+index 61a2fb01e46d0457e34e248dd5286acb323ec7e4..92f7426b21fe639226834fc052f4db86918fb782 100644
+--- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
++++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
+@@ -451,8 +451,10 @@ void ChapterHtmlSlimParser::applyDirectionToEntry(StyleStackEntry& entry, const
+   }
+ }
+ 
+-void ChapterHtmlSlimParser::applyInlineFontSize(StyleStackEntry& entry, const CssStyle& css, const char* tag) {
+-  if (!embeddedStyle || isLightMode() || tableDepth || isHeaderOrBlock(tag) || !css.hasFontSize()) return;
++void ChapterHtmlSlimParser::applyInlineFontSize(StyleStackEntry& entry, const CssStyle& css, const char* tag,
++                                                bool generated) {
++  if ((!generated && (!embeddedStyle || isLightMode())) || tableDepth || isHeaderOrBlock(tag) || !css.hasFontSize())
++    return;
+   const auto base = renderer.getFontPointSize(fontId);
+   if (!base) return;
+   const float parent =
+@@ -1131,7 +1133,7 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
+   }
+ 
+   // Determine font style from depth-based tracking and CSS effective style
+-  const bool isBold = boldUntilDepth < depth || effectiveBold;
++  const bool isBold = headingDepth >= 0 || boldUntilDepth < depth || effectiveBold;
+   const bool isItalic = italicUntilDepth < depth || effectiveItalic;
+   const bool isUnderline = underlineUntilDepth < depth || effectiveUnderline;
+   const bool isStrikethrough = strikethroughUntilDepth < depth || effectiveStrikethrough;
+@@ -1196,12 +1198,12 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
+ 
+   // flush the buffer
+   partWordBuffer[partWordBufferIndex] = '\0';
+-  currentTextBlock->addWord(partWordBuffer, fontStyle, false, nextWordContinues,
+-                            honorsPublisherDecorations() && effectiveBackgroundBlack,
+-                            insideFootnoteLink ? currentFootnote.linkId : 0, partWordVisibleOffset,
+-                            partWordReferenceOffset, partWordInlinePadding, effectivePreserveWhitespace,
+-                            TextBlock::packWordSize(effectiveInlineFontSize, effectiveHidden, backgroundSpace),
+-                            effectiveFontFamily, !syntheticCharacterData, partWordSourceOffset, partWordSourceGaps);
++  currentTextBlock->addWord(
++      partWordBuffer, fontStyle, false, nextWordContinues, honorsPublisherDecorations() && effectiveBackgroundBlack,
++      insideFootnoteLink ? currentFootnote.linkId : 0, partWordVisibleOffset, partWordReferenceOffset,
++      partWordInlinePadding, effectivePreserveWhitespace,
++      TextBlock::packWordSize(effectiveInlineFontSize, effectiveHidden, backgroundSpace), effectiveFontFamily,
++      !syntheticCharacterData, partWordSourceOffset, partWordSourceGaps, generatedInk);
+   currentTextRunBytes = static_cast<uint16_t>(
+       std::min<size_t>(currentTextRunBytes + static_cast<size_t>(partWordBufferIndex), UINT16_MAX));
+   partWordBufferIndex = 0;
+@@ -2389,7 +2391,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+     cssStyle.defined.paddingTop = cssStyle.defined.paddingBottom = 1;
+     cssStyle.defined.paddingLeft = cssStyle.defined.paddingRight = 1;
+   }
+-  if (self->cssParser) {
++  if (self->embeddedStyle && self->cssParser) {
+     cssStyle.applyOver(self->usesSimpleCssLookup()
+                            ? self->cssParser->resolveStyle(name, classAttr)
+                            : self->cssParser->resolveStyle(name, classAttr, self->ancestorStack_, idAttr));
+@@ -2827,7 +2829,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+       // Skip hidden images and retain explicit block placement in all render modes.
+       bool displayBlockImage = false;
+       bool displayInlineImage = false;
+-      if (self->cssParser) {
++      if (self->embeddedStyle && self->cssParser) {
+         CssStyle imgDisplayStyle = self->usesSimpleCssLookup()
+                                        ? self->cssParser->resolveStyle("img", classAttr)
+                                        : self->cssParser->resolveStyle("img", classAttr, self->ancestorStack_);
+@@ -2939,7 +2941,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+                 const float emSize = static_cast<float>(self->renderer.getFontAscenderSize(self->fontId));
+                 CssStyle imgStyle;
+                 if (!self->isLightMode()) {
+-                  imgStyle = self->cssParser
++                  imgStyle = (self->embeddedStyle && self->cssParser)
+                                  ? (self->usesSimpleCssLookup()
+                                         ? self->cssParser->resolveStyle("img", classAttr)
+                                         : self->cssParser->resolveStyle("img", classAttr, self->ancestorStack_))
+@@ -3352,6 +3354,23 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+     stripPublisherSpacing(userAlignmentBlockStyle);
+   }
+ 
++  // Keep the visual distinction of marked block quotes without restoring
++  // publisher padding or giant margins on a narrow reading screen.
++  if (!self->embeddedStyle && !self->tableDepth && self->blockStyleCount_ > 0) {
++    const bool isQuoteClass =
++        (strcmp(name, "div") == 0 || strcmp(name, "p") == 0) &&
++        (attributeContainsToken(classAttr.data(), "quote") || attributeContainsToken(classAttr.data(), "blockquote") ||
++         attributeContainsToken(classAttr.data(), "block-quote") || attributeContainsToken(classAttr.data(), "quotation"));
++    if (strcmp(name, "blockquote") == 0 || isQuoteClass) {
++      // About two thirds of an em, capped at 2.5% of the viewport per side.
++      // Let descendants inherit it and don't stack an inset for nested wrappers.
++      const int inset = std::min(self->viewportWidth / 40, (static_cast<int>(emSize) * 2 + 1) / 3);
++      const auto& parent = self->blockStyleBuf_[self->blockStyleCount_ - 1];
++      userAlignmentBlockStyle.marginLeft = static_cast<int16_t>(std::max(0, inset - parent.leftInset()));
++      userAlignmentBlockStyle.marginRight = static_cast<int16_t>(std::max(0, inset - parent.rightInset()));
++    }
++  }
++
+   // <html> and <body> are transparent to the block layout stack, but CSS
+   // text-indent is inherited by descendant paragraphs. Preserve that value on
+   // the root style so ordinary child-block merging applies paragraph overrides.
+@@ -3763,6 +3782,36 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+     }
+   }
+ 
++  if (self->cssParser && !self->effectiveHidden && !blockElement && self->currentTextBlock) {
++    const auto attribute = self->cssParser->beforeAttribute(name, classAttr, self->ancestorStack_, idAttr);
++    if (!attribute.empty()) {
++      // Attribute name is a bounded, parser-owned cache string. No per-verse
++      // allocation and no reparsing of attribute text as markup.
++      const char* value = getAttribute(atts, attribute.data());
++      size_t length = 0;
++      if (value)
++        while (length <= 256 && value[length]) ++length;
++      if (length && length <= 256) {
++        self->flushPartWordBuffer();
++        self->nextWordContinues = false;
++        const auto savedSize = self->effectiveInlineFontSize;
++        if (!self->embeddedStyle || self->isLightMode()) {
++          const auto generatedStyle = self->cssParser->resolveStyle(name, classAttr, self->ancestorStack_, idAttr);
++          StyleStackEntry generatedSize;
++          self->applyInlineFontSize(generatedSize, generatedStyle, name, true);
++          if (generatedSize.fontSize) self->effectiveInlineFontSize = generatedSize.fontSize;
++        }
++        self->syntheticCharacterData = true;
++        self->generatedInk = self->cssParser->textLuminance(name, classAttr, self->ancestorStack_, idAttr);
++        self->characterData(userData, value, static_cast<int>(length));
++        self->flushPartWordBuffer();
++        self->effectiveInlineFontSize = savedSize;
++        self->generatedInk = -1;
++        self->syntheticCharacterData = false;
++        self->nextWordContinues = false;
++      }
++    }
++  }
+   // Unprocessed tag, just increasing depth and continue forward
+   self->pushCssAncestor(self->depth, name, classAttr, idAttr);
+   self->depth += 1;
+diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
+index eb44a06061696c31635b02cea6eb2a5f8b8b3b4d..fac1da52a39e97351f850fe68a402dc5afd68ad4 100644
+--- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
++++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
+@@ -142,6 +142,7 @@ class ChapterHtmlSlimParser {
+   bool malformedMarkupTruncated = false;
+   bool htmlEnded_ = false;
+   bool syntheticCharacterData = false;
++  int generatedInk = -1;
+   XML_Parser activeParser = nullptr;
+   FsFile parseFile_;
+   size_t parseFileOffset_ = 0;
+@@ -196,7 +197,7 @@ class ChapterHtmlSlimParser {
+   bool effectiveSmallCaps = false;
+   bool effectivePreserveWhitespace = false;
+   uint8_t effectiveInlineFontSize = 0;
+-  void applyInlineFontSize(StyleStackEntry& entry, const CssStyle& css, const char* tag);
++  void applyInlineFontSize(StyleStackEntry& entry, const CssStyle& css, const char* tag, bool generated = false);
+ 
+   struct BoxScope {
+     int depth = 0;
+@@ -433,7 +434,7 @@ class ChapterHtmlSlimParser {
+         hyphenationEnabled(hyphenationEnabled),
+         focusReadingEnabled(focusReadingEnabled),
+         guideReadingEnabled(guideReadingEnabled),
+-        wordSpacing(std::min<uint8_t>(wordSpacing, WordSpacing::MAX_VALUE)),
++        wordSpacing(WordSpacing::fromLevel(WordSpacing::level(wordSpacing))),
+         characterSpacing(characterSpacing),
+         cssParser(cssParser),
+         embeddedStyle(embeddedStyle),
+diff --git a/lib/GfxRenderer/GeneratedTextInk.h b/lib/GfxRenderer/GeneratedTextInk.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9567e4d127e481c9a7dbf3e0e59382aaea9caeac
+--- /dev/null
++++ b/lib/GfxRenderer/GeneratedTextInk.h
+@@ -0,0 +1,8 @@
++#pragma once
++#include <cstdint>
++namespace generatedTextInk {
++inline bool pixel(uint8_t luminance, uint8_t coverage, int x, int y) {
++  static constexpr uint8_t bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
++  return int(bayer[((y & 3) * 4) + (x & 3)]) * 3 * 255 < coverage * (255 - luminance) * 16;
++}
++}  // namespace generatedTextInk
+diff --git a/lib/GfxRenderer/GfxRenderer.cpp b/lib/GfxRenderer/GfxRenderer.cpp
+index a13edf39426a5266bf77e2ad06ef23dae1ddc48e..2236be8e2703b41b720a77368ebc9c51db422ef9 100644
+--- a/lib/GfxRenderer/GfxRenderer.cpp
++++ b/lib/GfxRenderer/GfxRenderer.cpp
+@@ -1,4 +1,6 @@
+ #include "GfxRenderer.h"
++
++#include "GeneratedTextInk.h"
+ #if CROSSINK_SCALABLE_FONTS
+ #include <HalScalableFont.h>
+ #endif
+@@ -877,6 +879,78 @@ static void renderCharSmallCaps(const GfxRenderer& renderer, GfxRenderer::Render
+   }
+ }
+ 
++// Draws a glyph lighter or bolder than it was built. Works on an "effective level"
++// per pixel (0 black, 1 dark grey, 2 light grey, 3 white - the same scale the
++// unweighted path derives from the bitmap) and then emits it exactly like the
++// unweighted path, so BW and both grayscale passes stay consistent with each other.
++//   +1  ink spreads 1px to the right      +2  ...and 1px down as well
++//   -1  every grey step gets one lighter  -2  two steps lighter (only solid black stays)
++// 1-bit fonts have no grey steps, so lighter erodes instead: -1 drops the right edge
++// of each stroke, -2 the bottom edge too. Advance widths are untouched, so layout,
++// page breaks and highlights are identical whatever the weight.
++static void renderCharWeighted(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
++                               const EpdFontData* fontData, const EpdGlyph* glyph, const int cursorX,
++                               const int cursorY, const bool pixelState, const int weight) {
++  const bool is2Bit = fontData->is2Bit;
++  const int width = glyph->width;
++  const int height = glyph->height;
++  const uint8_t* bitmap = renderer.getGlyphBitmap(fontData, glyph);
++  if (bitmap == nullptr || width <= 0 || height <= 0) return;
++
++  const int baseX = cursorX + glyph->left;
++  const int baseY = cursorY - glyph->top;
++  const int extraRight = weight >= 1 ? 1 : 0;
++  const int extraDown = weight >= 2 ? 1 : 0;
++
++  if (!renderer.glyphIntersectsStrip(baseX, baseY, baseX + width - 1 + extraRight, baseY + height - 1 + extraDown)) {
++    return;
++  }
++
++  // Source level at glyph coordinates; outside the glyph is white.
++  const auto levelAt = [&](const int gx, const int gy) -> int {
++    if (gx < 0 || gy < 0 || gx >= width || gy >= height) return 3;
++    const int position = gy * width + gx;
++    if (is2Bit) {
++      const uint8_t byte = bitmap[position >> 2];
++      const uint8_t bitIndex = (3 - (position & 3)) * 2;
++      return 3 - ((byte >> bitIndex) & 0x3);
++    }
++    return ((bitmap[position >> 3] >> (7 - (position & 7))) & 1) ? 0 : 3;
++  };
++
++  for (int gy = 0; gy < height + extraDown; gy++) {
++    for (int gx = 0; gx < width + extraRight; gx++) {
++      int level = levelAt(gx, gy);
++      if (weight > 0) {
++        level = std::min(level, levelAt(gx - 1, gy));
++        if (weight >= 2) {
++          level = std::min(level, levelAt(gx, gy - 1));
++          level = std::min(level, levelAt(gx - 1, gy - 1));
++        }
++      } else if (is2Bit) {
++        level = std::min(3, level + (-weight));
++      } else if (level == 0) {
++        // 1-bit erosion: keep a pixel only while its right (and, at -2, lower) neighbour is inked too.
++        if (levelAt(gx + 1, gy) != 0 || (weight <= -2 && levelAt(gx, gy + 1) != 0)) level = 3;
++      }
++      if (level >= 3) continue;
++
++      const int screenX = baseX + gx;
++      const int screenY = baseY + gy;
++      const auto ink = renderer.getTextInkLuminance();
++      if (ink && !generatedTextInk::pixel(ink, 3 - level, screenX, screenY)) continue;
++      if (!is2Bit || renderMode == GfxRenderer::BW) {
++        // Black (also paints over the greys in BW mode). 1-bit fonts draw in every pass, as unweighted.
++        renderer.drawPixel(screenX, screenY, pixelState);
++      } else if (renderMode == GfxRenderer::GRAYSCALE_MSB && (level == 1 || level == 2)) {
++        renderer.drawPixel(screenX, screenY, false);
++      } else if (renderMode == GfxRenderer::GRAYSCALE_LSB && level == 1) {
++        renderer.drawPixel(screenX, screenY, false);
++      }
++    }
++  }
++}
++
+ template <TextRotation rotation = TextRotation::None>
+ static void renderCharImpl(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
+                            const EpdFontFamily& fontFamily, const uint32_t cp, int cursorX, int cursorY,
+@@ -894,6 +968,12 @@ static void renderCharImpl(const GfxRenderer& renderer, GfxRenderer::RenderMode
+   const uint8_t height = glyph->height;
+   const int left = glyph->left;
+   const int top = glyph->top;
++  // Weighted drawing is horizontal text only; rotated text (rare, UI) is drawn as built.
++  const int weight = rotation == TextRotation::None ? renderer.getTextWeight() : 0;
++  if (weight != 0) {
++    renderCharWeighted(renderer, renderMode, fontData, glyph, cursorX, cursorY, pixelState, weight);
++    return;
++  }
+ 
+   // Tiled-grayscale band culling: if this glyph's physical y-extent is entirely
+   // outside the active strip, skip it before the expensive bitmap decode. This
+@@ -989,6 +1069,17 @@ void GfxRenderer::drawGlyphBitmap(const uint8_t* bitmap, const int width, const
+   const glyphBitmap::Plane plane = mode == BW              ? glyphBitmap::Plane::BW
+                                    : mode == GRAYSCALE_MSB ? glyphBitmap::Plane::GrayMSB
+                                                            : glyphBitmap::Plane::GrayLSB;
++  if (textInkLuminance_) {
++    for (int row = clip.top; row < clip.bottom; ++row)
++      for (int col = clip.left; col < clip.right; ++col) {
++        const int i = row * width + col;
++        const int raw = twoBit ? (bitmap[i / 4] >> (6 - 2 * (i & 3))) & 3 : (bitmap[i / 8] & (0x80 >> (i & 7))) ? 3 : 0;
++        const int lx = frame.x + col * frame.dxX + row * frame.dyX, ly = frame.y + col * frame.dxY + row * frame.dyY;
++        if (raw && generatedTextInk::pixel(textInkLuminance_, raw, lx, ly))
++          draw2BitFontPixel(*this, mode, lx, ly, 3, state);
++      }
++    return;
++  }
+   glyphBitmap::draw(bitmap, width, height, twoBit, plane, state, target, clip, absoluteGrayPlanes, textDarkness_);
+ }
+ 
+diff --git a/lib/GfxRenderer/GfxRenderer.h b/lib/GfxRenderer/GfxRenderer.h
+index 360fc6c213ef26408ca2d4c0f806b9cfe58f0956..402af2e195f88d47ff0a798a296a00bca2c83b06 100644
+--- a/lib/GfxRenderer/GfxRenderer.h
++++ b/lib/GfxRenderer/GfxRenderer.h
+@@ -118,6 +118,13 @@ class GfxRenderer {
+   // table cell. Glyph bitmaps and background fills both pass through this
+   // guard, so an emergency oversized codepoint cannot paint into a neighbour.
+   mutable bool textClipActive_ = false;
++  // Glyph weight adjustment, -2 (lightest) .. +2 (boldest), 0 = font as built.
++  // Only set for book text (see TextWeightScope); UI text is always drawn as-is.
++  mutable int8_t textWeight_ = 0;
++  mutable uint8_t textInkLuminance_ = 0;
++  uint8_t imageContrast_ = NORMAL_IMAGE_CONTRAST;
++  // Reader images drawn as a negative in Dark Mode (see setInvertImages). Reader pages only; covers ignore it.
++  mutable bool invertImages_ = false;
+   mutable int textClipLeft_ = 0;
+   mutable int textClipTop_ = 0;
+   mutable int textClipRight_ = 0;   // half-open
+@@ -392,6 +399,16 @@ class GfxRenderer {
+   void drawCenteredText(int fontId, int y, const char* text, bool black = true,
+                         EpdFontFamily::Style style = EpdFontFamily::REGULAR,
+                         BidiUtils::BidiBaseDir baseDir = BidiUtils::BidiBaseDir::AUTO) const;
++  class TextInkScope {
++    const GfxRenderer& renderer;
++    uint8_t previous;
++
++   public:
++    TextInkScope(const GfxRenderer& r, uint8_t luminance) : renderer(r), previous(r.textInkLuminance_) {
++      r.textInkLuminance_ = luminance;
++    }
++    ~TextInkScope() { renderer.textInkLuminance_ = previous; }
++  };
+   void drawText(int fontId, int x, int y, const char* text, bool black = true,
+                 EpdFontFamily::Style style = EpdFontFamily::REGULAR,
+                 BidiUtils::BidiBaseDir baseDir = BidiUtils::BidiBaseDir::AUTO, int8_t characterSpacing = 0) const;
+@@ -489,6 +506,31 @@ class GfxRenderer {
+     GfxRenderer& renderer_;
+     uint8_t previous_;
+   };
++
++  int8_t getTextWeight() const { return textWeight_; }
++  uint8_t getTextInkLuminance() const { return textInkLuminance_; }
++  void setTextWeight(const int8_t weight) const { textWeight_ = weight < -2 ? -2 : (weight > 2 ? 2 : weight); }
++  void setImageContrast(uint8_t contrast) { imageContrast_ = contrast; }
++  uint8_t getImageContrast() const { return imageContrast_; }
++  // When set, images inside book pages are not pre-inverted for Dark Mode, so the panel's
++  // frame inversion shows them as a negative. The reader sets this before drawing a page;
++  // it only affects ImageBlock, never covers or sleep screens.
++  void setInvertImages(const bool invert) const { invertImages_ = invert; }
++  bool invertImages() const { return invertImages_; }
++  // Applies a glyph weight for the lifetime of the scope, then restores the old one.
++  class TextWeightScope {
++   public:
++    TextWeightScope(const GfxRenderer& renderer, const int8_t weight) : renderer_(renderer), previous_(renderer.textWeight_) {
++      renderer.setTextWeight(weight);
++    }
++    ~TextWeightScope() { renderer_.setTextWeight(previous_); }
++    TextWeightScope(const TextWeightScope&) = delete;
++    TextWeightScope& operator=(const TextWeightScope&) = delete;
++
++   private:
++    const GfxRenderer& renderer_;
++    int8_t previous_;
++  };
+   // Grayscale preconditioning settle pass (no-op on X4). The rect overload
+   // takes the gray region in LOGICAL screen coordinates and rotates it to the
+   // panel; the no-arg overload settles the full frame. Call after the BW base
+diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
+index 2300ada569517640da5123414b5b5addb3c13b01..2eaa322ee827e5b51edae79edbb0ec5ad184f18b 100644
+--- a/lib/I18n/translations/english.yaml
++++ b/lib/I18n/translations/english.yaml
+@@ -337,6 +337,12 @@ STR_LANDSCAPE_CCW: "Landscape CCW"
+ STR_DISABLED: "Disabled"
+ STR_NEXT_NEXT: "Next/Next"
+ STR_DOUBLE_PRESS_ACTION: "Double-press"
++STR_TEXT_WEIGHT: "Font Weight"
++STR_WEIGHT_LIGHTEST: "Lightest"
++STR_WEIGHT_LIGHTER: "Lighter"
++STR_WEIGHT_NORMAL: "Normal"
++STR_WEIGHT_BOLDER: "Bolder"
++STR_WEIGHT_BOLDEST: "Boldest"
+ STR_LEXEND_DECA: "Lexend Deca"
+ STR_BITTER: "Bitter"
+ STR_COMPACT: "Compact"
+diff --git a/lib/SupportInfo/SupportInfo.cpp b/lib/SupportInfo/SupportInfo.cpp
+index 244d15fa492fb0f498b5a6dcd485e611a90ea99e..0bfeaf1e63c2c79882ec2dd5c775c07ee27850f6 100644
+--- a/lib/SupportInfo/SupportInfo.cpp
++++ b/lib/SupportInfo/SupportInfo.cpp
+@@ -51,7 +51,7 @@ void normalizeBookValues(BookContext& b, const uint16_t* g) {
+     v[Reader_fontFamily] = g[fontFamily];
+     b.fallbackMask |= 1U << Reader_fontFamily;
+   }
+-  v[Reader_lineHeightPercent] = std::clamp<uint8_t>(v[Reader_lineHeightPercent], 70, 200);
++  v[Reader_lineHeightPercent] = std::clamp<uint8_t>(v[Reader_lineHeightPercent], 30, 200);
+   v[Reader_wordSpacing] = std::min<uint8_t>(v[Reader_wordSpacing], 8);
+   if (v[Reader_orientation] >= 4) {
+     v[Reader_orientation] = g[orientation];
+diff --git a/src/CrossPointSettings.cpp b/src/CrossPointSettings.cpp
+index aff2a2fe5f89b13aa823816392114fa27cc374b6..5f0722b1786f7b901d7c4c98348dac1e1e76a3bb 100644
+--- a/src/CrossPointSettings.cpp
++++ b/src/CrossPointSettings.cpp
+@@ -617,7 +617,7 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
+       const uint16_t fieldDefault = this->*(info.value16Ptr);
+       uint16_t value = doc[info.key] | fieldDefault;
+       if (info.type == SettingType::VALUE) {
+-        value = std::clamp(value, info.valueRange.min, info.valueRange.max);
++        value = static_cast<uint16_t>(std::clamp<int32_t>(value, info.valueRange.min, info.valueRange.max));
+       }
+       this->*(info.value16Ptr) = value;
+       return;
+@@ -667,6 +667,9 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
+       needsResave = true;
+     } else if (info.type == SettingType::TOGGLE) {
+       value = clamp(value, 2, fieldDefault);
++    } else if (info.type == SettingType::VALUE && info.isSigned) {
++      value = encodeSignedSetting(decodeSignedSetting(value, info.valueRange.min, info.valueRange.max),
++                                  info.valueRange.min, info.valueRange.max);
+     } else if (info.type == SettingType::VALUE) {
+       value = std::clamp(value, static_cast<uint8_t>(info.valueRange.min), static_cast<uint8_t>(info.valueRange.max));
+     }
+@@ -1386,7 +1389,7 @@ ReaderRenderSpec CrossPointSettings::readerRenderSpec(const uint16_t viewportWid
+   spec.focusReadingEnabled = focusReadingEnabled != 0;
+   spec.guideReadingEnabled = guideReadingEnabled != 0;
+   spec.ruled = ruledLines != 0;
+-  spec.wordSpacing = wordSpacing;
++  spec.wordSpacing = sanitizeWordSpacing(wordSpacing);
+   spec.characterSpacing = characterSpacingLevel(characterSpacing);
+   spec.renderMode = renderMode;
+ #if CROSSINK_SCALABLE_FONTS
+diff --git a/src/CrossPointSettings.h b/src/CrossPointSettings.h
+index 6429d85af49d982af74b46cf4765048262d6f208..dfd6c3d235c0bb29b1c851e408758fa7c068dc0e 100644
+--- a/src/CrossPointSettings.h
++++ b/src/CrossPointSettings.h
+@@ -520,6 +520,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
+   uint8_t twoToneTextAA = 0;
+   uint8_t textDarkness = 0;
+   uint8_t ruledLines = 0;
++  // Book text weight: 0 lightest .. 2 normal (as the font was built) .. 4 boldest.
++  enum TEXT_WEIGHT { WEIGHT_LIGHTEST = 0, WEIGHT_LIGHTER, WEIGHT_NORMAL, WEIGHT_BOLDER, WEIGHT_BOLDEST, TEXT_WEIGHT_COUNT };
++  uint8_t textWeight = WEIGHT_NORMAL;
++  int8_t textWeightOffset() const { return static_cast<int8_t>(textWeight) - static_cast<int8_t>(WEIGHT_NORMAL); }
+   // Touch screen reader zones/gestures on boards with a touch controller.
+   // Shortcut pause remains independent of touch reader controls.
+   uint8_t disablePageTurnGestures = 0;
+@@ -763,7 +767,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
+   static constexpr uint8_t MAX_SLEEP_TIMEOUT_MINUTES = SLEEP_TIMEOUT_NEVER_MINUTES;
+   static constexpr uint8_t SD_FONT_MAX_SIZE_STEPS = 8;
+   static constexpr uint8_t MIN_READER_FONT_POINT_SIZE = 8;
+-  static constexpr uint8_t MIN_LINE_HEIGHT_PERCENT = 70;
++  static constexpr uint8_t MIN_LINE_HEIGHT_PERCENT = 30;
+   static constexpr uint8_t MAX_LINE_HEIGHT_PERCENT = 200;
+   static constexpr uint8_t LINE_HEIGHT_PERCENT_STEP = 1;
+   static constexpr uint8_t MIN_SCREEN_MARGIN = 5;
+@@ -777,6 +781,43 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
+     return static_cast<int8_t>(std::min<uint8_t>(value, MAX_CHARACTER_SPACING)) - 5;
+   }
+   static void formatCharacterSpacing(int value, char* buffer, size_t length);
++  // Negative values: word spacing and margins are stored in their existing byte as a signed
++  // (two's complement) value, so old settings files keep their meaning. Word spacing runs
++  // -4..4 (each negative step removes a quarter of the natural gap). Margins run -30..127
++  // and are added to the panel's viewable insets; the reader never lets the total go below 0.
++  static constexpr int WORD_SPACING_LOWEST = -4;
++  static constexpr int WORD_SPACING_HIGHEST = 4;
++  static constexpr int MARGIN_LOWEST = -30;
++  static constexpr int MARGIN_HIGHEST = 127;
++  // Decodes a stored byte. A byte below the lowest allowed negative can only be an old
++  // (pre-negative) value that was larger than the signed range, so it maps to the highest.
++  static int decodeSignedSetting(const uint8_t raw, const int lowest, const int highest) {
++    const int value = static_cast<int8_t>(raw);
++    if (value < lowest) return highest;
++    return value > highest ? highest : value;
++  }
++  static uint8_t encodeSignedSetting(const int value, const int lowest, const int highest) {
++    const int clamped = value < lowest ? lowest : (value > highest ? highest : value);
++    return static_cast<uint8_t>(static_cast<int8_t>(clamped));
++  }
++  static int wordSpacingLevelOf(const uint8_t raw) {
++    return WordSpacing::level(raw);
++  }
++  static uint8_t sanitizeWordSpacing(const uint8_t raw) {
++    return WordSpacing::fromLevel(wordSpacingLevelOf(raw));
++  }
++  static int marginOf(const uint8_t raw) { return decodeSignedSetting(raw, MARGIN_LOWEST, MARGIN_HIGHEST); }
++  static uint8_t sanitizeMargin(const uint8_t raw) {
++    return encodeSignedSetting(marginOf(raw), MARGIN_LOWEST, MARGIN_HIGHEST);
++  }
++  int wordSpacingLevel() const { return wordSpacingLevelOf(wordSpacing); }
++  int marginVertical() const { return marginOf(screenMarginVertical); }
++  int marginHorizontal() const { return marginOf(screenMarginHorizontal); }
++  // For readers that cannot use a negative margin (TXT, dictionary sheets).
++  uint8_t marginVerticalNonNegative() const { return static_cast<uint8_t>(marginVertical() < 0 ? 0 : marginVertical()); }
++  uint8_t marginHorizontalNonNegative() const {
++    return static_cast<uint8_t>(marginHorizontal() < 0 ? 0 : marginHorizontal());
++  }
+   static constexpr uint16_t DEFAULT_READING_IDLE_TIME_THRESHOLD_SECONDS = 5 * 60;
+   static constexpr uint16_t MIN_READING_IDLE_TIME_THRESHOLD_SECONDS = 30;
+   static constexpr uint16_t MAX_READING_IDLE_TIME_THRESHOLD_SECONDS = 10 * 60;
+diff --git a/src/DictionaryFontAdmission.h b/src/DictionaryFontAdmission.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad97ddeb72883f5a9e28e579bed2b222785ff5e4
+--- /dev/null
++++ b/src/DictionaryFontAdmission.h
+@@ -0,0 +1,11 @@
++#pragma once
++#include <Memory.h>
++namespace DictionaryFontAdmission {
++// Metadata allocations remain fallible in the font loader. PSRAM-capable
++// devices need small internal blocks, not a contiguous 32 KiB font buffer.
++inline bool allows(const ByteHeapSnapshot& internal, const ByteHeapSnapshot& external) {
++  const bool externalReady = external.total && external.free >= 256U * 1024U && external.largest >= 128U * 1024U;
++  return internal.free >= (externalReady ? 40U * 1024U : 64U * 1024U) &&
++         internal.largest >= (externalReady ? 8U * 1024U : 32U * 1024U);
++}
++}
+diff --git a/src/SdCardFontSystem.cpp b/src/SdCardFontSystem.cpp
+index 0f37ef95207e15d0840a84a65e85e6073f8456d2..5dee016eac7c1e19c3e2f11c4d3ae41bb1317029 100644
+--- a/src/SdCardFontSystem.cpp
++++ b/src/SdCardFontSystem.cpp
+@@ -1,4 +1,5 @@
+ #include "SdCardFontSystem.h"
++#include "DictionaryFontAdmission.h"
+ #if CROSSINK_SCALABLE_FONTS
+ #include <HalScalableFont.h>
+ #include <ScalableBuiltins.h>
+@@ -453,7 +454,7 @@ DictionaryFontActivation SdCardFontSystem::activateDictionaryFont(GfxRenderer& r
+   }
+ 
+   auto heap = MemoryBudget::snapshot();
+-  if (!MemoryBudget::hasHeapForDictionarySdFont(heap)) {
++  if (!DictionaryFontAdmission::allows({0, heap.freeHeap, heap.maxAllocHeap}, byteHeapSnapshot(MemoryPool::Psram))) {
+     // The reader family itself is also disposable for a dictionary swap. Retry
+     // after releasing it so its font data does not cause a false low-memory
+     // fallback.
+@@ -464,10 +465,10 @@ DictionaryFontActivation SdCardFontSystem::activateDictionaryFont(GfxRenderer& r
+     LOG_DBG("SDFS", "Released reader font before dictionary swap retry: free=%u->%u maxAlloc=%u->%u",
+             beforeReaderUnload.freeHeap, heap.freeHeap, beforeReaderUnload.maxAllocHeap, heap.maxAllocHeap);
+   }
+-  if (!MemoryBudget::hasHeapForDictionarySdFont(heap)) {
+-    LOG_ERR("SDFS", "Low heap for dictionary font swap (%u free, %u max alloc, need %u/%u); using reader font",
+-            heap.freeHeap, heap.maxAllocHeap, MemoryBudget::DICTIONARY_SD_FONT_MIN_FREE,
+-            MemoryBudget::DICTIONARY_SD_FONT_MIN_MAX_ALLOC);
++  if (!DictionaryFontAdmission::allows({0, heap.freeHeap, heap.maxAllocHeap}, byteHeapSnapshot(MemoryPool::Psram))) {
++    const auto external = MemoryBudget::psramSnapshot();
++    LOG_ERR("SDFS", "Dictionary font admission failed (internal free=%u max=%u, PSRAM free=%u max=%u)",
++            heap.freeHeap, heap.maxAllocHeap, external.freeHeap, external.maxAllocHeap);
+     const int readerFontId = restoreReaderFont(renderer);
+     MemoryBudget::logHeapShape("dict.font_heap_fallback");
+     return {readerFontId, false};
+diff --git a/src/SettingsList.cpp b/src/SettingsList.cpp
+index 8890a5ebc28385b00996bbd299ce6ca565b608ee..bd63fa4566c624da8a617f2b51d6bb33c8951665 100644
+--- a/src/SettingsList.cpp
++++ b/src/SettingsList.cpp
+@@ -144,6 +144,8 @@ void forEachBaseSetting(SettingVisitor visitor, void* context) {
+                           "forceParagraphIndents", StrId::STR_CAT_READER));
+   add(SettingInfo::Toggle(StrId::STR_FOCUS_READING, &CrossPointSettings::focusReadingEnabled, "focusReadingEnabled",
+                           StrId::STR_CAT_READER));
++  add(SettingInfo::Enum(StrId::STR_TEXT_WEIGHT, &CrossPointSettings::textWeight,
++      {StrId::STR_WEIGHT_LIGHTEST, StrId::STR_WEIGHT_LIGHTER, StrId::STR_WEIGHT_NORMAL, StrId::STR_WEIGHT_BOLDER, StrId::STR_WEIGHT_BOLDEST}, "textWeight", StrId::STR_CAT_READER));
+   add(SettingInfo::Toggle(StrId::STR_GUIDE_READING, &CrossPointSettings::guideReadingEnabled, "guideReadingEnabled",
+                           StrId::STR_CAT_READER));
+   add(SettingInfo::Enum(StrId::STR_INDEXING_METHOD, &CrossPointSettings::indexingMethod,
+diff --git a/src/SettingsList.h b/src/SettingsList.h
+index a174d9b199f98891b987434d434d549a2e11e3b5..811721f9ab95d34641de0a036a5c37209205cc69 100644
+--- a/src/SettingsList.h
++++ b/src/SettingsList.h
+@@ -864,6 +864,7 @@ inline std::vector<SettingInfo> buildReaderFontSettingsList(const std::vector<Se
+   addSettingByName(settings, allSettings, StrId::STR_FONT_FAMILY);
+   addSettingByName(settings, allSettings, StrId::STR_FONT_SIZE);
+   addSettingByName(settings, allSettings, StrId::STR_PUBLISHER_FONTS);
++  addSettingByName(settings, allSettings, StrId::STR_TEXT_WEIGHT);
+   addSettingByName(settings, allSettings, StrId::STR_DICTIONARY_FONT);
+   addSettingByName(settings, allSettings, StrId::STR_DICTIONARY_FONT_SIZE);
+   addSettingByName(settings, allSettings, StrId::STR_LINE_SPACING);
+diff --git a/src/SupportInfoExport.cpp b/src/SupportInfoExport.cpp
+index fe728101a02b3d2bcf7dbc77765ca9e0a0ed3d99..4f4e03ccc3eb468da78f91c7e2d75c4a5447f9a4 100644
+--- a/src/SupportInfoExport.cpp
++++ b/src/SupportInfoExport.cpp
+@@ -15,7 +15,7 @@
+ namespace {
+ // Keep the tested support normalizer aligned with applyReaderSettings' constraints.
+ static_assert(CrossPointSettings::BUILTIN_FONT_COUNT == 2 && CrossPointSettings::ORIENTATION_COUNT == 4 &&
+-              CrossPointSettings::MIN_LINE_HEIGHT_PERCENT == 70 && CrossPointSettings::MAX_LINE_HEIGHT_PERCENT == 200 &&
++              CrossPointSettings::MIN_LINE_HEIGHT_PERCENT == 30 && CrossPointSettings::MAX_LINE_HEIGHT_PERCENT == 200 &&
+               CrossPointSettings::MAX_WORD_SPACING == 8 && CrossPointSettings::MIN_SCREEN_MARGIN == 5 &&
+               CrossPointSettings::MAX_SCREEN_MARGIN == 150 && CrossPointSettings::PARAGRAPH_ALIGNMENT_COUNT == 5 &&
+               CrossPointSettings::IMAGE_RENDERING_COUNT == 3 && CrossPointSettings::INDEXING_METHOD_COUNT == 2 &&
+diff --git a/src/activities/reader/ClipSelectionActivity.cpp b/src/activities/reader/ClipSelectionActivity.cpp
+index 028021b669026b8dca913a6fc67c251089dac605..6f66e4320ef668d817dc09cd6cf228b0abe39d61 100644
+--- a/src/activities/reader/ClipSelectionActivity.cpp
++++ b/src/activities/reader/ClipSelectionActivity.cpp
+@@ -579,6 +579,10 @@ bool ClipSelectionActivity::switchToPage(const int pageIdx) {
+     return false;
+   }
+ 
++  // Book text is drawn with the reader's Font Weight; keep it while selecting.
++  const GfxRenderer::TextWeightScope weightScope(renderer, SETTINGS.textWeightOffset());
++  renderer.setInvertImages(SETTINGS.invertImagesDark != 0);
++
+   // The snapshot is almost a full framebuffer. Release it before SD-font
+   // prewarming so its chunks do not crowd out the contiguous glyph bitmap.
+   resetSavedBufferChunks();
+diff --git a/src/activities/reader/DictionaryDefinitionActivity.cpp b/src/activities/reader/DictionaryDefinitionActivity.cpp
+index 2637d0681c58f1a3cef9cb20ebcbd7a1bcbf07ae..2847651389f9a6e24a7f6781783ee31d0f2c0df2 100644
+--- a/src/activities/reader/DictionaryDefinitionActivity.cpp
++++ b/src/activities/reader/DictionaryDefinitionActivity.cpp
+@@ -1,4 +1,5 @@
+ #include "DictionaryDefinitionActivity.h"
++#include "WorkflowyShareActivity.h"
+ 
+ #include <BidiUtils.h>
+ #include <DictHtmlRenderer.h>
+@@ -23,6 +24,7 @@
+ #include "Memory.h"
+ #include "SdCardFontSystem.h"
+ #include "components/UITheme.h"
++#include "components/TouchHeaderBackButton.h"
+ #if CROSSINK_APP_CAP_TOUCH
+ #include "components/UiAppHelpers.h"
+ #include "components/icons/touchHeaderIcons.h"
+@@ -344,8 +346,65 @@ static EpdFontFamily::Style styleForSpan(const StyledSpan& span) {
+   return EpdFontFamily::REGULAR;
+ }
+ 
++bool DictionaryDefinitionActivity::visibleArabicFontMissing() const {
++  if (!dictionaryFontFamilyName_[0]) return false; // preserve ordinary reader-font dictionary fallback
++  const auto found = renderer.getFontMap().find(getDefinitionFontId());
++  std::string visual;
++  bool hasArabic = false;
++  for (const auto& segment : layoutSegments) {
++    const char* text = pagePool_.data() + segment.offset;
++    visual.clear();
++    if (BidiUtils::applyBidiVisual(text, visual, static_cast<int>(BidiUtils::BidiBaseDir::AUTO)) && !visual.empty())
++      text = visual.c_str();
++    const auto* cursor = reinterpret_cast<const uint8_t*>(text);
++    while (const uint32_t cp = utf8NextCodepoint(&cursor)) {
++      const bool arabic = (cp >= 0x0600 && cp <= 0x08ff) || (cp >= 0xfb50 && cp <= 0xfdff) ||
++                          (cp >= 0xfe70 && cp <= 0xfeff);
++      if (arabic) {
++        hasArabic = true;
++        if (found != renderer.getFontMap().end() && found->second.hasCodepoint(cp, segment.style)) return false;
++      }
++    }
++  }
++  return hasArabic;
++}
++
++bool DictionaryDefinitionActivity::reloadRequestedDictionaryFont() {
++  if (dictionaryFontReloadAttempted_ || !dictionaryFontFamilyName_[0]) return false;
++  dictionaryFontReloadAttempted_ = true;
++  LOG_ERR("DICT", "Reloading requested dictionary font %s after unavailable glyphs", dictionaryFontFamilyName_);
++  sdFontSystem.releaseLoadedFont(renderer);
++  const auto activation = sdFontSystem.activateDictionaryFont(renderer, dictionaryFontFamilyName_, dictionaryFontPointSize_);
++  definitionFontId_ = activation.fontId;
++  definitionFontSource_ = activation.usingDictionaryFont ? DefinitionFontSource::Dictionary : DefinitionFontSource::Reader;
++  if (!activation.usingDictionaryFont) return false;
++  reflowForDefinitionFontChange();
++  return !visibleArabicFontMissing();
++}
++
++void DictionaryDefinitionActivity::renderDictionaryFontError() {
++  if (workflowy::shareInProgress()) dictionaryFontRetryAfterShare_ = true;
++  if (hasModalBackground()) drawModalFrame();
++  const int y = hasModalBackground() ? modalY_ + 20 : TouchHeaderBackButton::contentTop(renderer, mappedInput);
++  char title[96];
++  snprintf(title, sizeof(title), "%s: %s", tr(STR_DICTIONARY_FONT), tr(STR_FAILED_LOWER));
++#if CROSSINK_APP_CAP_TOUCH
++  if (mappedInput.hasTouch()) {
++    const auto close = closeButtonRect();
++    drawLucideIcon(renderer, icon_close_32, close.x + (close.width - icon_close_32.w) / 2,
++                   close.y + (close.height - icon_close_32.h) / 2);
++  }
++#endif
++  renderer.drawCenteredText(UI_10_FONT_ID, y, title);
++  renderer.drawCenteredText(UI_10_FONT_ID, y + renderer.getLineHeight(UI_10_FONT_ID) + 8, tr(STR_RETRY));
++  if (hasModalBackground()) displayModalBuffer();
++  else renderer.displayBuffer(HalDisplay::FAST_REFRESH);
++}
++
+ void DictionaryDefinitionActivity::onEnter() {
+   Activity::onEnter();
++  if (!dictionaryFontFamilyName_[0] && SETTINGS.dictionarySdFontFamilyName[0])
++    snprintf(dictionaryFontFamilyName_, sizeof(dictionaryFontFamilyName_), "%s", SETTINGS.dictionarySdFontFamilyName);
+   const DictionaryFontActivation activation =
+       sdFontSystem.activateDictionaryFont(renderer, dictionaryFontFamilyName_, dictionaryFontPointSize_);
+   definitionFontId_ = activation.fontId;
+@@ -444,6 +503,10 @@ void DictionaryDefinitionActivity::redrawModalBackground() {
+     reflowForDefinitionFontChange();
+   } else {
+     backgroundRender_(backgroundContext_);
++    if (definitionFontSource_ == DefinitionFontSource::Reader) {
++      definitionFontId_ = sdFontSystem.restoreReaderFont(renderer);
++      reflowForDefinitionFontChange();
++    }
+   }
+   modalBackgroundNeedsRedraw_ = false;
+ }
+@@ -1244,6 +1307,19 @@ bool DictionaryDefinitionActivity::handleHomeGesture() {
+ }
+ 
+ void DictionaryDefinitionActivity::loop() {
++  // Network teardown may release the block that prevented the Arabic font
++  // from opening. Retry once on that transition, never on every repaint.
++  if (dictionaryFontUnavailable_ && dictionaryFontRetryAfterShare_ && !workflowy::shareInProgress()) {
++    RenderLock lock(*this, RenderLock::Mode::Try);
++    if (lock.ownsLock()) {
++      dictionaryFontRetryAfterShare_ = false;
++      dictionaryFontUnavailable_ = false;
++      dictionaryFontReloadAttempted_ = false;
++      requestUpdate();
++      return;
++    }
++  }
++
+   // Own the complete long-press gesture. Returning to the reader while Back is
+   // still held would let the reader fire its configured long-press shortcut.
+   if (handleLongPressExitAll(showLookupButton)) return;
+@@ -1260,6 +1336,15 @@ void DictionaryDefinitionActivity::loop() {
+   }
+   int modalTouchX = 0;
+   int modalTouchY = 0;
++  if (dictionaryFontUnavailable_ && mappedInput.wasScreenTapped(modalTouchX, modalTouchY) &&
++      (!hasModalBackground() || modalContains(modalTouchX, modalTouchY))) {
++    RenderLock lock(*this);
++    dictionaryFontUnavailable_ = false;
++    dictionaryFontRetryAfterShare_ = false;
++    dictionaryFontReloadAttempted_ = false;
++    requestUpdate();
++    return;
++  }
+   if (hasModalBackground() && mappedInput.hasTouch() && !controller.requiresBackgroundRedrawAfterOverlay() &&
+       mappedInput.wasScreenTapped(modalTouchX, modalTouchY) && !modalContains(modalTouchX, modalTouchY)) {
+     DictUtils::cancelAndFinish(*this);
+@@ -1549,6 +1634,13 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
+     prevHighlightIdx_ = -1;
+     return;
+   }
++  if (dictionaryFontUnavailable_) { renderDictionaryFontError(); return; }
++  if (visibleArabicFontMissing()) {
++    if (reloadRequestedDictionaryFont()) { requestUpdate(); return; }
++    dictionaryFontUnavailable_ = true;
++    renderDictionaryFontError();
++    return;
++  }
+   const bool inlineFailureFeedback = hasModalBackground() && controller.hasFailureFeedback();
+   if (!inlineFailureFeedback && controller.render()) {
+     // Controller drew an overlay; framebuffer state is unknown.
+@@ -1631,12 +1723,17 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
+   // reader background above may have replaced that cache, so scan the visible
+   // title and definition page before drawing them. The .dict reader was closed
+   // by loadPage(), keeping font and dictionary SD access serialized.
++  // Keep glyph owners alive until the word-selection overlay has also drawn.
++  std::optional<FontCacheManager::PrewarmScope> definitionRenderScope;
+   bool definitionTextRendered = false;
+-  if (renderer.isSdCardFont(bodyFontId)) {
++  bool prepareDefinitionFont = renderer.isSdCardFont(bodyFontId);
++#if CROSSINK_SCALABLE_FONTS
++  if (auto* cache = renderer.getFontCacheManager()) prepareDefinitionFont |= cache->isScalableFont(bodyFontId);
++#endif
++  if (prepareDefinitionFont) {
+     if (auto* fcm = renderer.getFontCacheManager()) {
+       // Keep this alive through the word-select overlay below. Its destructor
+       // clears SD glyph bitmaps, and that overlay redraws the selected word.
+-      std::optional<FontCacheManager::PrewarmScope> definitionRenderScope;
+       const auto prewarmAndRender = [&]() {
+         definitionRenderScope.emplace(*fcm, FontCacheManager::PreparationPolicy::DictionaryLean);
+         renderTitle();
+@@ -1659,7 +1756,10 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
+         renderer.releaseSdCardFontForLowMemory(bodyFontId, /*preserveAdvanceTable=*/true);
+         definitionTextRendered = prewarmAndRender();
+         if (!definitionTextRendered) {
+-          useBuiltInDefinitionFontFallback();
++          definitionRenderScope.reset();
++          if (dictionaryFontFamilyName_[0]) {
++            if (!reloadRequestedDictionaryFont()) dictionaryFontUnavailable_ = true;
++          } else useBuiltInDefinitionFontFallback();
+           requestUpdate();
+           return;
+         }
+diff --git a/src/activities/reader/DictionaryDefinitionActivity.h b/src/activities/reader/DictionaryDefinitionActivity.h
+index d49a988446a1ef1ef82b7dc2ef29622a538d1cef..adb2e12e481b96e04957014ea96d32e99d8fba16 100644
+--- a/src/activities/reader/DictionaryDefinitionActivity.h
++++ b/src/activities/reader/DictionaryDefinitionActivity.h
+@@ -4,7 +4,9 @@
+ #include <freertos/task.h>
+ 
+ #include <array>
++#include <atomic>
+ #include <cstdint>
++#include <cstdio>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -54,13 +56,13 @@ class DictionaryDefinitionActivity final : public Activity {
+         historyStatus(historyStatus),
+         backgroundContext_(backgroundContext),
+         backgroundRender_(backgroundRender),
+-        dictionaryFontFamilyName_(dictionaryFontFamilyName),
+         dictionaryFontPointSize_(dictionaryFontPointSize),
+         skipInitialModalBackgroundRedraw_(modalBackgroundAlreadyPrepared),
+         hasClippingRequest_(clippingRequest != nullptr),
+         clippingRequest_(clippingRequest ? *clippingRequest : DictionaryClippingRequest{}),
+         hasSharedHighlightSnapshotStorage_(sharedHighlightSnapshotStorage != nullptr),
+-        controller(renderer, mappedInput, *this, cachePath) {
++        controller(renderer, mappedInput, *this, this->cachePath) {
++    if (dictionaryFontFamilyName) std::snprintf(dictionaryFontFamilyName_, sizeof(dictionaryFontFamilyName_), "%s", dictionaryFontFamilyName);
+     navigator.setHighlightSnapshotStorage(sharedHighlightSnapshotStorage);
+     controller.setLookupToastEnabled(!backgroundRender);
+   }
+@@ -93,8 +95,14 @@ class DictionaryDefinitionActivity final : public Activity {
+   // framebuffer while dictionary parsing is active.
+   void* backgroundContext_ = nullptr;
+   BackgroundRenderFn backgroundRender_ = nullptr;
+-  // Non-owning pointer to EpubReaderActivity's fixed per-book settings.
+-  const char* dictionaryFontFamilyName_ = nullptr;
++  // Own the requested family independently of temporary settings/callers.
++  char dictionaryFontFamilyName_[64]{};
++  bool dictionaryFontReloadAttempted_ = false;
++  std::atomic<bool> dictionaryFontUnavailable_{false};
++  std::atomic<bool> dictionaryFontRetryAfterShare_{false};
++  bool visibleArabicFontMissing() const;
++  bool reloadRequestedDictionaryFont();
++  void renderDictionaryFontError();
+   // Zero keeps the dictionary at the reader's active physical point size.
+   uint8_t dictionaryFontPointSize_ = 0;
+   bool skipInitialModalBackgroundRedraw_ = false;
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 614abd7dd9d2ebb7dd3070b14aaffd5e4dd4d5f2..9b4be6b971623110e98c6e527b0ff59ddad70fba 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -306,8 +306,8 @@ SectionBuildProfile buildProfileForRenderMode(const EpubRenderMode renderMode) {
+                              false};
+ }
+ 
+-bool shouldAttemptSafeModeFallback() {
+-  return SETTINGS.embeddedStyle != 0 || SETTINGS.focusReadingEnabled != 0 || SETTINGS.guideReadingEnabled != 0;
++bool shouldAttemptSafeModeFallback(const Epub& epub) {
++  return epub.getCssParser() != nullptr || SETTINGS.focusReadingEnabled != 0 || SETTINGS.guideReadingEnabled != 0;
+ }
+ 
+ SectionBuildProfile safeModeBuildProfile() {
+@@ -369,6 +369,7 @@ ReaderRenderSpec readerRenderSpecForProfile(const int fontId, const uint16_t vie
+ #if CROSSINK_SCALABLE_FONTS
+   if (spec.publisherFonts != PublisherFonts::Off) spec.publisherFontSignature = bookFontSystem.signature();
+ #endif
++  spec.skipStylesheet = profile.safeMode;
+   spec.focusReadingEnabled = profile.focusReadingEnabled;
+   spec.guideReadingEnabled = profile.guideReadingEnabled;
+   return spec;
+@@ -1051,10 +1052,10 @@ void drawPublisherPageMarkers(const GfxRenderer& renderer, const Page& page, con
+   }
+ }
+ 
+-uint8_t effectiveReaderLeftMargin() {
++int effectiveReaderLeftMargin() {
+   return SETTINGS.publisherPageNumbers
+-             ? std::max<uint8_t>(SETTINGS.screenMarginHorizontal, PUBLISHER_PAGE_NUMBER_LEFT_MARGIN_MIN)
+-             : SETTINGS.screenMarginHorizontal;
++             ? std::max(SETTINGS.marginHorizontal(), static_cast<int>(PUBLISHER_PAGE_NUMBER_LEFT_MARGIN_MIN))
++             : SETTINGS.marginHorizontal();
+ }
+ 
+ struct ReaderViewportLayout {
+@@ -1081,21 +1082,21 @@ ReaderViewportLayout computeReaderViewportLayout(GfxRenderer& renderer, const bo
+   ReaderViewportLayout layout{};
+   renderer.getOrientedViewableTRBL(&layout.marginTop, &layout.marginRight, &layout.marginBottom, &layout.marginLeft);
+   layout.marginLeft += effectiveReaderLeftMargin();
+-  layout.marginRight += SETTINGS.screenMarginHorizontal;
++  layout.marginRight += SETTINGS.marginHorizontal();
+ 
+   const int topStatusBarReservedHeight = ReaderUtils::getTopStatusBarReservedHeight(renderer);
+   if (topStatusBarReservedHeight > 0) {
+-    layout.marginTop += std::max(static_cast<int>(SETTINGS.screenMarginVertical),
++    layout.marginTop += std::max(SETTINGS.marginVertical(),
+                                  topStatusBarReservedHeight + ReaderUtils::TOP_STATUS_BAR_TEXT_PADDING);
+   } else {
+-    layout.marginTop += SETTINGS.screenMarginVertical;
++    layout.marginTop += SETTINGS.marginVertical();
+   }
+ 
+ #if CROSSINK_APP_CAP_TOUCH
+   if (showFootnoteHeader) {
+     const Rect header = TouchHeaderBackButton::compactHeaderRect(renderer);
+     layout.marginTop =
+-        std::max(layout.marginTop, header.y + header.height + static_cast<int>(SETTINGS.screenMarginVertical));
++        std::max(layout.marginTop, header.y + header.height + SETTINGS.marginVertical());
+   }
+ #else
+   if (showFootnoteHeader) {
+@@ -1110,6 +1111,11 @@ ReaderViewportLayout computeReaderViewportLayout(GfxRenderer& renderer, const bo
+ 
+   layout.marginBottom += ReaderUtils::getReaderFooterReservedHeight(renderer, automaticPageTurnActive);
+ 
++  // Negative margins may eat into the panel's viewable inset but never past the screen edge.
++  layout.marginLeft = std::max(0, layout.marginLeft);
++  layout.marginRight = std::max(0, layout.marginRight);
++  layout.marginTop = std::max(0, layout.marginTop);
++
+   layout.viewportWidth = renderer.getScreenWidth() - layout.marginLeft - layout.marginRight;
+   layout.viewportHeight = renderer.getScreenHeight() - layout.marginTop - layout.marginBottom;
+   return layout;
+@@ -1245,6 +1251,7 @@ void captureReaderSettings(EpubReaderActivity::ReaderSettingsSnapshot& out) {
+   out.twoToneTextAA = SETTINGS.twoToneTextAA;
+   out.textDarkness = SETTINGS.textDarkness;
+   out.ruledLines = SETTINGS.ruledLines;
++  out.textWeight = SETTINGS.textWeight;
+   out.imageRendering = SETTINGS.imageRendering;
+   out.imageGrayscale = SETTINGS.imageGrayscale;
+   out.extraParagraphSpacing = SETTINGS.extraParagraphSpacing;
+@@ -1275,10 +1282,8 @@ void applyReaderSettings(const EpubReaderActivity::ReaderSettingsSnapshot& in) {
+   SETTINGS.wordSpacing = std::min<uint8_t>(in.wordSpacing, CrossPointSettings::MAX_WORD_SPACING);
+   SETTINGS.characterSpacing = std::min<uint8_t>(in.characterSpacing, CrossPointSettings::MAX_CHARACTER_SPACING);
+   SETTINGS.orientation = in.orientation < CrossPointSettings::ORIENTATION_COUNT ? in.orientation : SETTINGS.orientation;
+-  SETTINGS.screenMarginVertical = std::clamp<uint8_t>(in.screenMarginVertical, CrossPointSettings::MIN_SCREEN_MARGIN,
+-                                                      CrossPointSettings::MAX_SCREEN_MARGIN);
+-  SETTINGS.screenMarginHorizontal = std::clamp<uint8_t>(
+-      in.screenMarginHorizontal, CrossPointSettings::MIN_SCREEN_MARGIN, CrossPointSettings::MAX_SCREEN_MARGIN);
++  SETTINGS.screenMarginVertical = CrossPointSettings::sanitizeMargin(in.screenMarginVertical);
++  SETTINGS.screenMarginHorizontal = CrossPointSettings::sanitizeMargin(in.screenMarginHorizontal);
+   SETTINGS.publisherPageNumbers = in.publisherPageNumbers ? 1 : 0;
+   SETTINGS.paragraphAlignment = in.paragraphAlignment < CrossPointSettings::PARAGRAPH_ALIGNMENT_COUNT
+                                     ? in.paragraphAlignment
+@@ -1290,6 +1295,7 @@ void applyReaderSettings(const EpubReaderActivity::ReaderSettingsSnapshot& in) {
+   SETTINGS.twoToneTextAA = in.twoToneTextAA != 0;
+   SETTINGS.textDarkness = in.textDarkness <= 2 ? in.textDarkness : 0;
+   SETTINGS.ruledLines = in.ruledLines <= 3 ? in.ruledLines : 0;
++  SETTINGS.textWeight = in.textWeight < CrossPointSettings::TEXT_WEIGHT_COUNT ? in.textWeight : CrossPointSettings::WEIGHT_NORMAL;
+   SETTINGS.imageRendering =
+       in.imageRendering < CrossPointSettings::IMAGE_RENDERING_COUNT ? in.imageRendering : SETTINGS.imageRendering;
+   SETTINGS.imageGrayscale = in.imageGrayscale ? 1 : 0;
+@@ -1354,6 +1360,8 @@ uint32_t changedReaderSettingsMask(const ReaderSettingsSnapshot& current, const
+     if (current.*field != global.*field) mask |= readerSettingBit(i);
+   }
+   if (std::strcmp(current.sdFontFamilyName, global.sdFontFamilyName) != 0) mask |= SD_FONT_FAMILY_OVERRIDE;
++  if (current.textWeight != global.textWeight) mask |= TEXT_WEIGHT_OVERRIDE;
++  if (current.invertImagesDark != global.invertImagesDark) mask |= INVERT_IMAGES_OVERRIDE;
+   return mask;
+ }
+ 
+@@ -1368,6 +1376,8 @@ void applyReaderSettingsOverrides(ReaderSettingsSnapshot& target, const ReaderSe
+   if (mask & SD_FONT_FAMILY_OVERRIDE) {
+     std::memcpy(target.sdFontFamilyName, book.sdFontFamilyName, sizeof(target.sdFontFamilyName));
+   }
++  if (mask & TEXT_WEIGHT_OVERRIDE) target.textWeight = book.textWeight;
++  if (mask & INVERT_IMAGES_OVERRIDE) target.invertImagesDark = book.invertImagesDark;
+ }
+ 
+ using BookReaderSettingsData = EpubReaderActivity::BookReaderSettingsData;
+@@ -1412,7 +1422,7 @@ bool readReaderSettingsSnapshot(FsFile& file, EpubReaderActivity::ReaderSettings
+ 
+ bool writeReaderSettingsSnapshot(FsFile& file, const EpubReaderActivity::ReaderSettingsSnapshot& in) {
+   return writeU8(file, in.fontFamily) && writeU8(file, in.readerFontPointSize) && writeU8(file, in.lineHeightPercent) &&
+-         writeU8(file, std::min<uint8_t>(in.wordSpacing, CrossPointSettings::MAX_WORD_SPACING)) &&
++         writeU8(file, CrossPointSettings::sanitizeWordSpacing(in.wordSpacing)) &&
+          writeU8(file, in.orientation) && writeU8(file, in.screenMarginVertical) &&
+          writeU8(file, in.screenMarginHorizontal) && writeU8(file, in.publisherPageNumbers) &&
+          writeU8(file, in.paragraphAlignment) && writeU8(file, in.embeddedStyle) &&
+@@ -1489,6 +1499,10 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
+   // Version 2 books inherit the current global indexing method instead of
+   // silently changing modes when their older custom settings are loaded.
+   snapshot.indexingMethod = data.readerSettings.indexingMethod;
++  // Text weight is a trailing byte added after this format shipped: files written
++  // before it simply end early and the book keeps the global weight.
++  snapshot.textWeight = data.readerSettings.textWeight;
++  snapshot.invertImagesDark = data.readerSettings.invertImagesDark;
+   bool ok = readU8(file, flags) && readU16(file, seconds);
+   if (ok) {
+     ok = readU8(file, renderMode);
+@@ -1545,6 +1559,15 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
+   if (ok && version >= READER_SETTINGS_FILE_VERSION) {
+     ok = readU8(file, wordHoldAction);
+   }
++  if (ok) {
++    // Font weight is a trailing byte added after this format shipped: older files
++    // simply end early and the book keeps the global weight.
++    uint8_t storedTextWeight = 0;
++    if (readU8(file, storedTextWeight)) snapshot.textWeight = storedTextWeight;
++    // Invert Images in Dark Mode is one more trailing byte; files without it keep the global value.
++    uint8_t storedInvertImages = 0;
++    if (readU8(file, storedInvertImages)) snapshot.invertImagesDark = storedInvertImages ? 1 : 0;
++  }
+   file.close();
+   if (!ok) {
+     LOG_ERR("ERS", "Reader settings file is truncated, using defaults");
+@@ -7083,7 +7106,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+         }
+       }
+       const SectionFallbackResult fallbackResult = runSectionBuildFallbacks(
+-          selectedRenderMode, shouldAttemptSafeModeFallback(), buildWithFallback, beforeFallbackRetry, &initialAttempt);
++          selectedRenderMode, shouldAttemptSafeModeFallback(*epub), buildWithFallback, beforeFallbackRetry, &initialAttempt);
+       fallbackBuildSucceeded = fallbackResult.succeeded;
+       layoutAbortedForLowMemory = fallbackResult.lastAttemptLowMemory;
+ 
+@@ -8122,6 +8145,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+     ruling.drawPage(renderer, *page, fontId, orientedMarginTop);
+   };
+   const auto composePageBuffer = [&]() {
++    const GfxRenderer::TextWeightScope weightScope(renderer, SETTINGS.textWeightOffset());
+     drawTextAndRules();
+     if (deferImageLoading) {
+       page->renderImagesWithPlaceholders(renderer, fontId, orientedMarginLeft, orientedMarginTop, foregroundBlack,
+@@ -8135,6 +8159,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+ 
+   bool imageReplayOk = true;
+   const auto composeGrayscaleBuffer = [&]() {
++    const GfxRenderer::TextWeightScope weightScope(renderer, SETTINGS.textWeightOffset());
+     if (needsTextGrayscale) {
+       page->renderText(renderer, fontId, orientedMarginLeft, orientedMarginTop, foregroundBlack);
+     }
+@@ -9023,10 +9048,10 @@ bool EpubReaderActivity::drawCurrentPageToBuffer(const std::string& filePath, Gf
+                                 ? normalizeRenderModeRaw(readerSettings.renderMode)
+                                 : static_cast<uint8_t>(EpubRenderMode::CrossInkDefault);
+ 
+-  // Load CSS when embeddedStyle is enabled, as createSectionFile may need it to rebuild the cache.
++  // Chapter reflow can use stylesheet emphasis even with publisher layout disabled.
+   {
+     GfxRenderer::FrameBufferLoan loan(renderer);
+-    if (!epub->load(true, SETTINGS.embeddedStyle == 0, Epub::XLocationLoadMode::Skip)) {
++    if (!epub->load(true, readerSettings.hasSafeModeOverride, Epub::XLocationLoadMode::Skip)) {
+       LOG_DBG("SLP", "EPUB: failed to load %s", filePath.c_str());
+       return false;
+     }
+@@ -9103,7 +9128,7 @@ bool EpubReaderActivity::drawCurrentPageToBuffer(const std::string& filePath, Gf
+         releaseReaderSdFontCachesForLowMemory(renderer, "SLP", "sleep-page fallback rebuild");
+       }
+     };
+-    const SectionFallbackResult result = runSectionBuildFallbacks(selectedRenderMode, shouldAttemptSafeModeFallback(),
++    const SectionFallbackResult result = runSectionBuildFallbacks(selectedRenderMode, shouldAttemptSafeModeFallback(*epub),
+                                                                   buildWithFallback, beforeFallbackRetry);
+     safeModeBuildSucceeded = result.usedSafeMode;
+     return result.succeeded;
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index 6fcf2516d82e29865b829b4f0bc37c4ba7dda6c1..e800f400eac6ecec21c21951114934ef03cd3746 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -87,6 +87,7 @@ class EpubReaderActivity final : public Activity {
+     uint8_t textDarkness = 0;
+     uint8_t ruledLines = 0;
+     uint8_t twoToneTextAA = 0;
++    uint8_t textWeight = CrossPointSettings::WEIGHT_NORMAL;
+     uint8_t imageRendering = 0;
+     uint8_t imageGrayscale = 1;
+     uint8_t extraParagraphSpacing = 1;
+diff --git a/src/activities/reader/EpubReaderDrawerActivity.cpp b/src/activities/reader/EpubReaderDrawerActivity.cpp
+index 2656a3fa7d751d053c0f048a60fefd0acb6bbc26..3bc123460da3ba61b756361445ea00ab68aea597 100644
+--- a/src/activities/reader/EpubReaderDrawerActivity.cpp
++++ b/src/activities/reader/EpubReaderDrawerActivity.cpp
+@@ -423,6 +423,17 @@ uint8_t percentToByte(const int16_t permille, const uint8_t minimum, const uint8
+   return static_cast<uint8_t>(minimum + (static_cast<int>(permille) * range + 500) / 1000);
+ }
+ 
++uint8_t percentToSignedByte(const int16_t permille, const int minimum, const int maximum) {
++  const int range = maximum - minimum;
++  return CrossPointSettings::encodeSignedSetting(minimum + (static_cast<int>(permille) * range + 500) / 1000, minimum,
++                                                 maximum);
++}
++
++int16_t signedByteToPermille(const int value, const int minimum, const int maximum) {
++  if (maximum <= minimum) return 0;
++  return static_cast<int16_t>(((value - minimum) * 1000) / (maximum - minimum));
++}
++
+ int16_t byteToPermille(const uint8_t value, const uint8_t minimum, const uint8_t maximum) {
+   if (maximum <= minimum) return 0;
+   return static_cast<int16_t>((static_cast<int>(value - minimum) * 1000) / (maximum - minimum));
+@@ -714,6 +725,8 @@ ReaderSettingsDraft EpubReaderDrawerActivity::captureSettings() {
+   value.twoToneTextAA = SETTINGS.twoToneTextAA;
+   value.textDarkness = SETTINGS.textDarkness;
+   value.ruledLines = SETTINGS.ruledLines;
++  value.textWeight = SETTINGS.textWeight;
++  value.invertImagesDark = SETTINGS.invertImagesDark;
+   value.focusReadingEnabled = SETTINGS.focusReadingEnabled;
+   value.guideReadingEnabled = SETTINGS.guideReadingEnabled;
+   value.hyphenationEnabled = SETTINGS.hyphenationEnabled;
+@@ -745,6 +758,8 @@ void EpubReaderDrawerActivity::applySettings(const ReaderSettingsDraft& value) {
+   SETTINGS.twoToneTextAA = value.twoToneTextAA;
+   SETTINGS.textDarkness = value.textDarkness;
+   SETTINGS.ruledLines = value.ruledLines;
++  SETTINGS.textWeight = value.textWeight;
++  SETTINGS.invertImagesDark = value.invertImagesDark;
+   SETTINGS.focusReadingEnabled = value.focusReadingEnabled;
+   SETTINGS.guideReadingEnabled = value.guideReadingEnabled;
+   SETTINGS.hyphenationEnabled = value.hyphenationEnabled;
+@@ -841,9 +856,8 @@ void EpubReaderDrawerActivity::onSliderEvent(const fui::ActionEvent& event, void
+     }
+   } else if (self->state.pane == ReaderDrawerPane::Margins) {
+     auto& target = second ? self->draft.screenMarginHorizontal : self->draft.screenMarginVertical;
+-    target = tapValue(
+-        percentToByte(event.dragPermille, CrossPointSettings::MIN_SCREEN_MARGIN, CrossPointSettings::MAX_SCREEN_MARGIN),
+-        CrossPointSettings::MIN_SCREEN_MARGIN, CrossPointSettings::MAX_SCREEN_MARGIN);
++    target = percentToSignedByte(event.dragPermille, CrossPointSettings::MARGIN_LOWEST,
++                                 CrossPointSettings::MARGIN_HIGHEST);
+   } else if (self->state.pane == ReaderDrawerPane::AutoPageTurn) {
+     self->autoPageTurnIntervalSeconds = static_cast<uint16_t>(tapValue(
+         percentToByte(event.dragPermille, READER_AUTO_PAGE_TURN_MIN_SECONDS, READER_AUTO_PAGE_TURN_MAX_SECONDS),
+@@ -875,9 +889,9 @@ void EpubReaderDrawerActivity::onStepEvent(const fui::ActionEvent& event, void*
+     if (self->state.pane == ReaderDrawerPane::Spacing) {
+       self->draft.wordSpacing = WordSpacing::fromLevel(WordSpacing::level(self->draft.wordSpacing) + event.value);
+     } else if (self->state.pane == ReaderDrawerPane::Margins) {
+-      self->draft.screenMarginHorizontal =
+-          std::clamp<int>(self->draft.screenMarginHorizontal + event.value, CrossPointSettings::MIN_SCREEN_MARGIN,
+-                          CrossPointSettings::MAX_SCREEN_MARGIN);
++      self->draft.screenMarginHorizontal = CrossPointSettings::encodeSignedSetting(
++          CrossPointSettings::marginOf(self->draft.screenMarginHorizontal) + event.value,
++          CrossPointSettings::MARGIN_LOWEST, CrossPointSettings::MARGIN_HIGHEST);
+     }
+   } else {
+     self->adjustActiveSlider(event.value);
+@@ -1249,7 +1263,7 @@ void EpubReaderDrawerActivity::buildSpacingPane(UiApp::ScreenType& screen) {
+   line.sliderAction = ACTION_SLIDER;
+   line.decrement = ACTION_STEP;
+   line.increment = ACTION_STEP;
+-  configureReaderSliderScale(line, "70%", "200%");
++  configureReaderSliderScale(line, "30%", "200%");
+   ReaderSliderRowProps word;
+   word.label = tr(STR_WORD_SPACING);
+   word.value = wordSpacingValue(draft.wordSpacing);
+@@ -1275,23 +1289,25 @@ void EpubReaderDrawerActivity::buildMarginsPane(UiApp::ScreenType& screen) {
+   buildPaneHeader(screen);
+   char verticalValue[16];
+   char horizontalValue[16];
+-  std::snprintf(verticalValue, sizeof(verticalValue), "%u", draft.screenMarginVertical);
+-  std::snprintf(horizontalValue, sizeof(horizontalValue), "%u", draft.screenMarginHorizontal);
++  std::snprintf(verticalValue, sizeof(verticalValue), "%d", CrossPointSettings::marginOf(draft.screenMarginVertical));
++  std::snprintf(horizontalValue, sizeof(horizontalValue), "%d",
++                CrossPointSettings::marginOf(draft.screenMarginHorizontal));
+   ReaderSliderRowProps vertical;
+   vertical.label = tr(STR_TOP_BOTTOM);
+   vertical.value = verticalValue;
+-  vertical.sliderValue = byteToPermille(draft.screenMarginVertical, CrossPointSettings::MIN_SCREEN_MARGIN,
+-                                        CrossPointSettings::MAX_SCREEN_MARGIN);
++  vertical.sliderValue = signedByteToPermille(CrossPointSettings::marginOf(draft.screenMarginVertical),
++                                              CrossPointSettings::MARGIN_LOWEST, CrossPointSettings::MARGIN_HIGHEST);
+   vertical.max = 1000;
+   vertical.sliderAction = ACTION_SLIDER;
+   vertical.decrement = ACTION_STEP;
+   vertical.increment = ACTION_STEP;
+-  configureReaderSliderScale(vertical, "5", "150");
++  configureReaderSliderScale(vertical, "-30", "127");
+   ReaderSliderRowProps horizontal;
+   horizontal.label = tr(STR_LEFT_RIGHT);
+   horizontal.value = horizontalValue;
+-  horizontal.sliderValue = byteToPermille(draft.screenMarginHorizontal, CrossPointSettings::MIN_SCREEN_MARGIN,
+-                                          CrossPointSettings::MAX_SCREEN_MARGIN);
++  horizontal.sliderValue =
++      signedByteToPermille(CrossPointSettings::marginOf(draft.screenMarginHorizontal),
++                           CrossPointSettings::MARGIN_LOWEST, CrossPointSettings::MARGIN_HIGHEST);
+   horizontal.max = 1000;
+   horizontal.sliderAction = ACTION_SLIDER + 3;
+   horizontal.decrement = ACTION_STEP + 3;
+@@ -1664,7 +1680,7 @@ void EpubReaderDrawerActivity::openPane(const ReaderDrawerPane pane) {
+   }
+   paneRows.clear();
+   if (pane == ReaderDrawerPane::ReaderFont) {
+-    paneRows = {RowId::FontFamily, RowId::FontSize, RowId::CharacterSpacing};
++    paneRows = {RowId::FontFamily, RowId::FontSize, RowId::CharacterSpacing, RowId::TextWeight};
+     refreshTtfRenderingRow();
+   }
+   if (pane == ReaderDrawerPane::DictionaryFont) {
+@@ -1702,7 +1718,7 @@ void EpubReaderDrawerActivity::closePane() {
+   }
+   paneRows.clear();
+   if (state.pane == ReaderDrawerPane::ReaderFont) {
+-    paneRows = {RowId::FontFamily, RowId::FontSize, RowId::CharacterSpacing};
++    paneRows = {RowId::FontFamily, RowId::FontSize, RowId::CharacterSpacing, RowId::TextWeight};
+     refreshTtfRenderingRow();
+   }
+   if (state.pane == ReaderDrawerPane::DictionaryFont) {
+@@ -1749,7 +1765,7 @@ void EpubReaderDrawerActivity::activateListIndex(const int index) {
+     if (index < 0 || index >= static_cast<int>(fontSettingIndexes.size())) return;
+     if (state.pendingFontIndex == index) {
+       state.pane = ReaderDrawerPane::ReaderFont;
+-      paneRows = {RowId::FontFamily, RowId::FontSize, RowId::CharacterSpacing};
++      paneRows = {RowId::FontFamily, RowId::FontSize, RowId::CharacterSpacing, RowId::TextWeight};
+       refreshTtfRenderingRow();
+       state.pendingFontIndex = -1;
+       state.selectedIndex = 0;
+@@ -1836,6 +1852,7 @@ void EpubReaderDrawerActivity::activateRow(const RowId row) {
+     case RowId::PublisherFonts:
+     case RowId::RenderMode:
+     case RowId::BookWordHoldAction:
++    case RowId::TextWeight:
+       showEnumOptions(row);
+       return;
+     case RowId::IndexingMethod:
+@@ -2093,6 +2110,13 @@ void EpubReaderDrawerActivity::showEnumOptions(const RowId row) {
+       labels = {tr(STR_OFF), tr(STR_PUBLISHER_FONTS_ACCENTS), tr(STR_PUBLISHER_FONTS_ALL)};
+       raw = {0, 1, 2};
+       currentRaw = draft.publisherFonts;
++      break;
++        case RowId::TextWeight:
++      title = StrId::STR_TEXT_WEIGHT;
++      labels = {tr(STR_WEIGHT_LIGHTEST), tr(STR_WEIGHT_LIGHTER), tr(STR_WEIGHT_NORMAL), tr(STR_WEIGHT_BOLDER),
++                tr(STR_WEIGHT_BOLDEST)};
++      raw = {0, 1, 2, 3, 4};
++      currentRaw = draft.textWeight;
+       break;
+     case RowId::Images:
+       title = StrId::STR_IMAGES;
+@@ -2234,6 +2258,12 @@ void EpubReaderDrawerActivity::selectEnumOption(const int index) {
+       draft.publisherFonts = value;
+       markSettingChanged(ReaderSettingsChangeMask::Relayout);
+       break;
++    case RowId::TextWeight:
++      draft.textWeight = value;
++      enumOptionSelectedIndex = static_cast<int16_t>(index);
++      previewedEnumOptionIndex = -1;
++      markSettingChanged(ReaderSettingsChangeMask::Preview | ReaderSettingsChangeMask::NonLayout);
++      break;
+     case RowId::Images:
+       ImageDisplayMode::apply(value, draft.imageRendering, draft.imageGrayscale);
+       markSettingChanged(ReaderSettingsChangeMask::NonLayout);
+@@ -2527,9 +2557,9 @@ void EpubReaderDrawerActivity::adjustActiveSlider(const int delta) {
+         std::clamp<int>(draft.lineHeightPercent + delta, CrossPointSettings::MIN_LINE_HEIGHT_PERCENT,
+                         CrossPointSettings::MAX_LINE_HEIGHT_PERCENT)));
+   } else if (state.pane == ReaderDrawerPane::Margins) {
+-    draft.screenMarginVertical =
+-        std::clamp<int>(draft.screenMarginVertical + delta, CrossPointSettings::MIN_SCREEN_MARGIN,
+-                        CrossPointSettings::MAX_SCREEN_MARGIN);
++    draft.screenMarginVertical = CrossPointSettings::encodeSignedSetting(
++        CrossPointSettings::marginOf(draft.screenMarginVertical) + delta, CrossPointSettings::MARGIN_LOWEST,
++        CrossPointSettings::MARGIN_HIGHEST);
+   } else if (state.pane == ReaderDrawerPane::AutoPageTurn) {
+     autoPageTurnIntervalSeconds = static_cast<uint16_t>(std::clamp<int>(
+         autoPageTurnIntervalSeconds + delta, READER_AUTO_PAGE_TURN_MIN_SECONDS, READER_AUTO_PAGE_TURN_MAX_SECONDS));
+@@ -2556,8 +2586,9 @@ void EpubReaderDrawerActivity::adjustButtonSlider(const int delta) {
+     }
+   } else if (state.pane == ReaderDrawerPane::Margins) {
+     uint8_t& target = buttonSliderState.focus == 0 ? draft.screenMarginVertical : draft.screenMarginHorizontal;
+-    const uint8_t value = static_cast<uint8_t>(
+-        std::clamp<int>(target + delta, CrossPointSettings::MIN_SCREEN_MARGIN, CrossPointSettings::MAX_SCREEN_MARGIN));
++    const uint8_t value = CrossPointSettings::encodeSignedSetting(
++        CrossPointSettings::marginOf(target) + delta, CrossPointSettings::MARGIN_LOWEST,
++        CrossPointSettings::MARGIN_HIGHEST);
+     changed = value != target;
+     target = value;
+   } else if (state.pane == ReaderDrawerPane::AutoPageTurn) {
+@@ -2731,9 +2762,9 @@ void EpubReaderDrawerActivity::renderSamplePreviewText(const ReaderSettingsDraft
+   const int textHeight = std::max(0, area.height - labelHeight - metrics.previewPadding);
+   // The sample is a short page: show top AND bottom margins proportionally
+   // to its height, while horizontal margins and font sizes remain actual pixels.
+-  const int marginY =
+-      settings.screenMarginVertical * textHeight / std::max(1, static_cast<int>(renderer.getScreenHeight()));
+-  const int marginX = settings.screenMarginHorizontal;
++  const int marginY = std::max(0, CrossPointSettings::marginOf(settings.screenMarginVertical)) * textHeight /
++                      std::max(1, static_cast<int>(renderer.getScreenHeight()));
++  const int marginX = std::max(0, CrossPointSettings::marginOf(settings.screenMarginHorizontal));
+   const int top = area.y + metrics.previewPadding + marginY;
+   const int width = std::max(1, area.width - marginX * 2);
+   renderer.beginTextClip(area.x + marginX, top, width, std::max(0, textHeight - marginY * 2));
+@@ -3216,6 +3247,8 @@ const char* EpubReaderDrawerActivity::rowLabel(const RowId row) const {
+       return tr(STR_TWO_TONE_TEXT_AA);
+     case RowId::TextAa:
+       return tr(STR_TEXT_AA);
++    case RowId::TextWeight:
++      return tr(STR_TEXT_WEIGHT);
+     case RowId::Focus:
+       return tr(STR_FOCUS_READING);
+     case RowId::GuideDots:
+diff --git a/src/activities/reader/EpubReaderMenuModel.h b/src/activities/reader/EpubReaderMenuModel.h
+index d33a70b316c79427798eb14742bb0f9eca9d301c..6ca043e95544a498aa5ca58b65b84aafbdbe7c17 100644
+--- a/src/activities/reader/EpubReaderMenuModel.h
++++ b/src/activities/reader/EpubReaderMenuModel.h
+@@ -157,6 +157,7 @@ enum class ReaderDrawerCatalogItem : uint8_t {
+   NearbyPositionSync,
+   SendNearbyBook,
+   BookWordHoldAction,
++  TextWeight,
+ };
+ 
+ struct ReaderDrawerAvailability {
+@@ -359,6 +360,8 @@ struct ReaderSettingsDraft {
+   uint8_t twoToneTextAA = 0;
+   uint8_t textDarkness = 0;
+   uint8_t ruledLines = 0;
++  uint8_t textWeight = 0;
++  uint8_t invertImagesDark = 0;
+   uint8_t focusReadingEnabled = 0;
+   uint8_t guideReadingEnabled = 0;
+   uint8_t hyphenationEnabled = 0;
+diff --git a/src/activities/reader/ReaderActivity.cpp b/src/activities/reader/ReaderActivity.cpp
+index 335b0dbd2b26b143b540a30b91d315c758eecc6a..16d035116ca311fd5fe1d09a5e068e289165a608 100644
+--- a/src/activities/reader/ReaderActivity.cpp
++++ b/src/activities/reader/ReaderActivity.cpp
+@@ -71,7 +71,7 @@ ReaderActivity::EpubOpenResult ReaderActivity::loadEpub(const std::string& path)
+   // panel keeps showing its last image, and the next activity redraws fully.
+   GfxRenderer::FrameBufferLoan loan(renderer);
+   const bool loaded = epub->load(
+-      true, result.readerSettings.hasSafeModeOverride || result.readerSettings.readerSettings.embeddedStyle == 0,
++      true, result.readerSettings.hasSafeModeOverride,
+       Epub::XLocationLoadMode::Immediate, true);
+   if (loaded) epub->ensureOptimizerImageIndex();
+   loan.end();
+diff --git a/src/activities/reader/ReaderUtils.h b/src/activities/reader/ReaderUtils.h
+index ab40b36a618a4b86fd5107f1ec143e1cfd9a36f6..b8eb6d649cf51e35582459540d6959c114b6611d 100644
+--- a/src/activities/reader/ReaderUtils.h
++++ b/src/activities/reader/ReaderUtils.h
+@@ -109,10 +109,10 @@ inline int getReaderFooterReservedHeight(const GfxRenderer& renderer, const bool
+     const int autoTurnBarHeight =
+         readerStatusBarTotalHeight(ReaderStatusBarPosition::Bottom, true, UITheme::getProgressBarHeight(),
+                                    UITheme::getReaderStatusBarTextHeight(renderer));
+-    return std::max(static_cast<int>(SETTINGS.screenMarginVertical),
++    return std::max(SETTINGS.marginVertical(),
+                     std::max(statusBarHeight, autoTurnBarHeight) + STATUS_BAR_TEXT_PADDING);
+   }
+-  return std::max(static_cast<int>(SETTINGS.screenMarginVertical),
++  return std::max(SETTINGS.marginVertical(),
+                   static_cast<int>(statusBarHeight + STATUS_BAR_TEXT_PADDING));
+ }
+ 
+diff --git a/src/activities/reader/TouchReaderPreviewModel.h b/src/activities/reader/TouchReaderPreviewModel.h
+index e996ff03ca5f2ad909069f071e44133340a348bc..ea065bc21b0c6a428e7a24777c597a64f4462e6b 100644
+--- a/src/activities/reader/TouchReaderPreviewModel.h
++++ b/src/activities/reader/TouchReaderPreviewModel.h
+@@ -621,7 +621,8 @@ class ReaderPreviewModel {
+     const int extra =
+         WordSpacing::extra(renderer.getSpaceAdvance(fontId, leftCodepoint, rightCodepoint, left.style), wordSpacing);
+     if (!guideReadingEnabled) {
+-      return renderer.getSpaceAdvance(fontId, leftCodepoint, rightCodepoint, left.style) + extra;
++      const int natural = renderer.getSpaceAdvance(fontId, leftCodepoint, rightCodepoint, left.style);
++      return natural + WordSpacing::extra(natural, wordSpacing);
+     }
+     return renderer.getSpaceAdvance(fontId, leftCodepoint, GUIDE_DOT_CODEPOINT, left.style) +
+            renderer.getTextAdvanceX(fontId, GUIDE_DOT_UTF8, EpdFontFamily::REGULAR, 0, characterSpacing) +
+diff --git a/src/activities/reader/TxtReaderActivity.cpp b/src/activities/reader/TxtReaderActivity.cpp
+index 905bae34dfca689d80f9b42c1f7d0a70ac1ccfa4..3caba9017263541001804650c7970a0edc85efa7 100644
+--- a/src/activities/reader/TxtReaderActivity.cpp
++++ b/src/activities/reader/TxtReaderActivity.cpp
+@@ -679,8 +679,8 @@ void TxtReaderActivity::initializeReader() {
+   // Store current settings for cache validation
+   cachedFontId = SETTINGS.getReaderFontId();
+   cachedCharacterSpacing = SETTINGS.characterSpacingLevel(SETTINGS.characterSpacing);
+-  cachedVerticalMargin = SETTINGS.screenMarginVertical;
+-  cachedHorizontalMargin = SETTINGS.screenMarginHorizontal;
++  cachedVerticalMargin = SETTINGS.marginVerticalNonNegative();
++  cachedHorizontalMargin = SETTINGS.marginHorizontalNonNegative();
+   cachedParagraphAlignment = SETTINGS.paragraphAlignment;
+   cachedTopStatusBarHeight = ReaderUtils::getTopStatusBarReservedHeight(renderer);
+   cachedFooterReservedHeight = ReaderUtils::getReaderFooterReservedHeight(renderer, false);
+@@ -1222,8 +1222,8 @@ bool TxtReaderActivity::drawCurrentPageToBuffer(const std::string& filePath, Gfx
+ 
+   // Compute layout values that match what initializeReader() produces
+   const int fontId = SETTINGS.getReaderFontId();
+-  const uint8_t verticalMargin = SETTINGS.screenMarginVertical;
+-  const uint8_t horizontalMargin = SETTINGS.screenMarginHorizontal;
++  const uint8_t verticalMargin = SETTINGS.marginVerticalNonNegative();
++  const uint8_t horizontalMargin = SETTINGS.marginHorizontalNonNegative();
+   const uint8_t paragraphAlignment = SETTINGS.paragraphAlignment;
+ 
+   int marginTop, marginRight, marginBottom, marginLeft;
+diff --git a/src/activities/settings/FontSelectionActivity.cpp b/src/activities/settings/FontSelectionActivity.cpp
+index 07d9216561110d019dc14427e849f3013262f2f7..a8aff1ac9eac3eb4cd005a69449756f343d77769 100644
+--- a/src/activities/settings/FontSelectionActivity.cpp
++++ b/src/activities/settings/FontSelectionActivity.cpp
+@@ -290,6 +290,7 @@ void FontSelectionActivity::handleSelection() {
+ }
+ 
+ void FontSelectionActivity::renderPreviewPane(int top, int height, int fontId, const char* fontName) const {
++  const GfxRenderer::TextWeightScope weightScope(renderer, SETTINGS.textWeightOffset());
+   const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+   const int left = std::max(metrics_.previewPadding, safe.x);
+   const int right = std::min(renderer.getScreenWidth() - metrics_.previewPadding, safe.x + safe.width);
+diff --git a/src/activities/settings/SettingsActivity.cpp b/src/activities/settings/SettingsActivity.cpp
+index 52f7613b31fdaf1d003ce598f2426fa3ee24d5ba..f5518c37cd8bcc51d3afb59d35151a38abab1162 100644
+--- a/src/activities/settings/SettingsActivity.cpp
++++ b/src/activities/settings/SettingsActivity.cpp
+@@ -660,8 +660,9 @@ void SettingsActivity::openScreenMarginPicker(const SettingInfo& setting) {
+   const SettingInfo selectedSetting = setting;
+   startActivityForResult(
+       std::make_unique<IntervalSelectionActivity>(
+-          renderer, mappedInput, "ScreenMarginInterval", selectedSetting.nameId, SETTINGS.*(selectedSetting.valuePtr),
+-          CrossPointSettings::MIN_SCREEN_MARGIN, CrossPointSettings::MAX_SCREEN_MARGIN,
++          renderer, mappedInput, "ScreenMarginInterval", selectedSetting.nameId,
++          CrossPointSettings::marginOf(SETTINGS.*(selectedSetting.valuePtr)), CrossPointSettings::MARGIN_LOWEST,
++          CrossPointSettings::MARGIN_HIGHEST,
+           CrossPointSettings::SCREEN_MARGIN_SMALL_STEP, CrossPointSettings::SCREEN_MARGIN_LARGE_STEP,
+           StrId::STR_NONE_OPT, /*readerActivity=*/false,
+           /*allowPowerAsConfirm=*/false, /*ignoreInitialConfirmRelease=*/false, /*showPercentValue=*/false,
+@@ -672,9 +673,8 @@ void SettingsActivity::openScreenMarginPicker(const SettingInfo& setting) {
+               : IntervalSelectionActivity::ReaderPreviewSetting::HorizontalMargin),
+       [this, selectedSetting](const ActivityResult& result) {
+         if (!result.isCancelled) {
+-          SETTINGS.*(selectedSetting.valuePtr) = static_cast<uint8_t>(std::clamp(
+-              std::get<IntervalResult>(result.data).value, static_cast<uint32_t>(CrossPointSettings::MIN_SCREEN_MARGIN),
+-              static_cast<uint32_t>(CrossPointSettings::MAX_SCREEN_MARGIN)));
++          SETTINGS.*(selectedSetting.valuePtr) = CrossPointSettings::sanitizeMargin(
++              static_cast<uint8_t>(static_cast<int32_t>(std::get<IntervalResult>(result.data).value)));
+           SETTINGS.saveToFile();
+         }
+         requestUpdate();
+diff --git a/src/activities/settings/SettingsActivity.h b/src/activities/settings/SettingsActivity.h
+index 6b1dfab80660692f2992eac6b84dbdf83f2f4f89..ec0b2d17d01adf6b3e1938a7357625f706759301 100644
+--- a/src/activities/settings/SettingsActivity.h
++++ b/src/activities/settings/SettingsActivity.h
+@@ -77,11 +77,12 @@ struct SettingInfo {
+   SettingAction action = SettingAction::None;
+ 
+   struct ValueRange {
+-    uint16_t min;
+-    uint16_t max;
+-    uint16_t step;
++    int32_t min;
++    int32_t max;
++    int32_t step;
+   };
+   ValueRange valueRange = {};
++  bool isSigned = false;  // valuePtr holds a signed (two's complement) byte, e.g. word spacing, margins
+ 
+   const char* key = nullptr;             // JSON API key (nullptr for ACTION types)
+   StrId category = StrId::STR_NONE_OPT;  // Category for web UI grouping
+@@ -125,6 +126,11 @@ struct SettingInfo {
+     return s;
+   }
+ 
++  SettingInfo& asSigned() {
++    isSigned = true;
++    return *this;
++  }
++
+   SettingInfo& withEnumRawValues(std::vector<uint8_t> values) {
+     enumRawValues = std::move(values);
+     return *this;
+diff --git a/src/activities/util/IntervalSelectionActivity.cpp b/src/activities/util/IntervalSelectionActivity.cpp
+index a32a80bce5d172ef5c5b62b4ed6002438a35c0ad..070300dffa88c4bb8067bd4e23235427a83036a3 100644
+--- a/src/activities/util/IntervalSelectionActivity.cpp
++++ b/src/activities/util/IntervalSelectionActivity.cpp
+@@ -385,9 +385,9 @@ void IntervalSelectionActivity::renderReaderPreview(const Rect& area) {
+   const uint8_t wordSpacing =
+       readerPreviewSetting == ReaderPreviewSetting::WordSpacing ? WordSpacing::fromSlider(value) : SETTINGS.wordSpacing;
+   const int marginX =
+-      readerPreviewSetting == ReaderPreviewSetting::HorizontalMargin ? value : SETTINGS.screenMarginHorizontal;
++      readerPreviewSetting == ReaderPreviewSetting::HorizontalMargin ? value : SETTINGS.marginHorizontal();
+   const int marginVertical =
+-      readerPreviewSetting == ReaderPreviewSetting::VerticalMargin ? value : SETTINGS.screenMarginVertical;
++      readerPreviewSetting == ReaderPreviewSetting::VerticalMargin ? value : SETTINGS.marginVertical();
+   const int marginY = marginVertical * textHeight / std::max(1, static_cast<int>(renderer.getScreenHeight()));
+   const int left = area.x + metrics.previewPadding + marginX;
+   const int top = area.y + topPadding + marginY;
+diff --git a/src/network/CrossPointWebServer.cpp b/src/network/CrossPointWebServer.cpp
+index 0feec916f06d67b6f6fc53e37853e0019aee5eab..51ec74e57627eb7d8c94eb08117669fc1fade895 100644
+--- a/src/network/CrossPointWebServer.cpp
++++ b/src/network/CrossPointWebServer.cpp
+@@ -1967,7 +1967,9 @@ void CrossPointWebServer::handleGetSettings() const {
+       case SettingType::VALUE: {
+         doc["type"] = "value";
+         if (s.valuePtr) {
+-          doc["value"] = static_cast<int>(SETTINGS.*(s.valuePtr));
++          doc["value"] = s.isSigned ? CrossPointSettings::decodeSignedSetting(SETTINGS.*(s.valuePtr), s.valueRange.min,
++                                                                              s.valueRange.max)
++                                    : static_cast<int>(SETTINGS.*(s.valuePtr));
+         } else if (s.value16Ptr) {
+           doc["value"] = static_cast<int>(SETTINGS.*(s.value16Ptr));
+         }
+@@ -2083,7 +2085,9 @@ void CrossPointWebServer::handlePostSettings() {
+         const int val = doc[s.key].as<int>();
+         if (val >= s.valueRange.min && val <= s.valueRange.max) {
+           if (s.valuePtr) {
+-            SETTINGS.*(s.valuePtr) = static_cast<uint8_t>(val);
++            SETTINGS.*(s.valuePtr) =
++                s.isSigned ? CrossPointSettings::encodeSignedSetting(val, s.valueRange.min, s.valueRange.max)
++                           : static_cast<uint8_t>(val);
+           } else if (s.value16Ptr) {
+             SETTINGS.*(s.value16Ptr) = static_cast<uint16_t>(val);
+           }
+diff --git a/src/util/DictZip.cpp b/src/util/DictZip.cpp
+index aaa7ed84ddc74a9b2ac8fac547cba4c450465c40..884d80df92ae82e7f960c7d9a8f29088c69b719d 100644
+--- a/src/util/DictZip.cpp
++++ b/src/util/DictZip.cpp
+@@ -258,11 +258,20 @@ bool extractEntry(const char* path, uint32_t offset, uint32_t size, HalFile& out
+   // large free runs before the small buffers split them. These buffers are
+   // too large for the task stack and are freed before definition layout.
+   std::unique_ptr<uint8_t[]> window[InflateReader::RING_SEGMENTS];
++  HeapByteBuffer externalWindow[InflateReader::RING_SEGMENTS];
+   uint8_t* segments[InflateReader::RING_SEGMENTS];
+   for (size_t i = 0; i < InflateReader::RING_SEGMENTS; i++) {
+-    window[i] = makeUniqueNoThrow<uint8_t[]>(InflateReader::RING_SEGMENT_BYTES);
+-    if (!window[i]) return fail(ExtractError::LowMemory);
+-    segments[i] = window[i].get();
++    if (psramHeapAvailable()) {
++      // The 32 KiB history is ordinary byte storage. Keep it off the internal
++      // Wi-Fi heap; all segments are freed before definition layout begins.
++      externalWindow[i] = makePsramByteBufferNoThrow(InflateReader::RING_SEGMENT_BYTES);
++      if (!externalWindow[i]) return fail(ExtractError::LowMemory);
++      segments[i] = externalWindow[i].get();
++    } else {
++      window[i] = makeUniqueNoThrow<uint8_t[]>(InflateReader::RING_SEGMENT_BYTES);
++      if (!window[i]) return fail(ExtractError::LowMemory);
++      segments[i] = window[i].get();
++    }
+   }
+ 
+   auto src = makeUniqueNoThrow<ChunkSource>();
+diff --git a/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp b/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e07643e8d5789e1c9047977e1edeb5eb869c1d28
+--- /dev/null
++++ b/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp
+@@ -0,0 +1,107 @@
++#include <Epub/Page.h>
++#include <GfxRenderer.h>
++#include <gtest/gtest.h>
++
++#include <array>
++#include <memory>
++#include <string>
++
++#define class struct
++#define private public
++#include "Epub/parsers/ChapterHtmlSlimParser.h"
++#undef private
++#undef class
++
++#include <Epub.h>
++
++namespace {
++
++class BlockquoteLayoutTest : public ::testing::Test {
++ protected:
++  std::string filepath = "unused.xhtml";
++  Epub epub;
++  GfxRenderer renderer;
++  CssParser cssParser{"/tmp"};
++  ChapterHtmlSlimParser parser{epub,  filepath, renderer, 0,  1.0f, false, false, 0, 480, 800,     false,
++                               false, false,    0,        {}, true, "",    "",    0, {},  nullptr, &cssParser};
++  std::array<ChapterHtmlSlimParser::StyleStackEntry, ChapterHtmlSlimParser::MAX_INLINE_STYLE_DEPTH> inlineStyles{};
++  std::array<BlockStyle, ChapterHtmlSlimParser::MAX_BLOCK_STYLE_DEPTH> blockStyles{};
++
++  void SetUp() override {
++    parser.currentTextBlock = std::make_unique<ParsedText>(false);
++    parser.inlineStyleBuf_ = inlineStyles.data();
++    parser.blockStyleBuf_ = blockStyles.data();
++    parser.blockStyleCount_ = 1;
++  }
++};
++
++TEST_F(BlockquoteLayoutTest, LayoutOffKeepsCompactBlockquoteMarginsAndFollowingProse) {
++  parser.embeddedStyle = false;
++  const XML_Char* oversized[] = {"style", "margin: 4em 8em; padding: 3em; text-indent: 2em", nullptr};
++
++  ChapterHtmlSlimParser::startElement(&parser, "p", oversized);
++  ChapterHtmlSlimParser::characterData(&parser, "Before", 6);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().totalHorizontalInset(), 0);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++
++  ChapterHtmlSlimParser::startElement(&parser, "blockquote", oversized);
++  ChapterHtmlSlimParser::startElement(&parser, "p", oversized);
++  const auto quote = parser.currentTextBlock->getBlockStyle();
++  EXPECT_EQ(quote.leftInset(), 8);
++  EXPECT_EQ(quote.rightInset(), 8);
++  EXPECT_EQ(quote.topInset(), 0);
++  EXPECT_EQ(quote.bottomInset(), 0);
++  EXPECT_FALSE(quote.textIndentDefined);
++  ChapterHtmlSlimParser::characterData(&parser, "Quoted", 6);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++  ChapterHtmlSlimParser::endElement(&parser, "blockquote");
++
++  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().totalHorizontalInset(), 0);
++  ChapterHtmlSlimParser::characterData(&parser, "After", 5);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++  parser.makePages();
++
++  ASSERT_NE(parser.currentPage, nullptr);
++  ASSERT_EQ(parser.currentPage->elements.size(), 3u);
++  EXPECT_EQ(parser.currentPage->elements[0]->xPos, 0);
++  EXPECT_EQ(parser.currentPage->elements[1]->xPos, quote.leftInset());
++  EXPECT_EQ(parser.currentPage->elements[2]->xPos, 0);
++}
++
++TEST_F(BlockquoteLayoutTest, LayoutOffDoesNotDoubleIndentNestedQuoteWrappers) {
++  parser.embeddedStyle = false;
++  parser.viewportWidth = 160;
++  const XML_Char* quoteClass[] = {"class", "chapter quote quoted-text", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "div", quoteClass);
++  const int inset = parser.currentTextBlock->getBlockStyle().leftInset();
++  EXPECT_EQ(inset, 4);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().rightInset(), inset);
++
++  ChapterHtmlSlimParser::startElement(&parser, "blockquote", nullptr);
++  ChapterHtmlSlimParser::startElement(&parser, "p", quoteClass);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().leftInset(), inset);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().rightInset(), inset);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++  ChapterHtmlSlimParser::endElement(&parser, "blockquote");
++  ChapterHtmlSlimParser::endElement(&parser, "div");
++
++  const XML_Char* unrelatedClass[] = {"class", "quote-caption", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "p", unrelatedClass);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().totalHorizontalInset(), 0);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++}
++
++TEST_F(BlockquoteLayoutTest, PublisherLayoutOnKeepsAsymmetricQuoteMargins) {
++  const XML_Char* attributes[] = {"style", "margin-left: 1.5em; margin-right: 1em; padding-right: 0.5em", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "blockquote", attributes);
++  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
++  const auto style = parser.currentTextBlock->getBlockStyle();
++  EXPECT_EQ(style.marginLeft, 18);
++  EXPECT_EQ(style.marginRight, 12);
++  EXPECT_EQ(style.paddingRight, 6);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++  ChapterHtmlSlimParser::endElement(&parser, "blockquote");
++}
++
++}  // namespace
+diff --git a/test/chapter_html_slim_parser/CMakeLists.txt b/test/chapter_html_slim_parser/CMakeLists.txt
+index fc079149e34d6a002ba5a609dd1966a28ffd8753..0c1f952f317db6a897320e02ecabcab01ea64110 100644
+--- a/test/chapter_html_slim_parser/CMakeLists.txt
++++ b/test/chapter_html_slim_parser/CMakeLists.txt
+@@ -19,6 +19,7 @@ target_include_directories(ChapterHtmlSlimParserTest PRIVATE
+   ${REPO_ROOT}/lib/Epub/Epub/css
+   ${REPO_ROOT}/lib/EpdFont
+   ${REPO_ROOT}/lib/Memory
++  ${REPO_ROOT}/lib/GfxRenderer
+   ${REPO_ROOT}/lib/MiniBidi
+   ${REPO_ROOT}/lib/Utf8
+   ${REPO_ROOT}/lib/XmlParserUtils
+@@ -32,3 +33,41 @@ target_link_libraries(ChapterHtmlSlimParserTest PRIVATE
+ )
+ 
+ gtest_discover_tests(ChapterHtmlSlimParserTest)
++
++# Focused heading check uses the real parser and existing lightweight backends.
++get_target_property(HEADING_SOURCES ChapterHtmlSlimParserTest SOURCES)
++list(REMOVE_ITEM HEADING_SOURCES ChapterHtmlSlimParserTest.cpp)
++add_executable(ChapterHeadingBoldTest ChapterHeadingBoldTest.cpp ${HEADING_SOURCES})
++get_target_property(HEADING_INCLUDES ChapterHtmlSlimParserTest INCLUDE_DIRECTORIES)
++target_include_directories(ChapterHeadingBoldTest PRIVATE ${HEADING_INCLUDES})
++target_link_libraries(ChapterHeadingBoldTest PRIVATE crosspoint_test_common GTest::gtest_main expat)
++gtest_discover_tests(ChapterHeadingBoldTest)
++
++add_executable(BlockquoteLayoutTest BlockquoteLayoutTest.cpp ${HEADING_SOURCES})
++target_include_directories(BlockquoteLayoutTest PRIVATE ${HEADING_INCLUDES})
++target_link_libraries(BlockquoteLayoutTest PRIVATE crosspoint_test_common GTest::gtest_main expat)
++gtest_discover_tests(BlockquoteLayoutTest)
++
++find_package(Python3 COMPONENTS Interpreter REQUIRED)
++set(SELECTABLE_VERSE_WORDS ${CMAKE_CURRENT_BINARY_DIR}/SelectableVerseWords.inc ${CMAKE_CURRENT_BINARY_DIR}/TouchVerseWords.inc)
++add_custom_command(OUTPUT ${SELECTABLE_VERSE_WORDS}
++  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractSelectableVerseWords.py
++    ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp ${CMAKE_CURRENT_BINARY_DIR}/SelectableVerseWords.inc
++    ${REPO_ROOT}/src/activities/reader/DictionaryWordSelectActivity.cpp ${CMAKE_CURRENT_BINARY_DIR}/TouchVerseWords.inc
++  DEPENDS ExtractSelectableVerseWords.py ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp
++    ${REPO_ROOT}/src/activities/reader/DictionaryWordSelectActivity.cpp)
++add_executable(GeneratedVerseTest GeneratedVerseTest.cpp ${HEADING_SOURCES} ${SELECTABLE_VERSE_WORDS})
++target_include_directories(GeneratedVerseTest PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
++target_include_directories(GeneratedVerseTest PRIVATE ${HEADING_INCLUDES})
++target_link_libraries(GeneratedVerseTest PRIVATE crosspoint_test_common GTest::gtest_main expat)
++gtest_discover_tests(GeneratedVerseTest)
++
++set(WEIGHTED_VERSE_INK ${CMAKE_CURRENT_BINARY_DIR}/WeightedVerseInk.inc)
++add_custom_command(OUTPUT ${WEIGHTED_VERSE_INK}
++  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractWeightedVerseInk.py
++    ${REPO_ROOT}/lib/GfxRenderer/GfxRenderer.cpp ${WEIGHTED_VERSE_INK}
++  DEPENDS ExtractWeightedVerseInk.py ${REPO_ROOT}/lib/GfxRenderer/GfxRenderer.cpp)
++add_executable(WeightedVerseInkTest WeightedVerseInkTest.cpp ${WEIGHTED_VERSE_INK})
++target_include_directories(WeightedVerseInkTest PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${REPO_ROOT}/lib/GfxRenderer)
++target_link_libraries(WeightedVerseInkTest PRIVATE GTest::gtest_main)
++gtest_discover_tests(WeightedVerseInkTest)
+diff --git a/test/chapter_html_slim_parser/ChapterHeadingBoldTest.cpp b/test/chapter_html_slim_parser/ChapterHeadingBoldTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f35882899240fd20b1f833da8e6a2f793053e70c
+--- /dev/null
++++ b/test/chapter_html_slim_parser/ChapterHeadingBoldTest.cpp
+@@ -0,0 +1,41 @@
++#include <Epub/Page.h>
++#include <GfxRenderer.h>
++#include <gtest/gtest.h>
++#include <array>
++#include <string>
++#define class struct
++#define private public
++#include "Epub/parsers/ChapterHtmlSlimParser.h"
++#undef private
++#undef class
++#include <Epub.h>
++#include <MemoryBudget.h>
++class ChapterHeadingBoldTest : public ::testing::Test {
++ protected:
++  std::string filepath="unused.xhtml";
++  Epub epub;GfxRenderer renderer;CssParser cssParser{"/tmp"};
++  ChapterHtmlSlimParser parser{epub,filepath,renderer,0,1.0f,false,false,0,480,800,false,
++    false,false,0,{},true,"","",0,{},nullptr,&cssParser};
++  std::array<ChapterHtmlSlimParser::StyleStackEntry,ChapterHtmlSlimParser::MAX_INLINE_STYLE_DEPTH> inlineStyles{};
++  std::array<BlockStyle,ChapterHtmlSlimParser::MAX_BLOCK_STYLE_DEPTH> blockStyles{};
++  void SetUp() override {
++    Storage.files.clear();GfxRenderer::loanActive=false;MemoryBudget::imageAllowed=true;
++    parser.currentTextBlock=std::make_unique<ParsedText>(false);
++    parser.inlineStyleBuf_=inlineStyles.data();parser.blockStyleBuf_=blockStyles.data();parser.blockStyleCount_=1;
++  }
++};
++TEST_F(ChapterHeadingBoldTest, HeadingAndNestedNormalWeightSpanStayBoldWithoutAffectingBody) {
++  const XML_Char* normal[] = {"style", "font-weight:normal", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "h2", normal);
++  ChapterHtmlSlimParser::startElement(&parser, "span", normal);
++  ChapterHtmlSlimParser::characterData(&parser, "Chapter ", 8);
++  ASSERT_EQ(parser.currentTextBlock->size(), 1u);
++  EXPECT_EQ(parser.currentTextBlock->getWordStyleAt(0) & EpdFontFamily::BOLD, EpdFontFamily::BOLD);
++  ChapterHtmlSlimParser::endElement(&parser, "span");
++  ChapterHtmlSlimParser::endElement(&parser, "h2");
++  ChapterHtmlSlimParser::startElement(&parser, "p", normal);
++  ChapterHtmlSlimParser::characterData(&parser, "Body ", 5);
++  ASSERT_EQ(parser.currentTextBlock->size(), 1u);
++  EXPECT_EQ(parser.currentTextBlock->getWordStyleAt(0), EpdFontFamily::REGULAR);
++}
++
+diff --git a/test/chapter_html_slim_parser/ChapterHtmlSlimParserTest.cpp b/test/chapter_html_slim_parser/ChapterHtmlSlimParserTest.cpp
+index e4a3633bfbdef5fcd20f8986aacfa1ab1c883093..f348d9c62a19b230e6e6297802a25c9d4ce6621e 100644
+--- a/test/chapter_html_slim_parser/ChapterHtmlSlimParserTest.cpp
++++ b/test/chapter_html_slim_parser/ChapterHtmlSlimParserTest.cpp
+@@ -330,6 +330,24 @@ TEST_F(ChapterHtmlSlimParserTest, NestedBlocksOverrideAndRestoreInheritedBoldAnd
+   EXPECT_EQ(parser.inlineStyleCount_, 0u);
+ }
+ 
++TEST_F(ChapterHtmlSlimParserTest, LayoutOffPreservesCombinedEmphasis) {
++  parser.embeddedStyle = false;
++  cssParser.rulesBySelector_[".accent"] = CssParser::parseInlineStyle(
++      "font-weight:bold; font-style:italic; text-decoration:underline; display:none; font-size:300%");
++  const XML_Char* attributes[] = {"class", "accent", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
++  ChapterHtmlSlimParser::startElement(&parser, "span", attributes);
++  ChapterHtmlSlimParser::characterData(&parser, "Combined ", 9);
++  ChapterHtmlSlimParser::endElement(&parser, "span");
++  ChapterHtmlSlimParser::characterData(&parser, "Plain", 5);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++
++  ASSERT_EQ(parser.currentTextBlock->size(), 2u);
++  EXPECT_EQ(parser.currentTextBlock->getWordStyleAt(0),
++            static_cast<EpdFontFamily::Style>(EpdFontFamily::BOLD | EpdFontFamily::ITALIC | EpdFontFamily::UNDERLINE));
++  EXPECT_EQ(parser.currentTextBlock->getWordStyleAt(1), EpdFontFamily::REGULAR);
++}
++
+ TEST_F(ChapterHtmlSlimParserTest, NestedHeadingAndListPreserveBlockFontInheritance) {
+   const XML_Char* attributes[] = {"style", "font-style: italic", nullptr};
+   ChapterHtmlSlimParser::startElement(&parser, "blockquote", attributes);
+@@ -1226,6 +1244,37 @@ TEST_F(ChapterHtmlSlimParserTest, HiddenIdsDoNotBecomeAnchorsOrTocPageBreaks) {
+   }
+ }
+ 
++TEST_F(ChapterHtmlSlimParserTest, RecordsNestedTocTargetsWithoutBreakingThePage) {
++  parser.tocSectionAnchors.push_back("subsection");
++  parser.currentPage = std::make_unique<Page>();
++  parser.currentPage->elements.push_back(std::make_unique<PageHorizontalRule>(10, 1, 0, 0));
++  const XML_Char* attributes[] = {"id", "subsection", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "span", attributes);
++  ChapterHtmlSlimParser::endElement(&parser, "span");
++  parser.flushPendingAnchor();
++
++  ASSERT_EQ(parser.anchorData.size(), 1u);
++  EXPECT_EQ(parser.completedPageCount, 0);
++}
++
++TEST_F(ChapterHtmlSlimParserTest, KeepsListMarkerWithTextThroughNestedDivs) {
++  ChapterHtmlSlimParser::startElement(&parser, "ul", nullptr);
++  ChapterHtmlSlimParser::startElement(&parser, "li", nullptr);
++  ChapterHtmlSlimParser::startElement(&parser, "div", nullptr);
++  ChapterHtmlSlimParser::startElement(&parser, "div", nullptr);
++  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
++  ChapterHtmlSlimParser::characterData(&parser, "First item", 10);
++  parser.flushPartWordBuffer();
++
++  ASSERT_EQ(parser.currentTextBlock->size(), 3u);
++  EXPECT_EQ(parser.currentTextBlock->words[0], "•");
++  EXPECT_EQ(parser.currentTextBlock->words[1], "First");
++
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
++  EXPECT_TRUE(parser.currentTextBlock->isEmpty());
++}
++
+ TEST_F(ChapterHtmlSlimParserTest, NumbersOrderedListsAndRestartsNestedCounters) {
+   ChapterHtmlSlimParser::startElement(&parser, "ol", nullptr);
+   ChapterHtmlSlimParser::startElement(&parser, "li", nullptr);
+diff --git a/test/chapter_html_slim_parser/ExtractSelectableVerseWords.py b/test/chapter_html_slim_parser/ExtractSelectableVerseWords.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4fc9cf2033e121177b614f8792b23212e8b7216
+--- /dev/null
++++ b/test/chapter_html_slim_parser/ExtractSelectableVerseWords.py
+@@ -0,0 +1,23 @@
++from pathlib import Path
++import sys
++source = Path(sys.argv[1]).read_text()
++def function(signature):
++    start = source.index(signature)
++    opening = source.index('{', start)
++    depth = 1
++    end = opening + 1
++    while depth:
++        depth += (source[end] == '{') - (source[end] == '}')
++        end += 1
++    return source[start:end] + '\n'
++Path(sys.argv[2]).write_text(function('bool hasEmSpacePrefix(const char* text)') +
++    function('template <typename Pages, typename Callback>\nbool forEachPageTextLine') +
++    function('template <typename Pages, typename Callback>\nbool forEachVisiblePageWord'))
++
++# Execute the production touch selector's pre-numbering skip gate too.
++touch = Path(sys.argv[3]).read_text()
++a = touch.index('    for (uint16_t wordIndex = 0; wordIndex < sourceWordCount; ++wordIndex) {', touch.index('bool DictionaryWordSelectActivity::extractWords()'))
++b = touch.index('      const int wordFontId', a)
++Path(sys.argv[4]).write_text('std::vector<uint16_t> touchWordIndices(const TextBlock& value) {\n'
++  'const TextBlock* block=&value; const uint16_t sourceWordCount=block->wordCount(); int lastSelectableWordIndex=-2;\n'
++  'std::vector<uint16_t> result;\n' + touch[a:b] + 'result.push_back(wordIndex); } return result; }\n')
+diff --git a/test/chapter_html_slim_parser/ExtractWeightedVerseInk.py b/test/chapter_html_slim_parser/ExtractWeightedVerseInk.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf20b89bd996d8742245955ab9cf4f62d96b03cc
+--- /dev/null
++++ b/test/chapter_html_slim_parser/ExtractWeightedVerseInk.py
+@@ -0,0 +1,5 @@
++from pathlib import Path
++import sys
++s=Path(sys.argv[1]).read_text()
++a=s.index('static void renderCharWeighted(');b=s.index('\ntemplate <TextRotation',a)
++Path(sys.argv[2]).write_text(s[a:b])
+diff --git a/test/chapter_html_slim_parser/GeneratedVerseTest.cpp b/test/chapter_html_slim_parser/GeneratedVerseTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6e358f10d183c688ef71495e5586bcfdafe4d66
+--- /dev/null
++++ b/test/chapter_html_slim_parser/GeneratedVerseTest.cpp
+@@ -0,0 +1,240 @@
++#include <Epub/Page.h>
++#include <GfxRenderer.h>
++#include <gtest/gtest.h>
++
++#include <array>
++#include <cstdlib>
++#include <fstream>
++#include <sstream>
++
++#include "GeneratedTextInk.h"
++#define class struct
++#define private public
++#include "Epub/parsers/ChapterHtmlSlimParser.h"
++#undef private
++#undef class
++#include <Epub.h>
++#include <MemoryBudget.h>
++
++#include "SelectableVerseWords.inc"
++#include "TouchVerseWords.inc"
++
++// The parser target uses lightweight page backends; visit the real laid-out lines.
++struct VersePageView {
++  const Page& page;
++  bool forEachTextLine(PageTextLineVisitor visitor, void* context) const {
++    for (const auto& element : page.elements) {
++      if (element->getTag() != TAG_PageLine) continue;
++      PageTextLine line;
++      line.block = static_cast<const PageLine&>(*element).getBlock().get();
++      if (!visitor(line, context)) return false;
++    }
++    return true;
++  }
++};
++class GeneratedVerseTest : public ::testing::Test {
++ protected:
++  Epub epub;
++  GfxRenderer renderer;
++  CssParser css{"/tmp"};
++  std::string path = "fixture.xhtml";
++  ChapterHtmlSlimParser parser{epub,  path,  renderer, 13, 1,    false, false, 0, 480, 800,     false,
++                               false, false, 0,        {}, true, "",    "",    0, {},  nullptr, &css};
++  std::array<ChapterHtmlSlimParser::StyleStackEntry, ChapterHtmlSlimParser::MAX_INLINE_STYLE_DEPTH> in{};
++  std::array<BlockStyle, ChapterHtmlSlimParser::MAX_BLOCK_STYLE_DEPTH> blocks{};
++  void SetUp() override {
++    Storage.files.clear();
++    renderer.scalableBaseSize = 13;
++    parser.inlineStyleBuf_ = in.data();
++    parser.blockStyleBuf_ = blocks.data();
++    parser.blockStyleCount_ = 1;
++    parser.depth = 1;
++    parser.currentTextBlock = std::make_unique<ParsedText>(false);
++  }
++  void sheet(const std::string& value) {
++    Storage.files["style.css"] = value;
++    FsFile f;
++    ASSERT_TRUE(Storage.openFileForRead("test", "style.css", f));
++    ASSERT_TRUE(css.loadFromStream(f));
++    f.close();
++  }
++  void span(const char* label) {
++    const XML_Char* a[] = {"class", "psp", "title", label, nullptr};
++    ChapterHtmlSlimParser::startElement(&parser, "span", a);
++    ChapterHtmlSlimParser::endElement(&parser, "span");
++  }
++};
++TEST_F(GeneratedVerseTest, EmitsSmallGreyAttributeWithoutChangingTextCoordinates) {
++  sheet(".psp{font-size:.68em;color:#767676}.psp:before{content:attr(title)}");
++  const auto style = css.resolveStyle("span", "psp", {}, "");
++  ASSERT_TRUE(style.hasFontSize());
++  EXPECT_NEAR(style.fontSize.value(), .68f, .01f);
++  const XML_Char* attrs[] = {"class", "psp", "title", "[1:0.1]", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "span", attrs);
++  EXPECT_EQ(parser.effectiveInlineFontSize, 9);
++  ChapterHtmlSlimParser::endElement(&parser, "span");
++  ASSERT_EQ(parser.currentTextBlock->words.size(), 1u);
++  EXPECT_EQ(parser.currentTextBlock->words[0], "[1:0.1]");
++  ASSERT_FALSE(parser.currentTextBlock->wordFontSizes.empty());
++  EXPECT_EQ(TextBlock::unpackWordSize(parser.currentTextBlock->wordFontSizes[0]), 9);
++  EXPECT_FALSE(parser.currentTextBlock->wordHasSourceText[0]);
++  EXPECT_EQ(parser.currentTextBlock->wordSourceOffsets[0], UINT32_MAX - 256 + 118);
++  EXPECT_EQ(parser.sourceTextOffset, 0u);
++  EXPECT_EQ(parser.visibleTextOffset, 0u);
++  ChapterHtmlSlimParser::characterData(&parser, " Body ", 6);
++  ASSERT_EQ(parser.currentTextBlock->words.size(), 2u);
++  EXPECT_TRUE(parser.currentTextBlock->wordHasSourceText[1]);
++  EXPECT_EQ(parser.currentTextBlock->wordSourceOffsets[1], 1u);
++  EXPECT_EQ(parser.currentTextBlock->wordFontSizes[1], 0);
++}
++TEST_F(GeneratedVerseTest, BothPseudoSpellingsCascadeAndHiddenMarkersStayHidden) {
++  sheet(".psp::before{content:attr(title)}.psp:before{content:attr(data-ref)}");
++  const XML_Char* a[] = {"class", "psp", "title", "wrong", "data-ref", "right", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "span", a);
++  ChapterHtmlSlimParser::endElement(&parser, "span");
++  ASSERT_EQ(parser.currentTextBlock->words.size(), 1u);
++  EXPECT_EQ(parser.currentTextBlock->words[0], "right");
++  sheet(".psp:before{content:none}");
++  span("not visible");
++  EXPECT_EQ(parser.currentTextBlock->words.size(), 1u);
++  EXPECT_FALSE(css.resolveStyle("span", "psp", {}, "", true).defined.anySet());
++}
++TEST_F(GeneratedVerseTest, KeepsCssAndSemanticItalicsWithoutLeakingToBody) {
++  sheet(".bracketed-text{font-style:italic}");
++  for (const char* tag : {"i", "em", "span"}) {
++    const XML_Char* a[] = {"class", "bracketed-text", nullptr};
++    ChapterHtmlSlimParser::startElement(&parser, tag, a);
++    ChapterHtmlSlimParser::characterData(&parser, "Italic ", 7);
++    ChapterHtmlSlimParser::endElement(&parser, tag);
++    EXPECT_NE(parser.currentTextBlock->wordStyles.back() & EpdFontFamily::ITALIC, 0);
++  }
++  ChapterHtmlSlimParser::characterData(&parser, "Body ", 5);
++  EXPECT_EQ(parser.currentTextBlock->wordStyles.back() & EpdFontFamily::ITALIC, 0);
++}
++TEST_F(GeneratedVerseTest, RejectsOversizedAttributeTextAndDoesNotGrowRulesPerVerse) {
++  sheet(".psp:before{content:attr(title)}");
++  const auto rules = css.descendantRules_.size();
++  std::string huge(300, 'x');
++  span(huge.c_str());
++  EXPECT_TRUE(parser.currentTextBlock->words.empty());
++  for (int i = 0; i < 1000; ++i) {
++    parser.currentTextBlock = std::make_unique<ParsedText>(false);
++    span("[7:1.2]");
++  }
++  EXPECT_EQ(css.descendantRules_.size(), rules);
++}
++TEST(GeneratedInk, PreservesGreyDensityAndHasNoExtraBuffer) {
++  for (int tone : {0, 118, 255}) {
++    int count = 0;
++    for (int y = 0; y < 4; ++y)
++      for (int x = 0; x < 4; ++x) count += generatedTextInk::pixel(tone, 3, x, y);
++    EXPECT_EQ(count, tone == 0 ? 16 : tone == 118 ? 9 : 0);
++  }
++  EXPECT_FALSE(generatedTextInk::pixel(0, 0, 0, 0));
++  TextBlock::SourceRange marker{UINT32_MAX, 118};
++  EXPECT_TRUE(marker.generated());
++  EXPECT_TRUE(marker.wellFormed());
++  EXPECT_FALSE(marker.valid());
++  EXPECT_FALSE(marker.known());
++}
++TEST_F(GeneratedVerseTest, ActualUrantiaMarkersAllRenderWithTheirSmallGreyStyle) {
++  const char* dir = std::getenv("CRASHINK_URANTIA_FIXTURES");
++  if (!dir) GTEST_SKIP() << "Set fixture directory extracted from the user EPUB";
++  std::ifstream cssFile(std::string(dir) + "/styles.css");
++  std::stringstream contents;
++  contents << cssFile.rdbuf();
++  sheet(contents.str());
++  std::ifstream numbers(std::string(dir) + "/verses.txt");
++  std::string number;
++  size_t count = 0;
++  const auto rules = css.descendantRules_.size();
++  while (std::getline(numbers, number)) {
++    parser.currentTextBlock = std::make_unique<ParsedText>(false);
++    span(number.c_str());
++    ASSERT_EQ(parser.currentTextBlock->words.size(), 1u) << number;
++    ASSERT_EQ(parser.currentTextBlock->words[0], number);
++    ASSERT_FALSE(parser.currentTextBlock->wordFontSizes.empty());
++    ASSERT_EQ(TextBlock::unpackWordSize(parser.currentTextBlock->wordFontSizes[0]), 9);
++    ASSERT_EQ(parser.currentTextBlock->wordSourceOffsets[0], UINT32_MAX - 256 + 118);
++    ++count;
++  }
++  EXPECT_EQ(count, 13322u);
++  EXPECT_EQ(css.descendantRules_.size(), rules);
++  EXPECT_EQ(parser.sourceTextOffset, 0u);
++}
++
++TEST_F(GeneratedVerseTest, ActualUrantiaChapterKeepsVerseStyleAndItalicsThroughPagination) {
++  const char* dir = std::getenv("CRASHINK_URANTIA_FIXTURES");
++  if (!dir) GTEST_SKIP() << "Set fixture directory extracted from the user EPUB";
++  std::ifstream cssFile(std::string(dir) + "/styles.css");
++  std::stringstream contents;
++  contents << cssFile.rdbuf();
++  sheet(contents.str());
++  std::ifstream htmlFile(std::string(dir) + "/chapter.html");
++  std::stringstream html;
++  html << htmlFile.rdbuf();
++  ASSERT_FALSE(html.str().empty());
++  if (std::getenv("CRASHINK_TEST_NO_PUBLISHER_STYLES")) parser.embeddedStyle = false;
++  // Exercise an entire real chapter beyond 30 pages, with a small viewport.
++  renderer.textAdvancePerChar = 6;
++  parser.viewportHeight = 200;
++  Storage.files[path] = html.str();
++  size_t expected = 0, position = 0;
++  while ((position = html.str().find("class=\"psp\"", position)) != std::string::npos) {
++    ++expected;
++    ++position;
++  }
++  size_t markers = 0, italicWords = 0, pages = 0;
++  parser.completePageFn = [&](std::unique_ptr<Page> page, uint16_t, uint16_t, uint32_t, uint32_t) {
++    ++pages;
++    size_t selectable = 0;
++    forEachVisiblePageWord(VersePageView{*page},
++                           [&](uint16_t ordinal, const PageTextLine&, const TextBlock& text, size_t i) {
++                             EXPECT_EQ(ordinal, selectable++);
++                             EXPECT_FALSE(text.wordSourceRange(i).generated());
++                             EXPECT_FALSE(std::string_view(text.wordText(i)).starts_with("[1:"));
++                             return true;
++                           });
++    EXPECT_GT(selectable, 0u);
++    for (const auto& element : page->elements) {
++      if (element->getTag() != TAG_PageLine) continue;
++      const auto& text = *static_cast<const PageLine&>(*element).getBlock();
++      const auto touchWords = touchWordIndices(text);
++      size_t touchCount = 0;
++      for (uint16_t i = 0; i < text.wordCount(); ++i) {
++        if (text.wordSourceRange(i).generated()) continue;
++        ASSERT_LT(touchCount, touchWords.size());
++        EXPECT_EQ(touchWords[touchCount++], i);
++      }
++      EXPECT_EQ(touchCount, touchWords.size());
++      for (uint16_t i = 0; i < text.wordCount(); ++i) {
++        if (text.wordSourceRange(i).generated()) {
++          ++markers;
++          EXPECT_EQ(text.wordSourceRange(i).end, 118u);
++          EXPECT_EQ(text.wordFontSize(i), 9);
++          EXPECT_EQ(text.wordText(i)[0], '[');
++        }
++        if (text.wordStyle(i) & EpdFontFamily::ITALIC) ++italicWords;
++      }
++    }
++  };
++  ASSERT_TRUE(parser.parseAndBuildPages());
++  EXPECT_GT(pages, 30u);
++  EXPECT_GT(expected, 0u);
++  EXPECT_EQ(markers, expected);
++  if (parser.embeddedStyle) EXPECT_GT(italicWords, 0u);
++  EXPECT_FALSE(parser.lowMemoryAbort);
++}
++
++TEST_F(GeneratedVerseTest, GeneratedNumbersStaySmallAndGreyWithPublisherStylesDisabled) {
++  parser.embeddedStyle = false;
++  sheet("p{font-size:2em;font-style:italic}.psp{font-size:.68em;color:#767676}.psp:before{content:attr(title)}");
++  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
++  span("[1:0.1]");
++  ChapterHtmlSlimParser::characterData(&parser, " Body ", 6);
++  ASSERT_EQ(parser.currentTextBlock->words.size(), 2u);
++  EXPECT_EQ(TextBlock::unpackWordSize(parser.currentTextBlock->wordFontSizes[0]), 9);
++  EXPECT_EQ(parser.currentTextBlock->wordSourceOffsets[0], UINT32_MAX - 256 + 118);
++  EXPECT_EQ(parser.currentTextBlock->wordFontSizes[1], 0);
++  EXPECT_EQ(parser.currentTextBlock->wordStyles[1] & EpdFontFamily::ITALIC, 0);
++}
+diff --git a/test/chapter_html_slim_parser/ParserLinkStubs.cpp b/test/chapter_html_slim_parser/ParserLinkStubs.cpp
+index 82c246fb4291d955ebcc12cdc52b1add63b028e9..a4e85abe29349fdaa807ba4e6730dc12dc8984f0 100644
+--- a/test/chapter_html_slim_parser/ParserLinkStubs.cpp
++++ b/test/chapter_html_slim_parser/ParserLinkStubs.cpp
+@@ -23,7 +23,7 @@ bool computeVisualWordOrder(const std::vector<std::string>& words, bool, std::ve
+ }  // namespace BidiUtils
+ 
+ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<int16_t>& wordXpos,
+-                     const std::vector<EpdFontFamily::Style>&, const std::vector<uint8_t>&,
++                     const std::vector<EpdFontFamily::Style>& wordStyles, const std::vector<uint8_t>&,
+                      const std::vector<uint16_t>&, const std::vector<uint16_t>&, const std::vector<uint8_t>& wordFlags,
+                      const std::vector<bool>&, const BlockStyle& blockStyle, std::vector<std::string> rubyTexts,
+                      const std::vector<uint8_t>& wordSizes, const char*, int8_t characterSpacing,
+@@ -38,8 +38,25 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
+   }
+   if (wordXpos.empty()) return;
+   const size_t sourceBytes = sourceRanges.size() * sizeof(SourceRange);
+-  arena = std::make_unique<uint8_t[]>(sourceBytes + wordXpos.size() * sizeof(int16_t) + wordFlags.size() +
++  size_t textBytes = 0;
++  for (const auto& word : words) textBytes += word.size() + 1;
++  const size_t offsetBytes = words.size() * sizeof(uint16_t);
++  const size_t dataOffset = sourceBytes + wordXpos.size() * sizeof(int16_t);
++  arena = std::make_unique<uint8_t[]>(dataOffset + offsetBytes + wordStyles.size() + textBytes + wordFlags.size() +
+                                       wordSizes.size());
++  auto* offsets = reinterpret_cast<uint16_t*>(arena.get() + dataOffset);
++  auto* styles = arena.get() + dataOffset + offsetBytes;
++  auto* text = reinterpret_cast<char*>(styles + wordStyles.size());
++  size_t offset = 0;
++  for (size_t i = 0; i < words.size(); ++i) {
++    offsets[i] = static_cast<uint16_t>(offset);
++    std::memcpy(text + offset, words[i].c_str(), words[i].size() + 1);
++    offset += words[i].size() + 1;
++  }
++  std::copy(wordStyles.begin(), wordStyles.end(), styles);
++  textOffArr = offsets;
++  stylesArr = styles;
++  textArr = text;
+   if (sourceBytes) {
+     sourceRangesArr = reinterpret_cast<const SourceRange*>(arena.get());
+     std::memcpy(arena.get(), sourceRanges.data(), sourceBytes);
+@@ -49,13 +66,13 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
+   std::copy(wordXpos.begin(), wordXpos.end(), positions);
+   xposArr = positions;
+   if (!wordSizes.empty()) {
+-    auto* sizes = arena.get() + sourceBytes + wordXpos.size() * sizeof(int16_t) + wordFlags.size();
++    auto* sizes = arena.get() + dataOffset + offsetBytes + wordStyles.size() + textBytes + wordFlags.size();
+     std::copy(wordSizes.begin(), wordSizes.end(), sizes);
+     wordSizesArr = sizes;
+     wordSizesPresent = true;
+   }
+   if (!wordFlags.empty()) {
+-    auto* flags = arena.get() + sourceBytes + wordXpos.size() * sizeof(int16_t);
++    auto* flags = arena.get() + dataOffset + offsetBytes + wordStyles.size() + textBytes;
+     std::copy(wordFlags.begin(), wordFlags.end(), flags);
+     wordFlagsArr = flags;
+     wordFlagsPresent = true;
+diff --git a/test/chapter_html_slim_parser/WeightedVerseInkTest.cpp b/test/chapter_html_slim_parser/WeightedVerseInkTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7666bf8fb6d0569bbdee607698fe62df80d80bed
+--- /dev/null
++++ b/test/chapter_html_slim_parser/WeightedVerseInkTest.cpp
+@@ -0,0 +1,45 @@
++#include <gtest/gtest.h>
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include "GeneratedTextInk.h"
++struct EpdFontData {
++  bool is2Bit = false;
++};
++struct EpdGlyph {
++  int width = 4, height = 4, left = 0, top = 0;
++};
++struct GfxRenderer {
++  enum RenderMode { BW, GRAYSCALE_MSB, GRAYSCALE_LSB };
++  uint8_t tone = 0;
++  mutable std::array<bool, 256> pixels{};
++  uint8_t getTextInkLuminance() const { return tone; }
++  const uint8_t* getGlyphBitmap(const EpdFontData*, const EpdGlyph*) const {
++    static constexpr uint8_t bitmap[] = {255, 255, 255, 255};
++    return bitmap;
++  }
++  bool glyphIntersectsStrip(int, int, int, int) const { return true; }
++  void drawPixel(int x, int y, bool ink) const { pixels[y * 16 + x] = ink; }
++};
++#include "WeightedVerseInk.inc"
++TEST(WeightedVerseInk, BolderGlyphsKeepGreyInkInsteadOfBecomingBlack) {
++  const EpdFontData font;
++  const EpdGlyph glyph;
++  for (int weight : {-1, 1, 2}) {
++    GfxRenderer black;
++    renderCharWeighted(black, GfxRenderer::BW, &font, &glyph, 4, 4, true, weight);
++    GfxRenderer grey;
++    grey.tone = 118;
++    renderCharWeighted(grey, GfxRenderer::BW, &font, &glyph, 4, 4, true, weight);
++    int blackCount = 0, greyCount = 0;
++    for (int y = 0; y < 16; ++y)
++      for (int x = 0; x < 16; ++x) {
++        const bool expected = black.pixels[y * 16 + x] && generatedTextInk::pixel(118, 3, x, y);
++        EXPECT_EQ(grey.pixels[y * 16 + x], expected);
++        blackCount += black.pixels[y * 16 + x];
++        greyCount += grey.pixels[y * 16 + x];
++      }
++    EXPECT_GT(greyCount, 0);
++    EXPECT_LT(greyCount, blackCount);
++  }
++}
+diff --git a/test/dictionary_lookup/CMakeLists.txt b/test/dictionary_lookup/CMakeLists.txt
+index ee39f6c951c6d976e77b329ac89edb9bf69ca8d9..38d8fc4d658905d5813061fe95725e06ff1c5841 100644
+--- a/test/dictionary_lookup/CMakeLists.txt
++++ b/test/dictionary_lookup/CMakeLists.txt
+@@ -9,6 +9,7 @@ add_executable(DictionaryLookupTest
+   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
+ )
+ target_include_directories(DictionaryLookupTest PRIVATE
++  memory_stubs
+   stubs
+   ${REPO_ROOT}/src/util
+   ${REPO_ROOT}/lib/Utf8
+diff --git a/test/dictionary_lookup/DictZipTest.cpp b/test/dictionary_lookup/DictZipTest.cpp
+index bc1e05f29683a06c398434d2da1cd2c1aa6f07ea..94f621ce73bffcfebd57894c40b272b22a941f79 100644
+--- a/test/dictionary_lookup/DictZipTest.cpp
++++ b/test/dictionary_lookup/DictZipTest.cpp
+@@ -1,4 +1,5 @@
+ #include <DictZip.h>
++#include <Memory.h>
+ #include <Dictionary.h>
+ #include <InflateReader.h>
+ #include <gtest/gtest.h>
+@@ -100,6 +101,8 @@ class DictZipTest : public ::testing::Test {
+     Dictionary::setLookupDictPathOverride("/test");
+   }
+   void TearDown() override {
++    dictionary_memory_test::external=false;dictionary_memory_test::fail=false;
++    dictionary_memory_test::allocations=0;
+     failAllocationAfter = -1;
+     largestAllowedAllocation = SIZE_MAX;
+     Dictionary::clearLookupDictPathOverride();
+@@ -312,3 +315,26 @@ TEST_F(DictZipTest, OneShotInflateAndExactSizeChecksRemainIntact) {
+   EXPECT_FALSE(reader.readExact(output.data(), data.size()));
+ }
+ }  // namespace
++
++TEST_F(DictZipTest, ExternalHistoryAllowsLookupWithSmallInternalBlocks) {
++  const std::string text=std::string(70000,'a')+"Arabic dictionary definition";
++  files["/test.dict.dz"]=dictzip(text);
++  largestAllowedAllocation=4096;
++  DictZip::ExtractError error;
++  EXPECT_FALSE(extract(0,text.size(),&error));
++  EXPECT_EQ(error,DictZip::ExtractError::LowMemory);
++  dictionary_memory_test::external=true;
++  EXPECT_TRUE(extract(0,text.size(),&error));
++  EXPECT_EQ(files["/output"],text);
++  EXPECT_EQ(dictionary_memory_test::allocations,InflateReader::RING_SEGMENTS);
++}
++TEST_F(DictZipTest, ExternalHistoryAllocationFailureRemainsRecoverable) {
++  files["/test.dict.dz"]=dictzip("definition");
++  dictionary_memory_test::external=true;dictionary_memory_test::fail=true;
++  DictZip::ExtractError error;
++  EXPECT_FALSE(extract(0,10,&error));
++  EXPECT_EQ(error,DictZip::ExtractError::LowMemory);
++  dictionary_memory_test::fail=false;
++  EXPECT_TRUE(extract(0,10,&error));
++  EXPECT_EQ(files["/output"],"definition");
++}
+diff --git a/test/dictionary_lookup/memory_stubs/Memory.h b/test/dictionary_lookup/memory_stubs/Memory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6060947a9358389f4847eaaf2ffc1253fcb545d0
+--- /dev/null
++++ b/test/dictionary_lookup/memory_stubs/Memory.h
+@@ -0,0 +1,15 @@
++#pragma once
++#define psramHeapAvailable defaultPsramHeapAvailable
++#define makePsramByteBufferNoThrow defaultMakePsramByteBufferNoThrow
++#include "../../../lib/Memory/Memory.h"
++#undef psramHeapAvailable
++#undef makePsramByteBufferNoThrow
++namespace dictionary_memory_test {
++inline bool external=false,fail=false;
++inline size_t allocations=0;
++}
++inline bool psramHeapAvailable(){return dictionary_memory_test::external;}
++inline HeapByteBuffer makePsramByteBufferNoThrow(size_t n){
++ ++dictionary_memory_test::allocations;
++ return HeapByteBuffer(dictionary_memory_test::fail?nullptr:static_cast<uint8_t*>(std::malloc(n)));
++}
+diff --git a/test/font_cache_manager/CMakeLists.txt b/test/font_cache_manager/CMakeLists.txt
+index 5d4f09402d569ceadf2696a40668196e21f3fec6..89bb2ea8031f0ff48a21584cf55f254992bb897e 100644
+--- a/test/font_cache_manager/CMakeLists.txt
++++ b/test/font_cache_manager/CMakeLists.txt
+@@ -26,3 +26,26 @@ target_include_directories(IdleScalablePrewarmTest PRIVATE
+   ${CMAKE_CURRENT_SOURCE_DIR}/stubs ${REPO_ROOT}/lib/GfxRenderer ${REPO_ROOT}/lib/Utf8)
+ target_link_libraries(IdleScalablePrewarmTest PRIVATE crosspoint_test_common GTest::gtest_main)
+ gtest_discover_tests(IdleScalablePrewarmTest)
++
++set(DEFINITION_SCOPE ${CMAKE_CURRENT_BINARY_DIR}/DefinitionScope.inc)
++find_package(Python3 COMPONENTS Interpreter REQUIRED)
++add_custom_command(OUTPUT ${DEFINITION_SCOPE}
++ COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractDefinitionScope.py
++ ${REPO_ROOT}/src/activities/reader/DictionaryDefinitionActivity.cpp ${DEFINITION_SCOPE}
++ DEPENDS ExtractDefinitionScope.py ${REPO_ROOT}/src/activities/reader/DictionaryDefinitionActivity.cpp)
++add_executable(definition_scope_test DefinitionScopeTest.cpp ${DEFINITION_SCOPE})
++target_include_directories(definition_scope_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
++target_compile_options(definition_scope_test PRIVATE -UNDEBUG)
++add_test(NAME definition_scope COMMAND definition_scope_test)
++
++set(DICTIONARY_FONT_RECOVERY ${CMAKE_CURRENT_BINARY_DIR}/DictionaryFontRecovery.inc ${CMAKE_CURRENT_BINARY_DIR}/DictionaryFontRetry.inc)
++add_custom_command(OUTPUT ${DICTIONARY_FONT_RECOVERY}
++ COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractDictionaryFontRecovery.py
++ ${REPO_ROOT}/src/activities/reader/DictionaryDefinitionActivity.cpp ${CMAKE_CURRENT_BINARY_DIR}/DictionaryFontRecovery.inc
++ DEPENDS ExtractDictionaryFontRecovery.py ${REPO_ROOT}/src/activities/reader/DictionaryDefinitionActivity.cpp)
++add_executable(dictionary_font_recovery_test DictionaryFontRecoveryTest.cpp ${DICTIONARY_FONT_RECOVERY}
++ ${REPO_ROOT}/lib/MiniBidi/minibidi.c ${REPO_ROOT}/lib/MiniBidi/BidiUtils.cpp ${REPO_ROOT}/lib/Utf8/Utf8.cpp)
++target_include_directories(dictionary_font_recovery_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
++ ${REPO_ROOT}/src ${REPO_ROOT}/lib/Memory ${REPO_ROOT}/lib/MiniBidi ${REPO_ROOT}/lib/Utf8 ${REPO_ROOT}/test/minibidi_arabic/stubs)
++target_compile_options(dictionary_font_recovery_test PRIVATE -UNDEBUG)
++add_test(NAME dictionary_font_recovery COMMAND dictionary_font_recovery_test)
+diff --git a/test/font_cache_manager/DefinitionScopeTest.cpp b/test/font_cache_manager/DefinitionScopeTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fe811746977824febaf29b0c2086159944d67f1
+--- /dev/null
++++ b/test/font_cache_manager/DefinitionScopeTest.cpp
+@@ -0,0 +1,31 @@
++#include <cassert>
++#include <optional>
++#define CROSSINK_SCALABLE_FONTS 1
++#define LOG_ERR(...) ((void)0)
++static bool prepared=false, sdFont=false;
++struct FontCacheManager {
++ bool isScalableFont(int){return !sdFont;}
++ enum class PreparationPolicy {DictionaryLean};
++ struct PrewarmScope {
++  PrewarmScope(FontCacheManager&,PreparationPolicy){prepared=false;}
++  ~PrewarmScope(){prepared=false;}
++  bool endScanAndPrewarm(){prepared=true;return true;}
++ };
++};
++struct Renderer {
++ FontCacheManager manager;
++ bool isSdCardFont(int){return sdFont;}
++ FontCacheManager* getFontCacheManager(){return &manager;}
++ void releaseSdCardFontForLowMemory(int,bool){prepared=false;}
++};
++void renderDefinition() {
++ Renderer renderer;int bodyFontId=1;
++ char dictionaryFontFamilyName_[64]{};bool dictionaryFontUnavailable_=false;
++ auto reloadRequestedDictionaryFont=[](){return true;};
++ auto renderTitle=[]{};auto renderBody=[]{};
++ auto useBuiltInDefinitionFontFallback=[]{};auto requestUpdate=[]{};
++#include "DefinitionScope.inc"
++ // The later selected-word overlay still needs these same glyph owners.
++ assert(prepared);
++}
++int main(){for(bool sd:{false,true}){sdFont=sd;renderDefinition();assert(!prepared);}}
+diff --git a/test/font_cache_manager/DictionaryFontRecoveryTest.cpp b/test/font_cache_manager/DictionaryFontRecoveryTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..50ecab2b91c05680f82f3e42c002ff16ef7802c2
+--- /dev/null
++++ b/test/font_cache_manager/DictionaryFontRecoveryTest.cpp
+@@ -0,0 +1,63 @@
++#include <cassert>
++#include <map>
++#include <string>
++#include <vector>
++#include <cstring>
++#include <atomic>
++#include <BidiUtils.h>
++#include <Utf8.h>
++#include "DictionaryFontAdmission.h"
++namespace BidiUtils {enum class BidiBaseDir {AUTO=-1};}
++#define LOG_ERR(...) ((void)0)
++struct Family {bool arabic=false;bool hasCodepoint(uint32_t cp,int)const{return cp<128||arabic;}};
++struct Renderer {std::map<int,Family> fonts{{1,{false}}};const auto&getFontMap()const{return fonts;}};
++namespace workflowy {bool sharing=false;bool shareInProgress(){return sharing;}}
++struct RenderLock {enum class Mode{Try};template<class T>RenderLock(T&,Mode){}bool ownsLock(){return true;}};
++struct Activation{int fontId;bool usingDictionaryFont;};
++struct System {
++ bool succeed=true;int releases=0,loads=0;
++ void releaseLoadedFont(Renderer& r){++releases;r.fonts.clear();}
++ Activation activateDictionaryFont(Renderer& r,const char* name,int){assert(!strcmp(name,"Arabic"));++loads;r.fonts[1]={succeed};return {1,succeed};}
++} sdFontSystem;
++class DictionaryDefinitionActivity {
++ public:
++ Renderer renderer;
++ std::string pagePool_="n. مشكلة، صعوبة";
++ struct Segment{unsigned offset=0;int style=0;};std::vector<Segment>layoutSegments{{}};
++ char dictionaryFontFamilyName_[64]="Arabic";bool dictionaryFontReloadAttempted_=false;
++ std::atomic<bool> dictionaryFontUnavailable_{false},dictionaryFontRetryAfterShare_{false};int updates=0;
++ void requestUpdate(){++updates;}
++ void retryAfterShare(){
++#include "DictionaryFontRetry.inc"
++ }
++ int dictionaryFontPointSize_=16,definitionFontId_=1,reflows=0;
++ enum class DefinitionFontSource{Dictionary,Reader};DefinitionFontSource definitionFontSource_=DefinitionFontSource::Reader;
++ int getDefinitionFontId()const{return definitionFontId_;}
++ void reflowForDefinitionFontChange(){++reflows;}
++ bool visibleArabicFontMissing()const;
++ bool reloadRequestedDictionaryFont();
++};
++#include "DictionaryFontRecovery.inc"
++int main(){
++ // Reproduce the screenshot: readable Latin, every Arabic letter falls back.
++ DictionaryDefinitionActivity d;assert(d.visibleArabicFontMissing());
++ assert(d.reloadRequestedDictionaryFont());assert(!d.visibleArabicFontMissing());assert(d.reflows==1);
++ assert(d.definitionFontSource_==DictionaryDefinitionActivity::DefinitionFontSource::Dictionary);
++ assert(!d.reloadRequestedDictionaryFont());assert(sdFontSystem.loads==1); // bounded retry
++ DictionaryDefinitionActivity failed;sdFontSystem.succeed=false;
++ assert(!failed.reloadRequestedDictionaryFont());assert(failed.visibleArabicFontMissing());
++ DictionaryDefinitionActivity waiting;waiting.dictionaryFontUnavailable_=true;waiting.dictionaryFontRetryAfterShare_=true;
++ waiting.dictionaryFontReloadAttempted_=true;workflowy::sharing=true;
++ waiting.retryAfterShare();assert(waiting.updates==0&&waiting.dictionaryFontUnavailable_);
++ workflowy::sharing=false;waiting.retryAfterShare();assert(waiting.updates==1&&!waiting.dictionaryFontUnavailable_&&!waiting.dictionaryFontReloadAttempted_);
++ waiting.retryAfterShare();assert(waiting.updates==1); // once, not a retry loop
++ DictionaryDefinitionActivity unconfigured;unconfigured.dictionaryFontFamilyName_[0]=0;assert(!unconfigured.visibleArabicFontMissing());
++ DictionaryDefinitionActivity latin;latin.pagePool_="English only";assert(!latin.visibleArabicFontMissing());
++ DictionaryDefinitionActivity removed;removed.renderer.fonts.clear();assert(removed.visibleArabicFontMissing());
++ assert(!DictionaryFontAdmission::allows({320*1024,39*1024,16*1024},{8*1024*1024,4*1024*1024,2*1024*1024}));
++ // 60% used can still leave <32 KiB contiguous. X4 Pro must use PSRAM.
++ assert(DictionaryFontAdmission::allows({320*1024,128*1024,16*1024},{8*1024*1024,4*1024*1024,2*1024*1024}));
++ assert(!DictionaryFontAdmission::allows({320*1024,128*1024,16*1024},{0,0,0}));
++ assert(DictionaryFontAdmission::allows({320*1024,40*1024,16*1024},{8*1024*1024,4*1024*1024,2*1024*1024}));
++ assert(!DictionaryFontAdmission::allows({320*1024,128*1024,4*1024},{8*1024*1024,4*1024*1024,2*1024*1024}));
++}
+diff --git a/test/font_cache_manager/ExtractDefinitionScope.py b/test/font_cache_manager/ExtractDefinitionScope.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f10e43187c9089ba7ef5384567404946cf8778f
+--- /dev/null
++++ b/test/font_cache_manager/ExtractDefinitionScope.py
+@@ -0,0 +1,6 @@
++from pathlib import Path
++import sys
++s=Path(sys.argv[1]).read_text()
++a=s.index('  std::optional<FontCacheManager::PrewarmScope> definitionRenderScope;')
++b=s.index('  const char* inlineStatusMessage',a)
++Path(sys.argv[2]).write_text(s[a:b])
+diff --git a/test/font_cache_manager/ExtractDictionaryFontRecovery.py b/test/font_cache_manager/ExtractDictionaryFontRecovery.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b95061420dacff91e1c24a33fc558073775f060f
+--- /dev/null
++++ b/test/font_cache_manager/ExtractDictionaryFontRecovery.py
+@@ -0,0 +1,9 @@
++from pathlib import Path
++import sys
++s=Path(sys.argv[1]).read_text()
++a=s.index('bool DictionaryDefinitionActivity::visibleArabicFontMissing() const')
++b=s.index('void DictionaryDefinitionActivity::renderDictionaryFontError()',a)
++Path(sys.argv[2]).write_text(s[a:b])
++a=s.index('  // Network teardown may release',s.index('void DictionaryDefinitionActivity::loop()'))
++b=s.index('  // Own the complete',a)
++Path(sys.argv[2]).with_name('DictionaryFontRetry.inc').write_text(s[a:b])
+diff --git a/test/memory_policy/CssArenaBackingTest.cpp b/test/memory_policy/CssArenaBackingTest.cpp
+index b2b6ecbfdf37ea754928eacdaf8e7a965d059b7b..263df2309c7851ddfdbd9ceef771cd988bdb12e9 100644
+--- a/test/memory_policy/CssArenaBackingTest.cpp
++++ b/test/memory_policy/CssArenaBackingTest.cpp
+@@ -568,3 +568,29 @@ TEST_F(CssArenaBackingTest, TerminalFlagWithoutPartialIsMalformed) {
+   EXPECT_EQ(css.inspectCache(), CssParser::CacheStatus::Invalid);
+   EXPECT_FALSE(css.loadFromCache());
+ }
++TEST_F(CssArenaBackingTest, GeneratedVerseCacheRoundTrip) {
++  const std::string text = ".psp{font-size:.68em;color:#767676}.psp:before{content:attr(title)}";
++  Storage.put("verse.css", {text.begin(), text.end()});
++  CssParser css("book");
++  FsFile f;
++  ASSERT_TRUE(Storage.openFileForRead("test", "verse.css", f));
++  ASSERT_TRUE(css.loadFromStream(f));
++  f.close();
++  ASSERT_EQ(css.beforeAttribute("span", "psp", {}, ""), "title");
++  ASSERT_TRUE(css.saveToCache());
++  css.clear();
++  ASSERT_TRUE(css.loadFromCache(true));
++  EXPECT_EQ(css.beforeAttribute("span", "psp", {}, ""), "title");
++  EXPECT_EQ(css.textLuminance("span", "psp", {}, ""), 118);
++  EXPECT_TRUE(css.resolveStyle("span", "psp").hasFontSize());
++  css.clear();
++}
++
++TEST_F(CssArenaBackingTest, ContentOnlyLoadingKeepsNoStyleArenaForOrdinaryBooks) {
++  createCache();
++  CssParser css("book");
++  ASSERT_TRUE(css.loadFromCache(true));
++  EXPECT_TRUE(css.empty());
++  EXPECT_EQ(css.ruleCount(), 0u);
++  EXPECT_TRUE(fakeheap::live.empty());
++}
+diff --git a/test/reader_drawer_model/ReaderDrawerModelTest.cpp b/test/reader_drawer_model/ReaderDrawerModelTest.cpp
+index ed3971f849ab64ab74aacd3b5cbffffecffbf12d..0ee58845a3a1c93adc4d28f0342573673b3387df 100644
+--- a/test/reader_drawer_model/ReaderDrawerModelTest.cpp
++++ b/test/reader_drawer_model/ReaderDrawerModelTest.cpp
+@@ -138,9 +138,9 @@ TEST(ReaderDrawerModel, CatalogOrderAndConditionalRowsMatchTouchDesign) {
+   EXPECT_EQ(stableMore.items[2], ReaderDrawerCatalogItem::GoToStablePage);
+ 
+   const auto& minimalLocation = minimal[static_cast<size_t>(ReaderDrawerTab::Location)];
+-  EXPECT_EQ(minimalLocation.count, 4);
++  EXPECT_EQ(minimalLocation.count, 5);
+   EXPECT_EQ(minimalLocation.items[0], ReaderDrawerCatalogItem::BookmarkToggle);
+-  EXPECT_EQ(minimalLocation.items[3], ReaderDrawerCatalogItem::DisplayQr);
++  EXPECT_EQ(minimalLocation.items[4], ReaderDrawerCatalogItem::DisplayQr);
+ 
+   const ReaderDrawerCatalog complete = makeReaderDrawerCatalog({true, true, true, true, true, true});
+   const auto& more = complete[static_cast<size_t>(ReaderDrawerTab::More)];
+diff --git a/test/scalable_fonts/CMakeLists.txt b/test/scalable_fonts/CMakeLists.txt
+index 0358f0ef6e38afff77af796ee72175e7d0ae1ee4..a6d462deee0dff8e0158fcef9a2b707d7b905046 100644
+--- a/test/scalable_fonts/CMakeLists.txt
++++ b/test/scalable_fonts/CMakeLists.txt
+@@ -96,3 +96,21 @@ if(SANITIZE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+   target_link_options(font_byte_digest_test PRIVATE -fsanitize=address,undefined)
+ endif()
+ add_test(NAME font_byte_digest COMMAND font_byte_digest_test)
++
++add_executable(dictionary_arabic_swap_test DictionaryArabicSwapTest.cpp
++ ../../lib/ScalableFont/HalScalableFont.cpp ${SOURCES})
++set_property(TARGET dictionary_arabic_swap_test PROPERTY CXX_STANDARD 20)
++target_compile_options(dictionary_arabic_swap_test PRIVATE -UNDEBUG)
++target_include_directories(dictionary_arabic_swap_test PRIVATE
++ stubs ../../lib/ScalableFont ../../lib/EpdFont ../../lib/Memory
++ ${SDK}/include ${SDK}/third_party/freetype/include ${SDK}/third_party/stb)
++target_compile_definitions(dictionary_arabic_swap_test PRIVATE
++ CROSSINK_SCALABLE_FONTS=1 SIMULATOR=1 FREEINK_FONT_ENABLE_AUTOHINT=1
++ FREEINK_FONT_ENABLE_NATIVE_HINTING=1 FREEINK_FONT_ENABLE_MONOCHROME=1)
++if(SANITIZE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
++ target_compile_options(dictionary_arabic_swap_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
++ target_link_options(dictionary_arabic_swap_test PRIVATE -fsanitize=address,undefined)
++endif()
++add_test(NAME dictionary_arabic_swap COMMAND dictionary_arabic_swap_test
++ ${CMAKE_CURRENT_SOURCE_DIR}/../../lib/EpdFont/scalableFonts/bitter_regular.ttf
++ ${CMAKE_CURRENT_SOURCE_DIR}/../../lib/EpdFont/builtinFonts/source/NotoSansArabic/NotoSansArabic-Regular.ttf)
+diff --git a/test/scalable_fonts/DictionaryArabicSwapTest.cpp b/test/scalable_fonts/DictionaryArabicSwapTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea24ba11f65d3d7dbb555ae1f47c323d0bce2711
+--- /dev/null
++++ b/test/scalable_fonts/DictionaryArabicSwapTest.cpp
+@@ -0,0 +1,24 @@
++#include <HalScalableFont.h>
++#include <cassert>
++#include <vector>
++int main(int argc,char**argv) {
++ assert(argc==3);
++ for(unsigned iteration=0;iteration<12;++iteration) {
++  {
++   HalScalableFont reader;
++   assert(reader.openFile(argv[1],HalScalableFont::MaxFileBytes,{},HalScalableFont::FileMode::Stream));
++   assert(reader.probeGlyph('T',16));
++   assert(!reader.hasCodepoint(0x0645)); // the screenshot's Latin fallback cannot render Arabic
++  }
++  {
++   // Real, separate Arabic face opened with the dictionary's temporary mode.
++   HalScalableFont dictionary;
++   assert(dictionary.openFile(argv[2],HalScalableFont::MaxFileBytes,{},HalScalableFont::FileMode::Temporary));
++   assert(dictionary.hasCodepoint(0x0645)); // meem
++   assert(dictionary.probeGlyph(0x0645,16));
++   {std::vector<unsigned char> transient(512*1024,0xa5);} // freed sharing-sized payload
++   for(auto cp:{0x0645u,0x0634u,0x0643u,0x0644u,0x0629u,0xfee3u})
++    if(dictionary.hasCodepoint(cp)) assert(dictionary.probeGlyph(cp,16));
++  }
++ }
++}

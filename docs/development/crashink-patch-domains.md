@@ -2,7 +2,7 @@
 
 `patches-1.6.1/` is the preserved v1.6.1 feature stack. Its existing patch
 contents remain frozen. `patches-2.0.0/` is the completed port with the same
-domain names and order, targeting the exact v2.0.0 stable baseline. Both versions
+domain split where practical, targeting the exact v2.0.0 stable baseline. Both versions
 are independently selectable in the build workflow.
 
 Each row below is one domain, not one individual change. Shared settings,
@@ -12,7 +12,7 @@ earlier domains; application order is significant. Tests belong beside the
 feature in that feature's patch. Compatibility fixes are folded into these
 patches, never an additional migration-fixes or miscellaneous patch.
 
-| Patch filename (same in each versioned directory) | Domain / ownership |
+| Archived v1.6.1 filename | Domain / ownership |
 | --- | --- |
 | `0000-settings-and-branding.patch` | Settings registration, branding and X4 Pro target configuration |
 | `0001-sd-storage-and-migration.patch` | Hidden SD paths and non-destructive migration |
@@ -32,7 +32,13 @@ patches, never an additional migration-fixes or miscellaneous patch.
 | `0015-epub-styling.patch` | EPUB publisher styling and layout rules |
 | `0016-wifi-firmware-updater.patch` | Authenticated Wi-Fi firmware receiving and signature checks |
 
-CrossInk v2.0.0 also has `0017-one-pass-text-antialiasing.patch` for the
+In v2.0.0 the two typography/layout domains share
+`0004-reader-typography-and-epub-styling.patch`. It includes fonts, text metrics,
+publisher formatting, and compact quote indents. The former v2.0.0 numbers
+`0015` (EPUB styling) and `0016` (Wi-Fi updater) are consolidated and shifted:
+`0015-wifi-firmware-updater.patch` now owns Wi-Fi updates.
+
+CrossInk v2.0.0 also has `0016-one-pass-text-antialiasing.patch` for the
 reader's single-refresh text rendering and its low-cost, output-identical
 shortcut for eligible text-only pages. It follows the highlight and image
 patches because they also modify the reader's display pipeline.
