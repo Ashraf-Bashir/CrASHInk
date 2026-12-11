@@ -17,6 +17,10 @@ check after installation.
 
 ## Substantive v2 adaptations
 
+- When Publisher Formatting is off, marked block quotes keep a compact inset
+  on both sides. Nested quote wrappers do not stack the inset, and publisher
+  layout remains unchanged when enabled.
+
 - Preserve native language-pack and plugin identities, chapter-cache sharding,
   publisher typography, text darkness, ruled lines, word/character spacing,
   SDK display capabilities, and TLS hostname validation.
