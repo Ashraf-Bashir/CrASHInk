@@ -1,0 +1,167 @@
+diff --git a/lib/GfxRenderer/GfxRenderer.h b/lib/GfxRenderer/GfxRenderer.h
+--- a/lib/GfxRenderer/GfxRenderer.h
++++ b/lib/GfxRenderer/GfxRenderer.h
+@@ -363,6 +363,7 @@
+   void setReaderRefresh(RefreshContent content) const;
+   bool supportsTextGrayscale() const;
+   bool combinesGrayscaleBase() const;
++  bool supportsSingleToneTextOverlay() const;
+   bool displayRetainedGrayscaleOverlay(int x, int y, int width, int height, bool restore = false) const;
+   // Trapezoidal blit used by Flow/iPod-style carousels. Fits the bitmap into a
+   // bounding box of width `w` and height `max(hL, hR)` whose top-left is (x, y).
+diff --git a/lib/GfxRenderer/GfxRenderer.cpp b/lib/GfxRenderer/GfxRenderer.cpp
+--- a/lib/GfxRenderer/GfxRenderer.cpp
++++ b/lib/GfxRenderer/GfxRenderer.cpp
+@@ -3657,6 +3657,15 @@
+ #endif
+ }
+
++bool GfxRenderer::supportsSingleToneTextOverlay() const {
++#ifdef SIMULATOR
++  return false;
++#else
++  const auto caps = display.grayscaleCapabilities(HalDisplay::GrayscaleMode::Overlay);
++  return caps.supported() && caps.base == HalDisplay::GrayscaleBase::Combined && caps.singleToneTextOverlay;
++#endif
++}
++
+ bool GfxRenderer::displayWindow(int x, int y, int width, int height) const {
+   if (fadingFix) return false;
+   int x0, y0, x1, y1;
+diff --git a/src/activities/reader/DeferredGrayscale.h b/src/activities/reader/DeferredGrayscale.h
+--- a/src/activities/reader/DeferredGrayscale.h
++++ b/src/activities/reader/DeferredGrayscale.h
+@@ -11,21 +11,23 @@
+   size_t bytes = 0;
+ };
+
+-// Two whole AA planes in PSRAM: render each plane once, either during a base
+-// refresh or before a combined presentation. False without room for both.
+-inline bool allocateDeferredGrayscalePlanes(const GfxRenderer& renderer, DeferredGrayscalePlanes& planes) {
++// Reuse whole AA planes in PSRAM, one for a single-tone text overlay or
++// two when the driver needs distinct masks. The strip fallback handles low memory.
++inline bool allocateDeferredGrayscalePlanes(const GfxRenderer& renderer, DeferredGrayscalePlanes& planes,
++                                           bool singleMask = false) {
+   if (!psramHeapAvailable()) return false;
+   constexpr size_t PSRAM_PLANE_RESERVE = 128 * 1024;
+   const size_t planeBytes = static_cast<size_t>(renderer.getDisplayWidthBytes()) * renderer.getDisplayHeight();
+-  if (planes.bytes == planeBytes && planes.lsb && planes.msb) return true;
++  if (planes.bytes == planeBytes && planes.msb && (singleMask || planes.lsb)) return true;
+   planes = {};
+   auto& lsb = planes.lsb;
+   auto& msb = planes.msb;
+   const auto psram = byteHeapSnapshot(MemoryPool::Psram);
+-  if (psram.free < 2 * planeBytes + PSRAM_PLANE_RESERVE || psram.largest < planeBytes) return false;
+-  lsb = makePsramByteBufferNoThrow(planeBytes);
+-  if (lsb) msb = makePsramByteBufferNoThrow(planeBytes);
+-  if (!lsb || !msb) {
++  const size_t need = (singleMask ? 1 : 2) * planeBytes;
++  if (psram.free < need + PSRAM_PLANE_RESERVE || psram.largest < planeBytes) return false;
++  if (!singleMask) lsb = makePsramByteBufferNoThrow(planeBytes);
++  if (singleMask || lsb) msb = makePsramByteBufferNoThrow(planeBytes);
++  if ((!singleMask && !lsb) || !msb) {
+     LOG_ERR("READER", "Deferred grayscale allocation failed; using blocking pass");
+     lsb.reset();
+     msb.reset();
+@@ -45,11 +47,14 @@
+ // the caller takes its blocking path.
+ template <typename PlaneFn>
+ bool displayDeferredGrayscale(GfxRenderer& renderer, int& pagesUntilFullRefresh, DeferredGrayscalePlanes& planes,
+-                              PlaneFn&& renderPlane) {
++                              PlaneFn&& renderPlane, bool allowSingleTextMask = false) {
+   if (pagesUntilFullRefresh <= 1) return false;
+   const bool combined = renderer.combinesGrayscaleBase();
+   if (!combined && !renderer.supportsDeferredGrayscaleBase()) return false;
+-  if (!allocateDeferredGrayscalePlanes(renderer, planes)) return false;
++  // The caller must guarantee that the page is text-only and that LSB is
++  // a subset of MSB; other sources (notably photos) do not have that property.
++  const bool singleMask = combined && allowSingleTextMask && renderer.supportsSingleToneTextOverlay();
++  if (!allocateDeferredGrayscalePlanes(renderer, planes, singleMask)) return false;
+   auto& lsb = planes.lsb;
+   auto& msb = planes.msb;
+   if (combined) {
+@@ -63,6 +68,7 @@
+   bool ok = true;
+   for (const auto mode : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
+     if (!ok) break;
++    if (singleMask && mode == GfxRenderer::GRAYSCALE_LSB) continue;
+     renderer.setRenderMode(mode);
+     renderer.beginStripTarget(mode == GfxRenderer::GRAYSCALE_LSB ? lsb.get() : msb.get(), 0,
+                               renderer.getDisplayHeight());
+@@ -73,7 +79,7 @@
+   renderer.setRenderMode(GfxRenderer::BW);
+   if (!combined) renderer.waitRefreshComplete();
+   if (ok) {
+-    renderer.copyGrayscalePlanes(lsb.get(), msb.get());
++    renderer.copyGrayscalePlanes(singleMask ? msb.get() : lsb.get(), msb.get());
+     renderer.displayGrayBuffer();
+   }
+   renderer.cleanupGrayscaleWithFrameBuffer();
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -8941,11 +8941,13 @@
+     return true;
+   }
+   const bool needsAnyGrayscale = needsTextGrayscale || needsImageGrayscale;
++  const bool allowSingleTextMask = needsTextGrayscale && !SETTINGS.twoToneTextAA &&
++                                   !activeFootnotePreview && !highlightGrayProtection;
+   if (needsAnyGrayscale && !pageHasImages &&
+       ReaderUtils::displayDeferredGrayscale(renderer, pagesUntilFullRefresh, deferredGrayscalePlanes, [&]() {
+         composeGrayscaleBuffer();
+         return true;
+-      }))
++      }, allowSingleTextMask))
+     return true;
+   const bool tiledGrayscale = needsAnyGrayscale && renderer.supportsStripGrayscale();
+   const bool overlapRefresh =
+diff --git a/test/epub_grayscale/stubs/GfxRenderer.h b/test/epub_grayscale/stubs/GfxRenderer.h
+--- a/test/epub_grayscale/stubs/GfxRenderer.h
++++ b/test/epub_grayscale/stubs/GfxRenderer.h
+@@ -106,6 +106,8 @@
+   void clearScreen(uint8_t c = 0xff) { memset(getWriteTarget(), c, size_t(stride) * getWriteRows()); }
+   bool combinesGrayscaleBase() const { return combinedBase && !inverted; }
+   void displayGrayscaleBase(int) { events.push_back("combined-base"); }
++  bool singleToneTextOverlay = false;
++  bool supportsSingleToneTextOverlay() const { return singleToneTextOverlay; }
+   bool supportsDeferredGrayscaleBase() const { return deferredSupported && !inverted; }
+   void displayGrayscaleBaseAsync(int) { events.push_back("base"); }
+   void copyGrayscalePlanes(const uint8_t* low, const uint8_t* high) {
+diff --git a/test/epub_grayscale/DeferredGrayscaleTest.cpp b/test/epub_grayscale/DeferredGrayscaleTest.cpp
+--- a/test/epub_grayscale/DeferredGrayscaleTest.cpp
++++ b/test/epub_grayscale/DeferredGrayscaleTest.cpp
+@@ -120,6 +120,34 @@
+   EXPECT_EQ(fakeheap::external.attempts, allocations);
+ }
+
++TEST_F(DeferredGrayscaleTest, OneToneTextRendersOnceAndFallsBackToTwoMasksForOtherContent) {
++  GfxRenderer renderer(800, 480);
++  renderer.deferredSupported = false;
++  renderer.combinedBase = true;
++  renderer.singleToneTextOverlay = true;
++  ReaderUtils::DeferredGrayscalePlanes planes;
++  int cadence = 5;
++  int passes = 0;
++  auto draw = [&] {
++    ++passes;
++    renderer.clearScreen(renderer.mode == GfxRenderer::GRAYSCALE_MSB ? 0xAB : 0xA1);
++    return true;
++  };
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, draw, true));
++  EXPECT_EQ(passes, 1);
++  EXPECT_EQ(renderer.lsb, std::vector<uint8_t>(48000, 0xAB));
++  EXPECT_EQ(renderer.lsb, renderer.msb);
++  EXPECT_FALSE(planes.lsb);
++  EXPECT_EQ(renderer.events, (std::vector<std::string>{"combined-base", "copy", "gray", "cleanup"}));
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, draw, false));
++  EXPECT_EQ(passes, 3);
++  EXPECT_NE(renderer.lsb, renderer.msb);
++  renderer.singleToneTextOverlay = false;
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, draw, true));
++  EXPECT_EQ(passes, 5);
++  EXPECT_NE(renderer.lsb, renderer.msb);
++}
++
+ TEST_F(DeferredGrayscaleTest, CombinedAllocationFailureLeavesStripFallbackUntouched) {
+   GfxRenderer renderer;
+   renderer.deferredSupported = false;

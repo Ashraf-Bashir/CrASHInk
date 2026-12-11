@@ -1,0 +1,90 @@
+diff --git a/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h b/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
+--- a/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
++++ b/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
+@@ -30,6 +30,8 @@
+   bool stagingWhileBusy = false;
+
+   bool regionalDirect = false;
++  // The text overlay combines its two masks into one gray shade.
++  bool singleToneTextOverlay = false;
+
+   constexpr bool supported() const { return encoding != GrayscaleEncoding::Unsupported; }
+ };
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
+@@ -90,7 +90,7 @@
+   void preconditionGrayscale(EpdBus& bus, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
+   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override {
+     if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready())
+-      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
++      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false, false, true};
+     if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
+       return {GrayscaleEncoding::AbsolutePlanes,
+               mode == GrayscaleMode::Direct ? GrayscaleBase::Combined : GrayscaleBase::Separate,
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
+@@ -602,7 +602,7 @@
+ // plane1/MSB -> DTM2 (0x13).
+ GrayscaleCapabilities Uc8279X4Driver::grayscaleCapabilities(GrayscaleMode mode) const {
+   if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready())
+-    return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
++    return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false, false, true};
+   // Firmware 26110201 adds an explicit ZHX quality packet for Pro 0x67.
+   if (BoardConfig::ACTIVE.displayControllerVariant == 0x67 && !selectImagePacket()) return {};
+   if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
+diff --git a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h
+--- a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h
++++ b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h
+@@ -128,7 +128,7 @@
+
+   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override {
+     if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready())
+-      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
++      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false, false, true};
+     if (mode == GrayscaleMode::Absolute && _cfg.absoluteGrayscale)
+       return {GrayscaleEncoding::AbsolutePlanes, GrayscaleBase::Combined, true, false, false};
+     if (mode != GrayscaleMode::Overlay || !_cfg.overlayGrayscale) return {};
+diff --git a/libs/display/FreeInkDisplay/src/driver/X4ProTextAa.h b/libs/display/FreeInkDisplay/src/driver/X4ProTextAa.h
+--- a/libs/display/FreeInkDisplay/src/driver/X4ProTextAa.h
++++ b/libs/display/FreeInkDisplay/src/driver/X4ProTextAa.h
+@@ -127,10 +127,21 @@
+       const uint8_t gray = lo[i] | hi[i];
+       const uint8_t white = _storage[i] & ~gray;
+       uint8_t hold = _history ? static_cast<uint8_t>(white & ~ink[i]) : 0;
+-      if (_chargeValid) {
+-        for (unsigned bit = 0; bit < 8; ++bit)
+-          if (charge[i * 8 + bit] > threshold)
+-            hold &= static_cast<uint8_t>(~(0x80 >> bit));
++      if (_chargeValid && hold && threshold < 127) {
++        const auto* pixels = charge + i * 8;
++        // Pixels being redrawn do not use charge history for the hold decision.
++        // Page backgrounds also tend to have identical charge for all eight pixels.
++        uint64_t packed;
++        memcpy(&packed, pixels, sizeof(packed));
++        const auto first = static_cast<uint8_t>(packed);
++        if (packed == UINT64_C(0x0101010101010101) * first) {
++          if (static_cast<int8_t>(first) > threshold) hold = 0;
++        } else {
++          for (unsigned bit = 0; bit < 8; ++bit) {
++            const uint8_t mask = 0x80 >> bit;
++            if ((hold & mask) && pixels[bit] > threshold) hold &= static_cast<uint8_t>(~mask);
++          }
++        }
+       }
+       lo[i] = gray | (white & ~hold);
+       hi[i] = white;
+diff --git a/libs/display/FreeInkDisplay/test/host/test_pro.cpp b/libs/display/FreeInkDisplay/test/host/test_pro.cpp
+--- a/libs/display/FreeInkDisplay/test/host/test_pro.cpp
++++ b/libs/display/FreeInkDisplay/test/host/test_pro.cpp
+@@ -1076,7 +1076,8 @@
+   const auto imageEncoding = d.grayscaleCapabilities(GrayscaleMode::Absolute).encoding;
+   d.setReaderRefresh(true);
+   const auto caps = d.grayscaleCapabilities();
+-  assert(caps.base == GrayscaleBase::Combined && caps.stripUploads && !caps.asyncBase);
++  assert(caps.base == GrayscaleBase::Combined && caps.stripUploads && !caps.asyncBase && caps.singleToneTextOverlay);
++  assert(!d.grayscaleCapabilities(GrayscaleMode::Absolute).singleToneTextOverlay);
+   assert(d.grayscaleCapabilities(GrayscaleMode::Absolute).encoding == imageEncoding);
+   for (bool off : {false, true}) {
+     base[1] = off ? 0x0f : 0xf0; // the next page must replace, not overlay, the previous text
