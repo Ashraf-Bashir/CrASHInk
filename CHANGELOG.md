@@ -19,6 +19,8 @@
 
 ### Fixed
 
+- X4 Pro text antialiasing shows the final EPUB text in one refresh, including routine cleanup. It no longer paints an intermediate page on those turns.
+
 - Main app screens use the bottom ribbon for Home navigation; redundant top-left Home/Back icons and their invisible touch targets are removed. Nested settings and contextual pickers keep Back.
 
 - The File Transfer menu now includes the shared bottom app ribbon, with menu rows kept above it and File Transfer marked as selected.
