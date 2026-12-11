@@ -19,6 +19,8 @@
 
 ### Fixed
 
+- Pin imported EPUB highlights to verified passage boundaries so changing font size or crossing a page break does not shade neighboring words. Preserve highlight colors and existing notes.
+
 - X4 Pro text antialiasing shows the final EPUB text in one refresh, including routine cleanup. It no longer paints an intermediate page on those turns. Eligible text-only pages also skip the redundant grayscale raster pass without changing the displayed tones.
 
 - Main app screens use the bottom ribbon for Home navigation; redundant top-left Home/Back icons and their invisible touch targets are removed. Nested settings and contextual pickers keep Back.

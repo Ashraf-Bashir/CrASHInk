@@ -151,19 +151,19 @@ index fd30b2a..9332022 100644
  STR_CLIPPINGS_LOAD_FAILED: "Could not load highlights. Reopen the book to retry."
 
 diff --git a/lib/KOReaderSync/ChapterXPathResolver.cpp b/lib/KOReaderSync/ChapterXPathResolver.cpp
-index 8b3e6ad..7d3cc9d 100644
+index 8b3e6ad..7760cf2 100644
 --- a/lib/KOReaderSync/ChapterXPathResolver.cpp
 +++ b/lib/KOReaderSync/ChapterXPathResolver.cpp
 @@ -1,19 +1,26 @@
  #include "ChapterXPathResolver.h"
-
+ 
  #include <Logging.h>
 +#include "../Memory/Memory.h"
  #include <Print.h>
  #include <Utf8.h>
  #include <XmlParserUtils.h>
  #include <expat.h>
-
+ 
  #include <algorithm>
 +#include <cctype>
 +#include <climits>
@@ -175,13 +175,13 @@ index 8b3e6ad..7d3cc9d 100644
  #include <string_view>
  #include <utility>
  #include <vector>
-
+ 
 +#include "Epub/htmlEntities.h"
 +
  namespace {
  std::string stripPrefix(const XML_Char* name) {
    if (!name) {
-@@ -718,3 +725,1350 @@ std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::share
+@@ -718,3 +725,1373 @@ std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::share
    }
    return xpath;
  }
@@ -820,6 +820,7 @@ index 8b3e6ad..7d3cc9d 100644
 +  out.end = best->end;
 +  out.total = total;
 +  out.loose = mode == MatchMode::Loose;
++  out.ambiguous = matches.size() != 1;
 +  return true;
 +}
 +
@@ -1119,11 +1120,12 @@ index 8b3e6ad..7d3cc9d 100644
 +// hyphens vanish, entities are expanded.
 +class TextSpanExtractor final : public ExpatTextStream {
 + public:
-+  TextSpanExtractor(const MatchMode mode, const uint32_t startPos, const uint32_t endPos)
-+      : mode(mode), startPos(startPos), endPos(endPos) {}
++  TextSpanExtractor(const MatchMode mode, const uint32_t startPos, const uint32_t endPos, const bool exact)
++      : mode(mode), startPos(startPos), endPos(endPos), exact(exact) {}
 +
 +  bool done = false;
 +  std::string text;
++  XPathSourceRange source;
 +
 + protected:
 +  void onStartElement(const std::string& name) override {
@@ -1135,6 +1137,11 @@ index 8b3e6ad..7d3cc9d 100644
 +      depth++;
 +      return;
 +    }
++    // Mirror ChapterHtmlSlimParser's source coordinate counter, not the
++    // whitespace-folded offsets used to find the quote.
++    if (sourceExcludedDepth < 0 &&
++        (name == "head" || name == "style" || name == "script" || name == "title" || name == "rp"))
++      sourceExcludedDepth = depth;
 +    if (isBlockTag(name) || name == "br") pendingSpace = true;
 +    if (isNonVisibleTextTag(name)) nonVisibleDepth++;
 +    depth++;
@@ -1142,6 +1149,7 @@ index 8b3e6ad..7d3cc9d 100644
 +
 +  void onEndElement(const std::string& name) override {
 +    depth--;
++    if (depth == sourceExcludedDepth) sourceExcludedDepth = -1;
 +    if (!insideBody) return;
 +    if (depth == bodyDepth && name == "body") {
 +      insideBody = false;
@@ -1152,11 +1160,14 @@ index 8b3e6ad..7d3cc9d 100644
 +  }
 +
 +  void onCharacterData(const XML_Char* data, const int len) override {
-+    if (!insideBody || nonVisibleDepth > 0 || textHidden() || len <= 0 || stopped) return;
++    if (!insideBody || len <= 0 || stopped) return;
++    const bool visible = nonVisibleDepth == 0 && !textHidden();
 +    const unsigned char* ptr = reinterpret_cast<const unsigned char*>(data);
 +    const unsigned char* end = ptr + len;
 +    while (ptr < end) {
 +      const uint32_t cp = utf8NextCodepoint(&ptr);
++      if (exact && sourceExcludedDepth < 0) ++sourcePosition;
++      if (!visible) continue;
 +      uint32_t folded[3];
 +      const size_t count = foldChar(cp, mode, folded);
 +      const bool participates = count > 0;
@@ -1172,6 +1183,7 @@ index 8b3e6ad..7d3cc9d 100644
 +      if (participates && !capturing && startPos >= position && startPos < position + count) {
 +        capturing = true;
 +        pendingSpace = false;
++        if (exact && sourceExcludedDepth < 0 && sourcePosition > 0) source.first = sourcePosition - 1;
 +      }
 +      if (capturing) {
 +        const ReaderChar kind = readerCharKind(cp);
@@ -1188,6 +1200,11 @@ index 8b3e6ad..7d3cc9d 100644
 +      if (participates) {
 +        if (endPos >= position && endPos < position + count) {
 +          done = true;
++          if (exact) {
++            if (sourceExcludedDepth < 0) source.end = sourcePosition;
++            stop();
++            return;
++          }
 +          trailing = true;
 +        }
 +        position += static_cast<uint32_t>(count);
@@ -1199,6 +1216,9 @@ index 8b3e6ad..7d3cc9d 100644
 +  const MatchMode mode;
 +  const uint32_t startPos;
 +  const uint32_t endPos;
++  const bool exact;
++  int sourceExcludedDepth = -1;
++  uint32_t sourcePosition = 0;
 +  uint32_t position = 0;
 +  bool trailing = false;
 +  bool capturing = false;
@@ -1407,15 +1427,18 @@ index 8b3e6ad..7d3cc9d 100644
 +}  // namespace
 +
 +bool ChapterXPathResolver::extractText(const std::shared_ptr<Epub>& epub, const int spineIndex,
-+                                       const XPathTextLocation& location, std::string& out) {
++                                       const XPathTextLocation& location, std::string& out, XPathSourceRange* const exactSource) {
 +  out.clear();
++  if (exactSource) *exactSource = {};
 +  if (!epub || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) return false;
 +  const auto href = epub->getSpineItem(spineIndex).href;
-+  TextSpanExtractor extractor(location.loose ? MatchMode::Loose : MatchMode::Strict, location.start, location.end);
++  TextSpanExtractor extractor(location.loose ? MatchMode::Loose : MatchMode::Strict, location.start, location.end,
++                              exactSource != nullptr && !location.loose);
 +  if (!extractor.ok() || !epub->readItemContentsToStream(href, extractor, 1024) || !extractor.finish() ||
 +      !extractor.done) {
 +    return false;
 +  }
++  if (exactSource && !location.loose && !location.ambiguous) *exactSource = extractor.source;
 +  out = std::move(extractor.text);
 +  return !out.empty();
 +}
@@ -1533,13 +1556,13 @@ index 8b3e6ad..7d3cc9d 100644
 +  return std::move(stream->cfi);
 +}
 diff --git a/lib/KOReaderSync/ChapterXPathResolver.h b/lib/KOReaderSync/ChapterXPathResolver.h
-index fa27053..8443f2e 100644
+index fa27053..9a60151 100644
 --- a/lib/KOReaderSync/ChapterXPathResolver.h
 +++ b/lib/KOReaderSync/ChapterXPathResolver.h
-@@ -6,6 +6,20 @@
+@@ -6,6 +6,29 @@
  #include <memory>
  #include <string>
-
+ 
 +struct XPathTextRange {
 +  std::string start;  // xpointer of the first matched character
 +  std::string end;    // xpointer just past the last matched character
@@ -1552,12 +1575,21 @@ index fa27053..8443f2e 100644
 +  uint32_t end = 0;    // last matched position (inclusive)
 +  uint32_t total = 0;  // positions in the whole spine item
 +  bool loose = false;  // matched ignoring case and punctuation
++  bool ambiguous = false;  // more than one exact occurrence in this spine item
++};
++
++// Counts decoded Unicode source characters in the EPUB body, including text
++// hidden by CSS. The end is exclusive and is not a displayed page coordinate.
++struct XPathSourceRange {
++  uint32_t first = UINT32_MAX;
++  uint32_t end = UINT32_MAX;
++  bool valid() const { return first < end && end != UINT32_MAX; }
 +};
 +
  class ChapterXPathResolver {
   public:
    /**
-@@ -16,6 +30,10 @@ class ChapterXPathResolver {
+@@ -16,6 +39,10 @@ class ChapterXPathResolver {
     *
     * An empty string means parsing failed or the paragraph index was not found.
     */
@@ -1566,9 +1598,9 @@ index fa27053..8443f2e 100644
 +  static std::string findCfiForVisibleTextOffset(const std::shared_ptr<Epub>& epub, int spineIndex, uint32_t offset);
 +
    static std::string findXPathForParagraph(const std::shared_ptr<Epub>& epub, int spineIndex, uint16_t paragraphIndex);
-
+ 
    /**
-@@ -46,4 +64,58 @@ class ChapterXPathResolver {
+@@ -46,4 +73,58 @@ class ChapterXPathResolver {
    // text nodes. With no following text, return empty (or the split-book fallback).
    static std::string findXPathForVisibleTextOffset(const std::shared_ptr<Epub>& epub, int spineIndex,
                                                     uint32_t visibleTextOffset, uint8_t minimumPathDepth = 0);
@@ -1600,7 +1632,7 @@ index fa27053..8443f2e 100644
 +  // The chapter's own wording for a located range (whitespace collapsed,
 +  // soft hyphens removed), i.e. exactly what the reader displays.
 +  static bool extractText(const std::shared_ptr<Epub>& epub, int spineIndex, const XPathTextLocation& location,
-+                          std::string& out);
++                          std::string& out, XPathSourceRange* exactSource = nullptr);
 +
 +  // Up to maxChars of visible text starting at an xpointer in this EPUB.
 +  static bool textAtXPath(const std::shared_ptr<Epub>& epub, const std::string& xpath, size_t maxChars,
@@ -2640,10 +2672,10 @@ index 0000000..1b2492a
 +};
 diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
 new file mode 100644
-index 0000000..1b33413
+index 0000000..5646194
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.cpp
-@@ -0,0 +1,1339 @@
+@@ -0,0 +1,1348 @@
 +#include "ReadestSyncActivity.h"
 +
 +#include <ArduinoJson.h>
@@ -2702,7 +2734,7 @@ index 0000000..1b33413
 +constexpr size_t PUSH_BATCH_BYTES = 48 * 1024;
 +// Pulled clippings have no real page layout; they store a position within a
 +// virtual 1000-page chapter so "jump to clipping" lands near the right page.
-+constexpr uint16_t VIRTUAL_PAGE_COUNT = 1000;
++constexpr uint16_t VIRTUAL_PAGE_COUNT = CLIPPING_READEST_VIRTUAL_PAGES;
 +// Position differences below this fraction count as "already in sync".
 +constexpr unsigned long AUTO_RETURN_DELAY_MS = 2000;
 +// Readest Auto-Sync gives up on a saved network after this long.
@@ -3144,7 +3176,7 @@ index 0000000..1b33413
 +  }
 +  // Store the device's own wording (hidden page markers dropped, words split
 +  // like the reader splits them) so the reader's highlighter matches it.
-+  if (!ChapterXPathResolver::extractText(epub, out.spine, out.location, out.text)) out.text = note.text;
++  if (!ChapterXPathResolver::extractText(epub, out.spine, out.location, out.text, &out.source)) out.text = note.text;
 +  out.keyHash = keyHashFor(out.text);
 +  return !out.keyHash.empty();
 +}
@@ -3157,12 +3189,11 @@ index 0000000..1b33413
 +  const int tocIndex = epub->getTocIndexForSpineIndex(pulled.spine);
 +  const std::string chapterTitle = tocIndex >= 0 ? epub->getTocItem(tocIndex).title : "";
 +
-+  // layoutSignature 0 (and the virtual page count) mark a pulled, layout-less
-+  // clipping: the reader matches the saved text on each page.
 +  const auto addResult =
 +      CLIPPINGS.addClipping(static_cast<uint16_t>(pulled.spine), page, page, VIRTUAL_PAGE_COUNT, 0, 0,
-+                            countWords(pulled.text), chapterTitle.c_str(), UINT16_MAX, pulled.text, UINT16_MAX, 0, nullptr,
-+                            static_cast<ClippingColor>(pulled.color));
++                            countWords(pulled.text), chapterTitle.c_str(), UINT16_MAX, pulled.text, UINT16_MAX,
++                            pulled.source.valid() ? CLIPPING_READEST_SOURCE_SIGNATURE : 0, nullptr,
++                            static_cast<ClippingColor>(pulled.color), pulled.source.first, pulled.source.end);
 +  if (addResult == ClippingStore::AddResult::SaveFailed) {
 +    fail(tr(STR_READEST_SAVE_FAILED));
 +    return false;
@@ -3203,7 +3234,7 @@ index 0000000..1b33413
 +      }
 +      local[i].keyHash = keyHashFor(text);
 +      const Clipping* clipping = CLIPPINGS.clippingAt(i);
-+      local[i].pulledStyle = clipping && clipping->layoutSignature == 0 && clipping->pageCount == VIRTUAL_PAGE_COUNT;
++      local[i].pulledStyle = clipping && clippingIsReadestImport(*clipping);
 +    }
 +  }
 +  std::vector<std::string> remoteKeys;
@@ -3292,13 +3323,19 @@ index 0000000..1b33413
 +    // One-time repair: clippings pulled by builds before v3 may contain text
 +    // the reader never shows (hidden page numbers), so its highlighter missed
 +    // parts of them. Re-extract and replace only when the text changes.
-+    if (linksVersion < 3 && local[static_cast<size_t>(li)].pulledStyle) {
++    if (local[static_cast<size_t>(li)].pulledStyle && (linksVersion < 3 || !clippingHasSourceRange(*clip))) {
 +      PulledText fresh;
-+      if (locatePulledText(remote[r], fresh) && fresh.keyHash != link.localHash) {
-+        local[static_cast<size_t>(li)].remove = true;
-+        local[static_cast<size_t>(li)].silent = true;
-+        replacements.push_back({r, std::move(fresh)});
-+        continue;
++      if (locatePulledText(remote[r], fresh)) {
++        if (linksVersion < 3 && fresh.keyHash != link.localHash) {
++          local[static_cast<size_t>(li)].remove = true;
++          local[static_cast<size_t>(li)].silent = true;
++          replacements.push_back({r, std::move(fresh)});
++          continue;
++        }
++        // Upgrade in place: keep the annotation, note, shade, timestamp and
++        // remote identity; only a verified range in this exact spine is saved.
++        if (fresh.source.valid() && fresh.spine == clip->spineIndex && fresh.keyHash == link.localHash)
++          CLIPPINGS.verifyReadestSourceRange(li, fresh.source.first, fresh.source.end);
 +      }
 +    }
 +    nextLinks.push_back(link);
@@ -3534,6 +3571,10 @@ index 0000000..1b33413
 +      link.color = 255;
 +      for (const auto& previous : links) if (previous.id == link.id) { link.color = previous.color; break; }
 +    }
++  if (!CLIPPINGS.saveToFile()) {
++    fail(tr(STR_READEST_SAVE_FAILED));
++    return false;
++  }
 +  ReadestLinks::save(localHash, nextLinks);
 +  return true;
 +}
@@ -3985,10 +4026,10 @@ index 0000000..1b33413
 +}
 diff --git a/src/activities/reader/ReadestSyncActivity.h b/src/activities/reader/ReadestSyncActivity.h
 new file mode 100644
-index 0000000..c1ad184
+index 0000000..cda5b9d
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.h
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,143 @@
 +#pragma once
 +#include <Epub.h>
 +
@@ -4115,6 +4156,7 @@ index 0000000..c1ad184
 +  struct PulledText {
 +    int spine = -1;
 +    XPathTextLocation location;
++    XPathSourceRange source;
 +    std::string text;
 +    std::string keyHash;
 +    uint8_t color = 0;
@@ -6781,10 +6823,10 @@ index 0000000..b89737b
 +''')
 diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 new file mode 100644
-index 0000000..91d952d
+index 0000000..639fa74
 --- /dev/null
 +++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,157 @@
 +#include "ReadestHighlightColor.h"
 +#include <cassert>
 +#include <cstdint>
@@ -6803,6 +6845,8 @@ index 0000000..91d952d
 +};
 +struct PulledText {
 +  std::string keyHash;
++  struct Source { uint32_t first = 0, end = 0; bool valid() const { return false; } } source;
++  int spine = 0;
 +  uint8_t color=0;
 +};
 +namespace ReadestLinks {
@@ -6823,13 +6867,18 @@ index 0000000..91d952d
 +struct Clipping {
 +  ClippingColor color=ClippingColor::LightGrey;
 +  uint32_t layoutSignature = 0;
-+  uint16_t pageCount = 1000;
++  uint16_t pageCount = 1000, spineIndex = 0;
 +};
++bool clippingIsReadestImport(const Clipping& clip) {
++  return clip.layoutSignature == 0 && clip.pageCount == VIRTUAL_PAGE_COUNT;
++}
++bool clippingHasSourceRange(const Clipping&) { return false; }
 +struct Store {
 +  std::vector<std::string> texts;
 +  bool readFails = false;
 +  Clipping clip;
 +  bool setColor(size_t,ClippingColor color) {clip.color=color;return true;}
++  bool verifyReadestSourceRange(size_t, uint32_t, uint32_t) { assert(false); return false; }
 +  size_t clippingCount() const { return texts.size(); }
 +  const Clipping* clippingAt(size_t) const { return &clip; }
 +  bool readClippingText(size_t i, std::string& out) const {
@@ -8095,3 +8144,38 @@ index 0000000..e41a762
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include "../../../readest_position_sync/stubs/util/FileContentEquals.h"
+diff --git a/test/koreader_xpath_resolver/KOReaderXPathResolverTest.cpp b/test/koreader_xpath_resolver/KOReaderXPathResolverTest.cpp
+index 951e555..f6b530d 100644
+--- a/test/koreader_xpath_resolver/KOReaderXPathResolverTest.cpp
++++ b/test/koreader_xpath_resolver/KOReaderXPathResolverTest.cpp
+@@ -356,3 +356,30 @@ TEST(KOReaderXPathResolver, PercentageOnlyPositionsDoNotRequireSourceLocators) {
+     EXPECT_FALSE(located.valid);
+   }
+ }
++
++TEST(KOReaderHighlightSource, ExactRangeDoesNotIncludeUnselectedPunctuationOrWords) {
++  const auto epub = epubWith(
++      "<html><head><title>Ignoring this</title></head><body>"
++      "<p>  Old <span style='display:none'>HIDE</span><em>success</em> is ours, or theirs.</p>"
++      "<p>Another way.</p></body></html>");
++  XPathTextLocation located;
++  ASSERT_TRUE(ChapterXPathResolver::locateText(epub, 0, "success is ours", -1, located));
++  std::string quote;
++  XPathSourceRange source;
++  ASSERT_TRUE(ChapterXPathResolver::extractText(epub, 0, located, quote, &source));
++  EXPECT_EQ(quote, "success is ours");
++  ASSERT_TRUE(source.valid());
++  EXPECT_EQ(source.first, 10u); // Two spaces, "Old ", then four hidden characters.
++  EXPECT_EQ(source.end, 25u);   // The comma and the following words were not selected.
++}
++
++TEST(KOReaderHighlightSource, AmbiguousTextDoesNotBecomeAFalseAnchor) {
++  const auto epub = epubWith("<html><body><p>same phrase</p><p>same phrase</p></body></html>");
++  XPathTextLocation located;
++  ASSERT_TRUE(ChapterXPathResolver::locateText(epub, 0, "same phrase", -1, located));
++  std::string quote;
++  XPathSourceRange source;
++  ASSERT_TRUE(ChapterXPathResolver::extractText(epub, 0, located, quote, &source));
++  EXPECT_EQ(quote, "same phrase");
++  EXPECT_FALSE(source.valid());
++}
