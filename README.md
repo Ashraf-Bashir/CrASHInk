@@ -23,6 +23,8 @@ My goal with this fork was to maintain the core Crosspoint firmware while integr
 
 ### Highlights
 
+- Tap a saved highlight to open two rows: colors and Delete above, word-boundary controls and Workflowy below. Boundary adjustments preview in place and save together when you tap outside. The popup moves aside when space allows.
+
 - New reader fonts: Lexend Deca and Bitter.
 - Music notation and selected supplemental Unicode glyph support to be able to render Project Hail Mary accurately.
 - Added a custom `Minimal` theme and sleep screen option for the minimalists out there.
