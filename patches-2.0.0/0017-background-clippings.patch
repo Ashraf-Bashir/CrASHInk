@@ -1,5 +1,84 @@
+diff --git a/lib/GfxRenderer/GfxRenderer.cpp b/lib/GfxRenderer/GfxRenderer.cpp
+index ad591b914a4647b509d76c09c5a7646dc445d2e4..7431a70e179e374226e1705fa00cc4cae6ff65f2 100644
+--- a/lib/GfxRenderer/GfxRenderer.cpp
++++ b/lib/GfxRenderer/GfxRenderer.cpp
+@@ -1896,6 +1896,18 @@ void GfxRenderer::shadeRect(int x, int y, int width, int height, Color shade) co
+   }
+ }
+ 
++void GfxRenderer::shadeReverseGreenHighlight(int x, int y, int width, int height, const uint8_t* source) const {
++  if (renderMode != BW || (fontCacheManager_ && fontCacheManager_->isScanning())) return;
++  if (source) {
++    invertRect(x, y, width, height, source);
++    invertRect(x, y, width, height);
++  }
++  // Invert after applying the complementary Green pattern. The original black
++  // letters become white, but the normal 50% Green background stays unchanged.
++  fillRectImpl<Color::HighlightGreen, true, -highlightDither::Green>(x, y, width, height);
++  invertRect(x, y, width, height);
++}
++
+ template <Color C, bool PreserveInk, int Coverage>
+ void GfxRenderer::fillRectImpl(const int x, const int y, const int width, const int height) const {
+   if constexpr (C == Color::Clear) return;
+@@ -3804,6 +3816,42 @@ void GfxRenderer::protectGrayscaleHighlights(const uint8_t* mask) const {
+   }
+ }
+ 
++void GfxRenderer::protectGrayscaleHighlightRect(int x, int y, int width, int height) const {
++  if (renderMode == BW || width <= 0 || height <= 0) return;
++  if (!absoluteGrayPlanes) {
++    // Zero correction in overlay planes; preserve already composed BW ink.
++    fillRect(x, y, width, height, true);
++    return;
++  }
++  const int left = std::max(0, x), top = std::max(0, y);
++  const int right = std::min(getScreenWidth(), x + width), bottom = std::min(getScreenHeight(), y + height);
++  auto* target = getWriteTarget();
++  if (!target || !frameBuffer || left >= right || top >= bottom) return;
++  const bool savedBase = target == frameBuffer;
++  if (savedBase && std::any_of(bwBufferChunks.begin(), bwBufferChunks.end(), [](const uint8_t* p) { return !p; }))
++    return;
++  int ax, ay, bx, by;
++  screenToPanel(left, top, ax, ay);
++  screenToPanel(right - 1, bottom - 1, bx, by);
++  const int x0 = std::min(ax, bx), x1 = std::max(ax, bx);
++  const int origin = getWriteOriginY();
++  const int first = std::max(std::min(ay, by), origin), last = std::min(std::max(ay, by), origin + getWriteRows() - 1);
++  const int byteStart = x0 >> 3, byteEnd = x1 >> 3;
++  const uint8_t head = static_cast<uint8_t>(0xFFu >> (x0 & 7));
++  const uint8_t tail = static_cast<uint8_t>(0xFFu << (7 - (x1 & 7)));
++  for (int row = first; row <= last; ++row) {
++    const size_t physical = static_cast<size_t>(row) * panelWidthBytes;
++    auto* out = target + static_cast<size_t>(row - origin) * panelWidthBytes;
++    for (int byte = byteStart; byte <= byteEnd; ++byte) {
++      const uint8_t mask = (byte == byteStart ? head : 0xFFu) & (byte == byteEnd ? tail : 0xFFu);
++      const size_t at = physical + byte;
++      const uint8_t source = savedBase ? bwBufferChunks[at / BW_BUFFER_CHUNK_SIZE][at % BW_BUFFER_CHUNK_SIZE]
++                                       : frameBuffer[at];
++      out[byte] = (out[byte] & ~mask) | (source & mask);
++    }
++  }
++}
++
+ bool GfxRenderer::storeBwBuffer() {
+   // Allocate and copy each chunk
+   for (size_t i = 0; i < bwBufferChunks.size(); i++) {
+diff --git a/lib/GfxRenderer/GfxRenderer.h b/lib/GfxRenderer/GfxRenderer.h
+index 5b9e2fc37fc54c975b28f67e45aae6a8b3d106d5..3c8be3317f59c01e01d28de750da9a893c2adbf1 100644
+--- a/lib/GfxRenderer/GfxRenderer.h
++++ b/lib/GfxRenderer/GfxRenderer.h
+@@ -583,6 +583,8 @@ class GfxRenderer {
+   // markGrayProtectionRect is called only while composing the main BW target.
+   void markGrayProtectionRect(uint8_t* mask, int x, int y, int width, int height) const;
+   void protectGrayscaleHighlights(const uint8_t* mask) const;
++  void protectGrayscaleHighlightRect(int x, int y, int width, int height) const;
++  void shadeReverseGreenHighlight(int x, int y, int width, int height, const uint8_t* source = nullptr) const;
+   bool storeBwBuffer();    // Returns true if buffer was stored successfully
+   void restoreBwBuffer();  // Restore and free the stored buffer
+   void cleanupGrayscaleWithFrameBuffer() const;
 diff --git a/src/ClippingStore.cpp b/src/ClippingStore.cpp
-index 5c57b44..65d9e7b 100644
+index 5c57b4484fa259edda6930c81461b204d84929c1..65d9e7b2d94dffcb5b86c4a5053dc3c54035ba24 100644
 --- a/src/ClippingStore.cpp
 +++ b/src/ClippingStore.cpp
 @@ -11,6 +11,7 @@
@@ -407,7 +486,7 @@ index 5c57b44..65d9e7b 100644
    if (!clippingIsReadestImport(clip)) return false;
    if (clip.layoutSignature == CLIPPING_READEST_SOURCE_SIGNATURE && clip.sourceStart == start && clip.sourceEnd == end)
 diff --git a/src/ClippingStore.h b/src/ClippingStore.h
-index db073aa..b2f889b 100644
+index db073aa59d520b089575c653563ed6522c70ae72..b2f889bab8249ae09feb30949bd7caf42837ce19 100644
 --- a/src/ClippingStore.h
 +++ b/src/ClippingStore.h
 @@ -2,6 +2,7 @@
@@ -460,7 +539,7 @@ index db073aa..b2f889b 100644
    bool importStockForBook();
    bool readCompanion(const std::string& path, HalFile& core, ClippingRecords& out) const;
 diff --git a/src/activities/ActivityManager.cpp b/src/activities/ActivityManager.cpp
-index 0c3aa00..8c67ddb 100644
+index 0c3aa004156a6a78b07b9ac6ef26b9159414e873..8c67ddb7fef27b4d953bb85331833b5aff5dd43a 100644
 --- a/src/activities/ActivityManager.cpp
 +++ b/src/activities/ActivityManager.cpp
 @@ -37,6 +37,7 @@
@@ -501,7 +580,7 @@ index 0c3aa00..8c67ddb 100644
  }
  
 diff --git a/src/activities/ActivityResult.h b/src/activities/ActivityResult.h
-index f78558c..5f2eda0 100644
+index f78558c2988284794b8fc54e90bfdd2d6e0d1d28..0780a78977159ca478c8eacb73cd3be89ca73cfc 100644
 --- a/src/activities/ActivityResult.h
 +++ b/src/activities/ActivityResult.h
 @@ -159,6 +159,10 @@ struct HighlightPageAction {
@@ -509,14 +588,14 @@ index f78558c..5f2eda0 100644
    int pageOffset = 0;
    bool adjusted = false;
 +#if FREEINK_DEVICE_X4PRO
-+  uint32_t recolorTicket = 0;
++  bool recolor = false;
 +  uint8_t requestedColor = 0;
 +#endif
  };
  
  using ResultVariant =
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index 9f40b66..f6f9a5f 100644
+index 9f40b666a80fa7544d1785695990957bdb6f44f8..e270c54d4ad2aa5c6a5a38f001b9c6319dcc5b38 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
 @@ -5,6 +5,7 @@
@@ -604,7 +683,7 @@ index 9f40b66..f6f9a5f 100644
        }
      }
      resumeReadingPaceTimer("clip_selection_return");
-@@ -6007,16 +6042,98 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -6007,16 +6042,118 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
      MemoryBudget::logHeapShape("clip.after_font_release");
      pendingHeapShapeReaderRedrawStages.fetch_or(HEAP_SHAPE_REDRAW_CLIP, std::memory_order_relaxed);
      if (clippingFeedback) {
@@ -642,11 +721,31 @@ index 9f40b66..f6f9a5f 100644
 +  if (pendingHighlightColor) {
 +    const auto ticket = pendingHighlightColor->ticket;
 +    if (const auto recolor = highlightWrite::takeResult(ticket)) {
-+      {
-+        RenderLock lock(*this);
-+        pendingHighlightColor.reset();
++      RenderLock lock(*this);
++      const auto preview = *pendingHighlightColor;
++      pendingHighlightColor.reset();
++      if (recolor->status != ClippingStore::AddResult::Added) {
++        showHighlightError(tr(STR_CLIPPING_FAILED));  // drop the failed preview
++      } else {
++        const auto page = clippingTouchPage();
++        const auto* saved = CLIPPINGS.clippingAt(preview.index);
++        if (page.revision == preview.revision + 1 && saved && saved->color == preview.color) {
++          if (clippingPageMatches) clippingPageMatches->rekeyColorOnlyRevision(preview.revision, page.revision);
++          auto before = page;
++          before.revision = preview.revision;
++          if (paintedClippingTouchPage == before && paintedHighlightColorTicket == ticket) {
++            // The identical tint is already visible. Keep the saved quote
++            // and every other quote tappable without a second panel update.
++            paintedClippingTouchPage = page;
++            if (freshClippingTouch && freshClippingTouch->page == before) freshClippingTouch->page = page;
++          }
++        }
++        if (paintedClippingTouchPage != page) {
++          if (mappedInput.hasTouch() && SETTINGS.touchReaderControls && page.page >= 0)
++            freshClippingTouch = FreshClippingTouch{page, static_cast<uint32_t>(millis()), std::nullopt};
++          requestUpdate();
++        }
 +      }
-+      if (recolor->status != ClippingStore::AddResult::Added) showHighlightError(tr(STR_CLIPPING_FAILED));
 +    }
 +  }
 +  if (!writeHighlightTicket) return;
@@ -703,7 +802,17 @@ index 9f40b66..f6f9a5f 100644
  void EpubReaderActivity::resetReadingPaceData() {
    stableReadingPace = {};
    lastBookTimeLeftSeconds = 0;
-@@ -7239,6 +7356,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+@@ -7199,6 +7336,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+   stopIndexAhead();
+ #if CROSSINK_APP_CAP_TOUCH
+   paintedClippingTouchPage = {};
++#if FREEINK_DEVICE_X4PRO
++  paintedHighlightColorTicket = 0;
++#endif
+ #endif
+ #if CROSSINK_SCALABLE_FONTS
+   idleTtfReady.store(false, std::memory_order_relaxed);
+@@ -7239,6 +7379,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
    }
  
    const auto showPendingSyncSaveError = [this]() {
@@ -713,7 +822,54 @@ index 9f40b66..f6f9a5f 100644
      if (!pendingSyncSaveError) return;
      pendingSyncSaveError = false;
      GUI.drawPopup(renderer, tr(STR_SAVE_PROGRESS_FAILED));
-@@ -9196,6 +9316,10 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -8817,9 +8960,16 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+   // Optional, render-lifetime physical mask (~48 KiB on X4 Pro), allocated
+   // only for reversed highlights in PSRAM. Reuse it for all gray passes.
+   HeapByteBuffer highlightGrayProtection;
++  ClippingHighlightGeometry::GreenRibbonInk greenInk;
++  const auto protectHighlightGray = [](GfxRenderer& renderer, const uint8_t* mask, const auto& green) {
++    renderer.protectGrayscaleHighlights(mask);
++    green.forEachSpan([&](const ClippingHighlightGeometry::GapRect& r) {
++      renderer.protectGrayscaleHighlightRect(r.x, r.y, r.width, r.height);
++    });
++  };
+   const auto finalizeBufferComposition = [&]() {
+     if (drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft,
+-                               needsTextGrayscale && updatePanel ? &highlightGrayProtection : nullptr) &&
++                               needsTextGrayscale && updatePanel ? &highlightGrayProtection : nullptr, &greenInk) &&
+         !highlightGrayProtection) {
+       // Allocation fallback: retain readable reversed ink if a protection
+       // mask cannot be obtained. Ordinary pages keep their normal smoothing.
+@@ -8872,7 +9022,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+       imageReplayOk = page->renderImages(renderer, fontId, orientedMarginLeft, orientedMarginTop) && imageReplayOk;
+     }
+     finalizeBufferComposition();
+-    renderer.protectGrayscaleHighlights(highlightGrayProtection.get());
++    protectHighlightGray(renderer, highlightGrayProtection.get(), greenInk);
+   };
+   if (pageHasImages && !regionalImageMsb) {
+     // Without a regional pass, prepare the photo before the normal page turn.
+@@ -9064,11 +9214,16 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+   if (needsAnyGrayscale) {
+     ensureGrayscaleStripScratch();
+   }
+-  struct GrayProtectionContext { GfxRenderer* renderer; const uint8_t* mask; };
+-  GrayProtectionContext protection{&renderer, highlightGrayProtection.get()};
++  struct GrayProtectionContext {
++    GfxRenderer& renderer;
++    const uint8_t* mask;
++    const ClippingHighlightGeometry::GreenRibbonInk& green;
++    const decltype(protectHighlightGray)& protect;
++  };
++  GrayProtectionContext protection{renderer, highlightGrayProtection.get(), greenInk, protectHighlightGray};
+   const auto protectGrayPlane = [](void* context) {
+     const auto& value = *static_cast<GrayProtectionContext*>(context);
+-    value.renderer->protectGrayscaleHighlights(value.mask);
++    value.protect(value.renderer, value.mask, value.green);
+   };
+   bool imageReplayFailed = false;
+   if (EpubGrayscale::runTiledGrayscalePass(renderer, *page, fontId, orientedMarginLeft, orientedMarginTop,
+@@ -9196,6 +9351,10 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
    bool replay = false;
    if (freshClippingTouch) {
      const auto point = freshClippingTouch->tap;
@@ -724,7 +880,7 @@ index 9f40b66..f6f9a5f 100644
      freshClippingTouch.reset();
      if (!tapped && point) {
        touchX = point->x;
-@@ -9209,7 +9333,14 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9209,7 +9368,14 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
    int64_t bestDistance = std::numeric_limits<int64_t>::max();
    for (size_t i = 0; i < currentPageClippingTouchTargetCount && i < currentPageClippingTouchTargets.size(); ++i) {
      const auto& target = currentPageClippingTouchTargets[i];
@@ -740,7 +896,7 @@ index 9f40b66..f6f9a5f 100644
  
      const int expandedWidth = std::max<int>(target.width, TOUCH_FOOTNOTE_TARGET_SIZE);
      const int expandedHeight = std::max<int>(target.height, TOUCH_FOOTNOTE_TARGET_SIZE);
-@@ -9234,29 +9365,42 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9234,29 +9400,48 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
      }
    }
  
@@ -778,7 +934,13 @@ index 9f40b66..f6f9a5f 100644
      RenderLock lock(*this);
      if (!section || !epub) return;
 -    page = section->loadPageFromSectionFile();
-+    if (!provisionalTarget) page = section->loadPageFromSectionFile();
++    if (!provisionalTarget) {
++      // The off-screen matching page is optional. Release it before loading
++      // the popup's visible page; matching can resume after the popup exits.
++      clippingPreparePage.reset();
++      clippingPreparePageNumber = -1;
++      page = section->loadPageFromSectionFile();
++    }
      layout = computeReaderViewportLayout(renderer, automaticPageTurnActive);
      hint = section->pageCount > 1 ? static_cast<float>(section->currentPage) / (section->pageCount - 1) : -1.0f;
    }
@@ -787,7 +949,7 @@ index 9f40b66..f6f9a5f 100644
    // One modal page and <=28 KiB geometry, owned only during adjustment. The
    // object itself is small; allocation must remain fallible on C3 devices.
    auto editor = makeUniqueNoThrow<OnPageHighlightActivity>(
-@@ -9270,9 +9414,30 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
+@@ -9270,9 +9455,44 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
          return self->section->loadPage(target);
        });
    if (!editor) { LOG_ERR("CLIP", "Cannot allocate on-page highlight editor"); return; }
@@ -804,11 +966,25 @@ index 9f40b66..f6f9a5f 100644
    startActivityForResult(std::move(editor), [this](const ActivityResult& result) {
      if (const auto* action = std::get_if<HighlightPageAction>(&result.data)) {
 +#if FREEINK_DEVICE_X4PRO
-+      if (action->recolorTicket) {
++      if (action->recolor) {
 +        {
 +          RenderLock lock(*this);
-+          pendingHighlightColor = PendingHighlightColor{action->recolorTicket, CLIPPINGS.contentRevision(),
-+             action->clippingIndex, static_cast<ClippingColor>(action->requestedColor)};
++          const auto index = action->clippingIndex;
++          const auto requested = static_cast<ClippingColor>(action->requestedColor);
++          const auto* saved = CLIPPINGS.clippingAt(index);
++          if (!saved) {
++            showHighlightError(tr(STR_CLIPPING_FAILED));
++          } else if (saved->color != requested) {
++            highlightWrite::Request save;
++            save.kind = highlightWrite::Request::Kind::Color;
++            save.index = index;
++            save.color = requested;
++            const auto ticket = highlightWrite::submit(std::move(save));
++            if (ticket)
++              pendingHighlightColor = PendingHighlightColor{ticket, CLIPPINGS.contentRevision(), index, requested};
++            else
++              showHighlightError(tr(STR_CLIPPING_FAILED));
++          }
 +        }
 +        resumeReadingPaceTimer("highlight_recolor");
 +        requestUpdate();
@@ -818,7 +994,7 @@ index 9f40b66..f6f9a5f 100644
        if (action->adjusted) {
          {
            RenderLock lock(*this);
-@@ -9294,6 +9459,9 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
+@@ -9294,6 +9514,9 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
  }
  
  void EpubReaderActivity::showClippingEditor(const size_t clippingIndex) {
@@ -828,12 +1004,17 @@ index 9f40b66..f6f9a5f 100644
    if (clippingIndex >= CLIPPINGS.clippingCount()) return;
  
    const float hint = section && section->pageCount > 1
-@@ -9517,7 +9685,15 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
+@@ -9516,8 +9739,19 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
+ }
  
  bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int fontId, const int orientedMarginTop,
-                                                 const int orientedMarginLeft, HeapByteBuffer* grayProtection) {
+-                                                const int orientedMarginLeft, HeapByteBuffer* grayProtection) {
 -  if (!section || !CLIPPINGS.hasClippings() || renderer.getRenderMode() != GfxRenderer::BW) return false;
-+  if (!section || renderer.getRenderMode() != GfxRenderer::BW) return false;
++                                                const int orientedMarginLeft, HeapByteBuffer* grayProtection,
++                                                ClippingHighlightGeometry::GreenRibbonInk* greenInk) {
++  if (renderer.getRenderMode() != GfxRenderer::BW) return false;
++  if (greenInk) greenInk->reset();
++  if (!section) return false;
 +#if FREEINK_DEVICE_X4PRO
 +  const auto* pending = writeHighlightPreview && writeHighlightPage.revision == CLIPPINGS.contentRevision() &&
 +                                writeHighlightPage.layout == section->layoutSignature() &&
@@ -845,7 +1026,7 @@ index 9f40b66..f6f9a5f 100644
  
  #if CROSSINK_APP_CAP_TOUCH
    currentPageClippingTouchTargets.fill({});
-@@ -9534,6 +9710,21 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -9534,6 +9768,21 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
      prepared = &cache->claim(section->currentPage);
    }
    if (!prepared->ready) collectClippingPageMatches(page, *prepared, false);
@@ -867,7 +1048,7 @@ index 9f40b66..f6f9a5f 100644
    const auto& matches = prepared->matches;
    const auto& matchClippingIndices = prepared->clippingIndices;
    const uint16_t matchCount = prepared->count;
-@@ -9542,10 +9733,19 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -9542,10 +9791,22 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
    std::array<ClippingColor, CLIPPING_MAX_PAGE_MATCHES> colors{};
    bool needsLightInk = false;
    for (uint16_t i = 0; i < matchCount; ++i) {
@@ -883,7 +1064,10 @@ index 9f40b66..f6f9a5f 100644
 +      auto color = clip->color;
 +#if FREEINK_DEVICE_X4PRO
 +      if (pendingHighlightColor && pendingHighlightColor->revision == CLIPPINGS.contentRevision() &&
-+          pendingHighlightColor->index == matchClippingIndices[i]) color = pendingHighlightColor->color;
++          pendingHighlightColor->index == matchClippingIndices[i]) {
++        color = pendingHighlightColor->color;
++        paintedHighlightColorTicket = pendingHighlightColor->ticket;
++      }
 +#endif
 +      colors[i] = color;
 +      needsLightInk |= color == ClippingColor::Solid || color == ClippingColor::DarkGrey;
@@ -891,11 +1075,92 @@ index 9f40b66..f6f9a5f 100644
      }
    }
    if (needsLightInk && grayProtection) {
+@@ -9649,10 +9910,40 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+       }
+     }
+   }
+-  const auto paintMarker = [&](const ClippingHighlightGeometry::GapRect& rect, int owner) {
++  const auto shadeGreenNormally = [&](const ClippingHighlightGeometry::GapRect& r) {
++    renderer.shadeRect(r.x, r.y, r.width, r.height, Color::HighlightGreen);
++  };
++  const auto paintMarker = [&](const ClippingHighlightGeometry::GapRect& rect, int owner, const PageTextLine& line) {
+     ClippingHighlightGeometry::paintSeparated(
+         rect, contourSeams, owner, [&](const ClippingHighlightGeometry::GapRect& piece) {
+           const auto color = colors[owner];
++          if (color == ClippingColor::Green && greenInk) {
++            auto green = piece;
++            // Deferred Green spans must retain the per-table-cell clip even
++            // after the normal renderer clip scope for the word has ended.
++            if (line.clipWidth > 0 && line.clipHeight > 0) {
++              const int left = orientedMarginLeft + line.clipX, top = orientedMarginTop + line.clipY;
++              const int right = std::min(green.x + green.width, left + line.clipWidth);
++              const int bottom = std::min(green.y + green.height, top + line.clipHeight);
++              green.x = std::max(green.x, left);
++              green.y = std::max(green.y, top);
++              green.width = right - green.x;
++              green.height = bottom - green.y;
++            }
++            if (!greenInk->fallback && !greenInk->add(green)) {
++              // Extremely fragmented tables must not increase heap use or
++              // lose highlights. Use the old low-memory shading on this page.
++              if (line.clipWidth > 0 && line.clipHeight > 0) renderer.endTextClip();
++              greenInk->forEachSpan(shadeGreenNormally);
++              if (line.clipWidth > 0 && line.clipHeight > 0)
++                renderer.beginTextClip(orientedMarginLeft + line.clipX, orientedMarginTop + line.clipY,
++                                       line.clipWidth, line.clipHeight);
++              greenInk->count = 0;
++              greenInk->fallback = true;
++            }
++            if (greenInk->fallback) shadeGreenNormally(green);
++            return;
++          }
+           if (grayProtection && *grayProtection &&
+               (color == ClippingColor::Solid || color == ClippingColor::DarkGrey))
+             renderer.markGrayProtectionRect(grayProtection->get(), piece.x, piece.y, piece.width, piece.height);
+@@ -9782,9 +10073,9 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+         // close the outer top/bottom gutter on a one-line clipping.
+         gap.y = marker.y;
+         gap.height = marker.height;
+-        paintMarker(gap, matchIndex);
++        paintMarker(gap, matchIndex, line);
+       }
+-      paintMarker(marker, matchIndex);
++      paintMarker(marker, matchIndex, line);
+       int hitLeft = wordX, hitRight = wordX + wordW;
+       const int limitLeft = line.clipWidth > 0 ? std::max(bezelLeft, orientedMarginLeft + line.clipX) : bezelLeft;
+       const int limitRight = line.clipWidth > 0 ? std::min(renderer.getScreenWidth() - bezelRight,
+@@ -9793,7 +10084,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+       const auto continuation = [&](bool left) {
+         const auto tip = ClippingHighlightGeometry::continuationTip(marker, left, limitLeft, limitRight);
+         ClippingHighlightGeometry::paintContinuation(
+-            tip, left, [&](const ClippingHighlightGeometry::GapRect& row) { paintMarker(row, matchIndex); });
++            tip, left, [&](const ClippingHighlightGeometry::GapRect& row) { paintMarker(row, matchIndex, line); });
+         if (tip.width > 0) {
+           hitLeft = std::min(hitLeft, tip.x);
+           hitRight = std::max(hitRight, tip.x + tip.width);
+@@ -9818,6 +10109,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+         }
+       }
+ #endif
++      if (clipped) renderer.endTextClip();
+       previousMatchIndex = matchIndex;
+       previousHighlight = currentHighlight;
+       previousHighlightBlock = &block;
+@@ -9829,6 +10121,9 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+     return true;
+   });
+ 
++  if (greenInk) greenInk->forEachUnionBand([&](const ClippingHighlightGeometry::GapRect& r) {
++    renderer.shadeReverseGreenHighlight(r.x, r.y, r.width, r.height, original.get());
++  });
+ #if CROSSINK_APP_CAP_TOUCH
+   for (uint16_t i = 0; i < matchCount && currentPageClippingTouchTargetCount < currentPageClippingTouchTargets.size();
+        ++i) {
 diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
-index 14d192d..6c1e969 100644
+index 14d192d1acd709e280ff5a78f264f7e26cd28717..27d78d1068e0c4d07a97d285aa84deba8973b591 100644
 --- a/src/activities/reader/EpubReaderActivity.h
 +++ b/src/activities/reader/EpubReaderActivity.h
-@@ -395,6 +395,24 @@ class EpubReaderActivity final : public Activity {
+@@ -395,6 +395,25 @@ class EpubReaderActivity final : public Activity {
    // Main-loop-only; retains at most one tap during the existing post-save redraw.
    std::optional<FreshClippingTouch> freshClippingTouch;
    ClippingTouchPage clippingTouchPage() const;
@@ -911,6 +1176,7 @@ index 14d192d..6c1e969 100644
 +    ClippingColor color;
 +  };
 +  std::optional<PendingHighlightColor> pendingHighlightColor;  // RenderLock
++  uint32_t paintedHighlightColorTicket = 0;  // RenderLock; preview visited by the latest page draw
 +  const char* writeHighlightNotice = nullptr;
 +  uint32_t writeHighlightNoticeDeadline = 0;
 +  void pollHighlightWrite();
@@ -920,17 +1186,18 @@ index 14d192d..6c1e969 100644
  #endif
    using SavedPosition = EpubLinkReturnState::Position;
    static constexpr int MAX_FOOTNOTE_DEPTH = EpubLinkReturnState::MAX_DEPTH;
-@@ -491,7 +509,8 @@ class EpubReaderActivity final : public Activity {
+@@ -491,7 +510,9 @@ class EpubReaderActivity final : public Activity {
                        int orientedMarginBottom, int orientedMarginLeft, bool updatePanel);
    bool ensureGrayscaleStripScratch();
    void releaseGrayscaleStripScratch(bool force = false);
 -  bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft, HeapByteBuffer* grayProtection = nullptr);
 +  bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft,
-+                              HeapByteBuffer* grayProtection = nullptr);
++                              HeapByteBuffer* grayProtection = nullptr,
++                              ClippingHighlightGeometry::GreenRibbonInk* greenInk = nullptr);
    void renderStatusBar() const;
    void refreshChapterGroupEstimate(uint16_t viewportWidth, uint16_t viewportHeight);
    bool resolveChapterGroupPageProgress(int& currentPage, int& pageCount, float& chapterProgress,
-@@ -608,7 +627,7 @@ class EpubReaderActivity final : public Activity {
+@@ -608,7 +629,7 @@ class EpubReaderActivity final : public Activity {
    bool handleTouchFootnoteLink(int touchX, int touchY);
    bool handleTouchClippingTap(bool tapped, int touchX, int touchY);
    void showClippingEditor(size_t clippingIndex);
@@ -939,8 +1206,150 @@ index 14d192d..6c1e969 100644
  #endif
    void suppressPowerShortcutRelease();
    bool consumeLongPowerButtonRelease();
+diff --git a/src/activities/reader/EpubReaderClippingListActivity.cpp b/src/activities/reader/EpubReaderClippingListActivity.cpp
+index fd5ff7ca75f06960d8af2ec7676a407ef74a9121..459b8b37b44eef8c622b25aeaf9e20861c5c0dcd 100644
+--- a/src/activities/reader/EpubReaderClippingListActivity.cpp
++++ b/src/activities/reader/EpubReaderClippingListActivity.cpp
+@@ -35,6 +35,8 @@ constexpr int DETAIL_BOTTOM_RESERVE = 55;
+ constexpr int DETAIL_LINE_GAP = 6;
+ constexpr int TOUCH_DETAIL_BUTTON_HEIGHT = 52;
+ constexpr int TOUCH_DETAIL_PAGE_LABEL_RESERVE = 24;
++constexpr int LIST_FOOTER_HEIGHT = 88;
++constexpr int TOUCH_LIST_FOOTER_HEIGHT = 100;
+ 
+ Rect clippingHeaderRect(const GfxRenderer& renderer, const Rect& safe, const MappedInputManager& mappedInput) {
+   return TouchHeaderBackButton::headerRect(renderer, mappedInput, safe);
+@@ -405,6 +407,30 @@ void EpubReaderClippingListActivity::turnListPage(const bool next) {
+   requestUpdate();
+ }
+ 
++Rect EpubReaderClippingListActivity::chapterJumpButton(const bool last) const {
++  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
++  return Rect{last ? safe.x + safe.width - 50 : safe.x + 6, safe.y + safe.height - 98, 44, 44};
++}
++
++HighlightChapterGroups::JumpTargets EpubReaderClippingListActivity::chapterJumpTargets() const {
++  const int selected = listNav.selected.load();
++  const int top = listNav.top;
++  // Swiping scrolls without changing focus. Once the selection leaves the
++  // viewport, scope the buttons to the chapter at the top of the visible list.
++  const int anchor = selected >= top && selected - top < visibleRows ? selected : top;
++  return chapterGroups.jumpTargets(anchor);
++}
++
++void EpubReaderClippingListActivity::jumpToChapterEnd(const bool last) {
++  RenderLock lock(*this);
++  if (groupsRevision != CLIPPINGS.contentRevision()) return;
++  const auto targets = chapterJumpTargets();
++  const int row = last ? targets.last : targets.first;
++  if (row < 0) return;
++  listNav.requestSelection(row);
++  requestUpdate();
++}
++
+ void EpubReaderClippingListActivity::renderListFooter() {
+   if (CLIPPINGS.hasLoadError()) return;
+   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+@@ -413,6 +439,21 @@ void EpubReaderClippingListActivity::renderListFooter() {
+   snprintf(count, sizeof(count), tr(STR_CLIPPINGS_COUNT_FORMAT), static_cast<unsigned>(filteredCount));
+   renderer.drawText(UI_10_FONT_ID, safe.x + (safe.width - renderer.getTextWidth(UI_10_FONT_ID, count)) / 2,
+                     safe.y + safe.height - 82, count);
++  if (mappedInput.hasTouchHardware()) {
++    const auto targets = chapterJumpTargets();
++    for (const bool last : {false, true}) {
++      if ((last ? targets.last : targets.first) < 0) continue;
++      const Rect rect = chapterJumpButton(last);
++      const int x = rect.x + rect.width / 2;
++      const int y = rect.y + rect.height / 2;
++      const int direction = last ? 1 : -1;
++      renderer.drawRoundedRect(rect.x, rect.y, rect.width, rect.height, 1, 5, true);
++      const int xs[] = {x - 6, x, x + 6};
++      const int ys[] = {y - direction * 5, y + direction * 3, y - direction * 5};
++      renderer.fillPolygon(xs, ys, 3, true);
++      renderer.drawLine(x - 7, y + direction * 8, x + 7, y + direction * 8, 2, true);
++    }
++  }
+   const int y = safe.y + safe.height - 28 - renderer.getLineHeight(UI_10_FONT_ID) / 2;
+   char page[48];
+   snprintf(page, sizeof(page), tr(STR_CLIPPINGS_PAGE_FORMAT), paging.page(), paging.pages());
+@@ -578,6 +619,15 @@ void EpubReaderClippingListActivity::loop() {
+     return;
+   }
+ 
++  if (uiReady && mappedInput.hasTouchHardware()) {
++    for (const bool last : {false, true}) {
++      const Rect rect = chapterJumpButton(last);
++      if (mappedInput.wasTapInRect(rect.x, rect.y, rect.width, rect.height)) {
++        jumpToChapterEnd(last);
++        return;
++      }
++    }
++  }
+   for (const bool next : {false, true}) {
+     const auto rect = listPageButton(next);
+     if (mappedInput.wasTapInRect(rect.x, rect.y, rect.width, rect.height)) {
+@@ -641,10 +691,11 @@ void EpubReaderClippingListActivity::buildListScreen(UiApp::ScreenType& screen)
+   if (groupsRevision != CLIPPINGS.contentRevision()) rebuildGroups();
+   const auto& metrics = UITheme::getInstance().getMetrics();
+   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
++  const int footerHeight = mappedInput.hasTouchHardware() ? TOUCH_LIST_FOOTER_HEIGHT : LIST_FOOTER_HEIGHT;
+   screen.setContentMargin(fui::Insets{
+       static_cast<int16_t>(TouchHeaderBackButton::contentTop(renderer, mappedInput, safe.y)),
+       static_cast<int16_t>(renderer.getScreenWidth() - safe.x - safe.width),
+-      static_cast<int16_t>(renderer.getScreenHeight() - safe.y - safe.height + 88), static_cast<int16_t>(safe.x)});
++      static_cast<int16_t>(renderer.getScreenHeight() - safe.y - safe.height + footerHeight), static_cast<int16_t>(safe.x)});
+   screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
+   const size_t count = chapterGroups.rows.size();
+   if (CLIPPINGS.hasLoadError()) {
+diff --git a/src/activities/reader/EpubReaderClippingListActivity.h b/src/activities/reader/EpubReaderClippingListActivity.h
+index d94097d3ede402a85aaad469d3c3f6c64be25288..830cab8a642744b4dc32cc886cf4a8f8e54c42cc 100644
+--- a/src/activities/reader/EpubReaderClippingListActivity.h
++++ b/src/activities/reader/EpubReaderClippingListActivity.h
+@@ -44,6 +44,9 @@ class EpubReaderClippingListActivity final : public Activity {
+   void editSelectedClipping();
+   Rect listPageButton(bool next) const;
+   void turnListPage(bool next);
++  Rect chapterJumpButton(bool last) const;
++  HighlightChapterGroups::JumpTargets chapterJumpTargets() const;
++  void jumpToChapterEnd(bool last);
+   void renderListFooter();
+   void activateRow(bool longPress = false, bool ignoreInitialConfirmRelease = false);
+   std::string groupTitle(size_t index) const;
+diff --git a/src/activities/reader/HighlightChapterGroups.h b/src/activities/reader/HighlightChapterGroups.h
+index 5befea651a8de85a3b2928f9b26be09e42415506..82b48c36197082befce8c6c0aaed391aef8b3721 100644
+--- a/src/activities/reader/HighlightChapterGroups.h
++++ b/src/activities/reader/HighlightChapterGroups.h
+@@ -15,6 +15,10 @@ class HighlightChapterGroups {
+     uint32_t count;
+     bool open = false;
+   };
++  struct JumpTargets {
++    int first = -1;
++    int last = -1;
++  };
+   std::vector<Entry> entries;
+   std::vector<Group> groups;
+   // Negative values identify headers; nonnegative values are ORIGINAL clipping indexes.
+@@ -54,6 +58,17 @@ class HighlightChapterGroups {
+     }
+   }
+   bool header(int row) const { return row >= 0 && row < static_cast<int>(rows.size()) && rows[row] < 0; }
++  JumpTargets jumpTargets(const int row) const {
++    if (row < 0 || row >= static_cast<int>(rows.size())) return {};
++    int headerRow = row;
++    while (headerRow > 0 && rows[headerRow] >= 0) --headerRow;
++    if (!header(headerRow)) return {};
++    const auto& group = groups[static_cast<size_t>(-rows[headerRow] - 1)];
++    if (!group.open || group.count < 2) return {};
++    const int first = headerRow + 1;
++    const int last = headerRow + static_cast<int>(group.count);
++    return {row == first ? -1 : first, row == last ? -1 : last};
++  }
+   void toggle(int row) {
+     if (!header(row)) return;
+     const size_t group = static_cast<size_t>(-rows[row] - 1);
 diff --git a/src/activities/reader/HighlightEditActivity.cpp b/src/activities/reader/HighlightEditActivity.cpp
-index 4255090..edf8278 100644
+index 4255090ea1a2a04f77f0ecff30a074662f4b922a..edf8278cd38943b7621bf6f541930b8c05d89cb2 100644
 --- a/src/activities/reader/HighlightEditActivity.cpp
 +++ b/src/activities/reader/HighlightEditActivity.cpp
 @@ -1,4 +1,5 @@
@@ -1020,7 +1429,7 @@ index 4255090..edf8278 100644
    const char* labels[] = {tr(STR_DELETE), tr(STR_OPEN), tr(STR_SAVE), tr(STR_HIGHLIGHT_LIGHT_GREY),
                            tr(STR_HIGHLIGHT_GREEN), tr(STR_HIGHLIGHT_DARK_GREY), tr(STR_HIGHLIGHT_BLACK)};
 diff --git a/src/activities/reader/HighlightEditActivity.h b/src/activities/reader/HighlightEditActivity.h
-index 051ad34..1979d12 100644
+index 051ad345cb344bf7bbcf3897da7910b102f65f55..1979d127c81ecd85695665255871d0f3199eea68 100644
 --- a/src/activities/reader/HighlightEditActivity.h
 +++ b/src/activities/reader/HighlightEditActivity.h
 @@ -42,6 +42,10 @@ class HighlightEditActivity final : public Activity {
@@ -1035,7 +1444,7 @@ index 051ad34..1979d12 100644
    int previewPages = 1;
    Rect buttonRect(int button) const;
 diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
-index 9db1061..2bba90d 100644
+index 9db106193d61d67ef0115a32da93373f0e0dda2c..e41692a5227d671b42e0b6c48734a547ee005e5c 100644
 --- a/src/activities/reader/OnPageHighlightActivity.cpp
 +++ b/src/activities/reader/OnPageHighlightActivity.cpp
 @@ -1,4 +1,5 @@
@@ -1123,7 +1532,7 @@ index 9db1061..2bba90d 100644
      if (failed)
        requestUpdate();
      else {
-@@ -441,45 +490,105 @@ void OnPageHighlightActivity::loop() {
+@@ -441,45 +490,97 @@ void OnPageHighlightActivity::loop() {
        return;
      }
      if (const auto item = toolbar.indexAt(x, y)) {
@@ -1175,19 +1584,11 @@ index 9db1061..2bba90d 100644
 +    case HighlightToolbar::Action::Solid: {
 +      RenderLock lock(*this);
 +#if FREEINK_DEVICE_X4PRO
-+      highlightWrite::Request save;
-+      save.kind = highlightWrite::Request::Kind::Color;
-+      save.index = index;
-+      save.color = static_cast<ClippingColor>(action);
-+      const uint32_t ticket = highlightWrite::submit(std::move(save));
-+      saveFailed = failed = !ticket;
-+      if (ticket) {
-+        setResult(HighlightPageAction{false, static_cast<uint16_t>(index), 0, 0, pageOffset, false, ticket,
-+                                      static_cast<uint8_t>(action)});
-+        finish();
-+      } else {
-+        requestUpdate();
-+      }
++      // The parent starts the worker only after this popup's Page and word
++      // geometry have been destroyed, so they don't overlap the save snapshot.
++      setResult(HighlightPageAction{false, static_cast<uint16_t>(index), 0, 0, pageOffset, false, true,
++                                    static_cast<uint8_t>(action)});
++      finish();
 +#else
 +      if (CLIPPINGS.setColor(index, static_cast<ClippingColor>(action))) {
 +        finish();
@@ -1262,7 +1663,7 @@ index 9db1061..2bba90d 100644
  void OnPageHighlightActivity::HandleSnapshot::capture(GfxRenderer& renderer, const Rect& handle, int stemY) {
    rect = Rect{};
    valid = true;
-@@ -499,12 +608,17 @@ void OnPageHighlightActivity::render(RenderLock&&) {
+@@ -499,12 +600,17 @@ void OnPageHighlightActivity::render(RenderLock&&) {
    if (closeAfterAdjustment) return;
    updateDrag();
    paintedDragX.store(dragX.load()); paintedDragY.store(dragY.load());
@@ -1281,7 +1682,7 @@ index 9db1061..2bba90d 100644
      renderer.clearScreen();
    if (page && !incremental) {
      const GfxRenderer::TextWeightScope weight(renderer, SETTINGS.textWeightOffset());
-@@ -517,6 +631,9 @@ void OnPageHighlightActivity::render(RenderLock&&) {
+@@ -517,6 +623,9 @@ void OnPageHighlightActivity::render(RenderLock&&) {
    firstHandle = Rect{};
    lastHandle = Rect{};
    Rect selection{};
@@ -1291,7 +1692,7 @@ index 9db1061..2bba90d 100644
    int firstStemY = 0, lastStemY = 0;
    if (ready && wordCount) {
      SelectionRibbon::paintDelta(
-@@ -598,11 +715,24 @@ void OnPageHighlightActivity::render(RenderLock&&) {
+@@ -598,11 +707,24 @@ void OnPageHighlightActivity::render(RenderLock&&) {
        if (i >= toolbar.columns)
          renderer.drawLine(button.x + 10, button.y, button.x + button.width - 10, button.y, 1, true);
        const auto* selected = CLIPPINGS.clippingAt(index);
@@ -1318,7 +1719,7 @@ index 9db1061..2bba90d 100644
    paintedRange = range;
    dragFrameReady = dragging.load();
 diff --git a/src/activities/reader/OnPageHighlightActivity.h b/src/activities/reader/OnPageHighlightActivity.h
-index 80aa368..dfc1ce1 100644
+index 80aa36849d20618fbef8f90f04b8e295df6a51f8..dfc1ce11739664c7d8629e5818b01ab6251ba20e 100644
 --- a/src/activities/reader/OnPageHighlightActivity.h
 +++ b/src/activities/reader/OnPageHighlightActivity.h
 @@ -19,6 +19,14 @@ class OnPageHighlightActivity final : public Activity {
@@ -1369,8 +1770,115 @@ index 80aa368..dfc1ce1 100644
    void updateDrag();
    void saveRange();
    bool buildWords();
+diff --git a/src/clippings/ClippingHighlightGeometry.h b/src/clippings/ClippingHighlightGeometry.h
+index 7d37b33093bad9a08d777450519a1fdb70dc5bc7..8fbd930be4d9b2f1619af3e49a452ee20b34872d 100644
+--- a/src/clippings/ClippingHighlightGeometry.h
++++ b/src/clippings/ClippingHighlightGeometry.h
+@@ -38,6 +38,87 @@ struct GapRect {
+   int height = 0;
+ };
+ 
++// Compact render-lifetime geometry, not an ink buffer. Neighboring
++// words with the same ribbon band collapse into one span. 192 descriptors
++// (1.5 KiB) cover long highlights and continuation tips on a small display.
++struct GreenRibbonInk {
++  struct Span { int16_t left, right, top, bottom; };
++  std::array<Span, 192> spans;
++  uint16_t count = 0;
++  bool fallback = false;
++
++  void reset() { count = 0; fallback = false; }
++
++  bool add(const GapRect& rect) {
++    if (rect.width <= 0 || rect.height <= 0) return true;
++    Span next{static_cast<int16_t>(rect.x), static_cast<int16_t>(rect.x + rect.width),
++              static_cast<int16_t>(rect.y), static_cast<int16_t>(rect.y + rect.height)};
++    for (uint16_t i = 0; i < count;) {
++      const auto& span = spans[i];
++      if (span.top == next.top && span.bottom == next.bottom && span.left <= next.right && span.right >= next.left) {
++        next.left = std::min(next.left, span.left);
++        next.right = std::max(next.right, span.right);
++      } else if (span.left == next.left && span.right == next.right && span.top <= next.bottom &&
++                 span.bottom >= next.top) {
++        next.top = std::min(next.top, span.top);
++        next.bottom = std::max(next.bottom, span.bottom);
++      } else {
++        ++i;
++        continue;
++      }
++      spans[i] = spans[--count];
++      i = 0;
++    }
++    if (count == spans.size()) return false;
++    spans[count++] = next;
++    return true;
++  }
++
++  template <class Paint>
++  void forEachSpan(Paint&& paint) const {
++    for (uint16_t i = 0; i < count; ++i) {
++      const auto& r = spans[i];
++      paint(GapRect{r.left, r.top, r.right - r.left, r.bottom - r.top});
++    }
++  }
++
++  // Paint every pixel at most once: compact and heavily wrapped ribbons can
++  // overlap vertically, and blindly reversing the intersection twice would
++  // darken the highlighted letters.
++  template <class Paint>
++  void forEachUnionBand(Paint&& paint) const {
++    int y = std::numeric_limits<int16_t>::max();
++    for (uint16_t i = 0; i < count; ++i) y = std::min<int>(y, spans[i].top);
++    while (y < std::numeric_limits<int16_t>::max()) {
++      int end = std::numeric_limits<int16_t>::max();
++      for (uint16_t i = 0; i < count; ++i) {
++        const auto& r = spans[i];
++        if (r.top > y) end = std::min<int>(end, r.top);
++        else if (r.bottom > y) end = std::min<int>(end, r.bottom);
++      }
++      for (int x = std::numeric_limits<int16_t>::min();;) {
++        int left = std::numeric_limits<int16_t>::max();
++        for (uint16_t i = 0; i < count; ++i) {
++          const auto& r = spans[i];
++          if (r.top <= y && r.bottom > y && r.left >= x) left = std::min<int>(left, r.left);
++        }
++        if (left == std::numeric_limits<int16_t>::max()) break;
++        int right = left, oldRight;
++        do {
++          oldRight = right;
++          for (uint16_t i = 0; i < count; ++i) {
++            const auto& r = spans[i];
++            if (r.top <= y && r.bottom > y && r.left <= right && r.right > right) right = r.right;
++          }
++        } while (oldRight != right);
++        paint(GapRect{left, y, right - left, end - y});
++        x = right;
++      }
++      y = end;
++    }
++  }
++};
++
+ // A ribbon is continuous between wrapped lines. Only its outer boundary
+ // receives a gutter; spacing is never inserted between lines of one clipping.
+ inline constexpr int BoundaryInset = 1;
+diff --git a/src/clippings/ClippingPageMatchCache.h b/src/clippings/ClippingPageMatchCache.h
+index 5357e5ebd46cbdd51e1e8942d5226d38cc7a636f..9f79cabaace757753906b0adfeb5000a9f490cba 100644
+--- a/src/clippings/ClippingPageMatchCache.h
++++ b/src/clippings/ClippingPageMatchCache.h
+@@ -48,6 +48,10 @@ class ClippingPageMatchCache {
+     tick = 0;
+     return true;
+   }
++  // A color-only commit preserves ordered indexes and all stored geometry.
++  void rekeyColorOnlyRevision(uint32_t before, uint32_t after) {
++    if (key.revision == before) key.revision = after;
++  }
+   Entry* find(int page) {
+     for (auto& entry : entries) {
+       if (entry.page == page) {
 diff --git a/src/clippings/HighlightMerge.cpp b/src/clippings/HighlightMerge.cpp
-index b7fd3db..8999937 100644
+index b7fd3db66d06d76506812c93948c2a9819c8d096..89999372050650825849bb1fcbdcfe2c71d9e88d 100644
 --- a/src/clippings/HighlightMerge.cpp
 +++ b/src/clippings/HighlightMerge.cpp
 @@ -36,12 +36,12 @@ struct Plan {
@@ -1488,7 +1996,7 @@ index b7fd3db..8999937 100644
                                 metadata.paragraphIndex, text, metadata.tableSelection, metadata.layoutSignature, &index,
                                 metadata.color, metadata.sourceStart, metadata.sourceEnd);
 diff --git a/src/clippings/HighlightMerge.h b/src/clippings/HighlightMerge.h
-index caabbd7..cd12c08 100644
+index caabbd7530a3b8f7f29598b28e4c7f2a5deacb04..cd12c0898207667e0ebfc22ce636893cf6cbf98f 100644
 --- a/src/clippings/HighlightMerge.h
 +++ b/src/clippings/HighlightMerge.h
 @@ -11,9 +11,11 @@ namespace HighlightMerge {
@@ -1507,7 +2015,7 @@ index caabbd7..cd12c08 100644
  }  // namespace HighlightMerge
 diff --git a/src/clippings/HighlightWriteTask.cpp b/src/clippings/HighlightWriteTask.cpp
 new file mode 100644
-index 0000000..63842d4
+index 0000000000000000000000000000000000000000..63842d4486a52f89522c9b20dde43d1718b3ff9d
 --- /dev/null
 +++ b/src/clippings/HighlightWriteTask.cpp
 @@ -0,0 +1,143 @@
@@ -1656,7 +2164,7 @@ index 0000000..63842d4
 +#endif
 diff --git a/src/clippings/HighlightWriteTask.h b/src/clippings/HighlightWriteTask.h
 new file mode 100644
-index 0000000..8fd5804
+index 0000000000000000000000000000000000000000..8fd5804dda573f9c1532b854c88c892365c15d52
 --- /dev/null
 +++ b/src/clippings/HighlightWriteTask.h
 @@ -0,0 +1,43 @@
@@ -1704,7 +2212,7 @@ index 0000000..8fd5804
 +
 +}  // namespace highlightWrite
 diff --git a/src/main.cpp b/src/main.cpp
-index 69c1bc2..a48de0d 100644
+index 69c1bc227a1afdcb2ed2ae62f81bce104a8718aa..a48de0d20a1f9ad6c9a08eeaf3942df677ecbc04 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
 @@ -1,3 +1,4 @@
@@ -1753,8 +2261,195 @@ index 69c1bc2..a48de0d 100644
    static unsigned long lastMemPrint = 0;
  
  #ifndef SIMULATOR
+diff --git a/src/simulator/ClippingSelectionSmokeTest.cpp b/src/simulator/ClippingSelectionSmokeTest.cpp
+index 994efafd7b7c4efb68926078ecaef859c7a31344..0a94f97fb7ce7a78665899de25318ac4a1d00e9d 100644
+--- a/src/simulator/ClippingSelectionSmokeTest.cpp
++++ b/src/simulator/ClippingSelectionSmokeTest.cpp
+@@ -20,6 +20,7 @@
+ #include "activities/reader/DictionaryDefinitionActivity.h"
+ #include "activities/reader/DictionaryWordSelectActivity.h"
+ #include "activities/reader/EpubReaderActivity.h"
++#include "activities/reader/OnPageHighlightActivity.h"
+ #include "activities/reader/EpubReaderDrawerActivity.h"
+ 
+ extern ActivityManager activityManager;
+@@ -396,6 +397,155 @@ void ClippingSelectionSmokeTest::verifySavedHighlightSpacing(EpubReaderActivity&
+ }
+ 
+ bool ClippingSelectionSmokeTest::tick() {
++#if FREEINK_DEVICE_X4PRO
++  if (std::getenv("CROSSINK_SIMULATOR_CRASHINK_RECOLOR")) {
++    static uint8_t step = 0;
++    static unsigned long at = 0;
++    static int fromX, fromY, toX, toY, hitX, hitY, buttonX, buttonY, startPage;
++    auto* active = activityManager.simulatorCurrentActivity();
++    auto* reader = dynamic_cast<EpubReaderActivity*>(active);
++    auto* selection = dynamic_cast<DictionaryWordSelectActivity*>(active);
++    switch (step) {
++      case 0:
++        if (!reader || !reader->section || reader->section->pageCount < 2 || RenderLock::peek()) return false;
++        SETTINGS.touchReaderControls = 1;
++        SETTINGS.highlightColor = static_cast<uint8_t>(ClippingColor::LightGrey);
++        startPage = reader->section->currentPage;
++        SETTINGS.disableReaderTouchscreen = 0;
++        reader->openWordSelect(false);
++        ++step;
++        break;
++      case 1:
++        if (!selection || RenderLock::peek()) return false;
++        for (int i = 0; const auto* first = selection->navigator.getWordAt(i); ++i) {
++          const auto* middle = selection->navigator.getWordAt(i + 1);
++          const auto* last = selection->navigator.getWordAt(i + 2);
++          if (!middle || !last || first->row != last->row || first->screenY < 120 || first->width < 8 ||
++              middle->width < 8 || last->width < 8 || middle->continuationOf >= 0 || last->continuationOf >= 0 ||
++              last->screenX - first->screenX < 65) continue;
++          const int height = renderer.getLineHeight(SETTINGS.getReaderFontId());
++          fromX = first->screenX + first->width / 2;
++          fromY = first->screenY + first->heightOr(height) / 2;
++          hitX = middle->screenX + middle->width / 2;
++          hitY = middle->screenY + middle->heightOr(height) / 2;
++          toX = last->screenX + last->width / 2;
++          toY = last->screenY + last->heightOr(height) / 2;
++          break;
++        }
++        require(hitX > 0, "Could not find three successive words for a drag");
++        mappedInputManager.simulatorInjectRelease(MappedInputManager::Button::Back);
++        ++step;
++        break;
++      case 2:
++        if (!reader || RenderLock::peek()) return false;
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchDown(fromX, fromY);
++        at = millis();
++        ++step;
++        break;
++      case 3:
++        mappedInputManager.simulatorClearInputFrame();
++        if (!selection || !selection->touchDragLookup_ || RenderLock::peek()) {
++          require(millis() - at < 3000, "Reader hold did not open a drag selection");
++          return false;
++        }
++        mappedInputManager.simulatorInjectTouchMove(toX, toY);
++        ++step;
++        break;
++      case 4:
++        if (!selection || RenderLock::peek()) return false;
++        require(selection->navigator.getLookupSelectionWordCount() >= 3, "Drag did not reach the third word");
++        mappedInputManager.simulatorInjectTouchRelease(toX, toY);
++        at = millis();
++        ++step;
++        break;
++      case 5:
++        mappedInputManager.simulatorClearInputFrame();
++        // Tap as soon as the save callback has returned, before deliberately waiting for a full repaint.
++        if (!reader || CLIPPINGS.clippingCount() != 1) {
++          require(millis() - at < 2000, "Drag release did not commit the highlight");
++          return false;
++        }
++        // A physical new touch edge retires a stale tap suppressor through
++        // gpio.wasTouchActivity(). The simulator injection does not reach that
++        // HAL, so retire the old contact here without dispatching a tap.
++        mappedInputManager.simulatorInjectTouchDown(0, 0);
++        mappedInputManager.suppressCurrentTouchContact();
++        mappedInputManager.simulatorInjectTouchRelease(0, 0);
++        mappedInputManager.simulatorClearInputFrame();
++        // Mimic a busy panel deterministically using the simulator's recursive
++        // rendering mutex. Deliver down/up while it is held, then release it.
++        LOG_INF("SMOKE", "Fresh clipping tap down %lu ms after release during busy redraw", millis() - at);
++        {
++          RenderLock lock;
++          require(RenderLock::peek(), "Test failed to simulate a busy redraw");
++          mappedInputManager.simulatorInjectTouchDown(hitX, hitY);
++          reader->loop();
++          mappedInputManager.simulatorClearInputFrame();
++          mappedInputManager.simulatorInjectTouchRelease(hitX, hitY);
++          int tapX = 0, tapY = 0;
++          require(mappedInputManager.wasScreenTapped(tapX, tapY) && tapX == hitX && tapY == hitY,
++                  "Simulator did not dispatch the deliberate follow-up tap");
++          reader->loop();
++          mappedInputManager.simulatorClearInputFrame();
++        }
++        step = 7;
++        break;
++      case 7: {
++        if (!dynamic_cast<OnPageHighlightActivity*>(active)) {
++          require(millis() - at < 1400, "First tap after saving missed the highlight toolbar");
++          return false;
++        }
++        if (RenderLock::peek()) return false;
++        require(CLIPPINGS.clippingCount() == 1, "First tap duplicated the saved highlight");
++        auto* toolbar = static_cast<OnPageHighlightActivity*>(active);
++        if (!toolbar->toolbar.count) return false;
++        const auto button = toolbar->toolbar.button(1);
++        require(HighlightToolbar::Actions[1] == HighlightToolbar::Action::Green, "Fixture expected Green in toolbar");
++        buttonX = button.x + button.width / 2;
++        buttonY = button.y + button.height / 2;
++        setenv("CROSSINK_SIM_SLOW_HIGHLIGHT_WRITE_MS", "650", 1);
++        mappedInputManager.simulatorInjectTouchDown(buttonX, buttonY);
++        ++step;
++        break;
++      }
++      case 8:
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchRelease(buttonX, buttonY);
++        at = millis();
++        ++step;
++        break;
++      case 9:
++        mappedInputManager.simulatorClearInputFrame();
++        if (!reader || !CLIPPINGS.clippingAt(0) || CLIPPINGS.clippingAt(0)->color != ClippingColor::Green ||
++            millis() - at < 900 || RenderLock::peek()) {
++          require(millis() - at < 3000, "Color did not commit while reader stayed open");
++          return false;
++        }
++        require(reader->section && reader->section->currentPage == startPage, "Color changed page");
++        require(reader->paintedClippingTouchPage == reader->clippingTouchPage(),
++                "Color committed but same-page touch targets stayed stale");
++        mappedInputManager.simulatorInjectTouchDown(hitX, hitY);
++        ++step;
++        break;
++      case 10:
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchRelease(hitX, hitY);
++        ++step;
++        break;
++      case 11:
++        mappedInputManager.simulatorClearInputFrame();
++        if (!dynamic_cast<OnPageHighlightActivity*>(active)) {
++          require(millis() - at < 2200, "After changing color, next tap missed same-page toolbar");
++          return false;
++        }
++        require(CLIPPINGS.clippingCount() == 1, "Recolor duplicated the saved highlight");
++        LOG_INF("SMOKE", "Simulator smoke test passed: saved green and reopened tooltip on same page");
++        return true;
++    }
++    return false;
++  }
++#endif
+   static int stage = 0;
+   static uint32_t lastStep = 0;
+   static size_t initialCount = 0;
+diff --git a/src/simulator/SimulatorSmokeTest.cpp b/src/simulator/SimulatorSmokeTest.cpp
+index 87b9bdb459a91b37b0f44c9998ec3e42aa5e523d..1646655096719dd64a5795dfa3e649f82298bc0a 100644
+--- a/src/simulator/SimulatorSmokeTest.cpp
++++ b/src/simulator/SimulatorSmokeTest.cpp
+@@ -9482,6 +9482,14 @@ class SimulatorSmokeTest {
+     switch (step) {
+       case SmokeStep::Start:
+         LOG_INF("SMOKE", "Starting simulator smoke test");
++        if (std::getenv("CROSSINK_SIMULATOR_CRASHINK_RECOLOR")) {
++          const char* book = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
++          if (!book || !Storage.exists(book)) fail("Recolor fixture EPUB missing");
++          activityManager.goToReader(book, true);
++          queueStep("Reader for highlight recolor", SmokeStep::Reader, 16);
++          break;
++        }
++
+         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_DICTIONARY_HINTS")) {
+           RenderLock lock;
+           const auto capture = [&](const std::string& name) { captureStatusBarScreen(name.c_str()); };
 diff --git a/test/clipping_store_safety/ExtractStoreSafety.py b/test/clipping_store_safety/ExtractStoreSafety.py
-index e7044b2..0d92938 100644
+index e7044b2860e5d9edce3a399357dbb567b0764bbc..0d92938f35c259719980c61c92ca2adbec664343 100644
 --- a/test/clipping_store_safety/ExtractStoreSafety.py
 +++ b/test/clipping_store_safety/ExtractStoreSafety.py
 @@ -7,8 +7,10 @@ def function(signature):
@@ -1769,8 +2464,59 @@ index e7044b2..0d92938 100644
 -Path(sys.argv[2]).write_text(constants + '\n'.join(function(method) for method in methods))
 +Path(sys.argv[2]).write_text(constants + 'ClippingStore* ClippingStore::backgroundWrite = nullptr;\n' +
 +                             '\n'.join(function(method) for method in methods))
+diff --git a/test/highlight_chapter_groups/HighlightChapterGroupsTest.cpp b/test/highlight_chapter_groups/HighlightChapterGroupsTest.cpp
+index f9f02f372153dc674d961408f19f0488d02a7dcf..e873618f616ce813c32df60ebeb1a04487b8ff65 100644
+--- a/test/highlight_chapter_groups/HighlightChapterGroupsTest.cpp
++++ b/test/highlight_chapter_groups/HighlightChapterGroupsTest.cpp
+@@ -17,6 +17,33 @@ int main() {
+   assert(groups.groups.size() == 2);
+   groups.build({});
+   assert(groups.rows.empty());
++  groups.build({{1, 0}, {1, 2}, {1, 3}, {2, 1}, {3, 5}, {3, 6}, {4, 4}});
++  const auto expectJump = [&](int row, int first, int last) {
++    const auto targets = groups.jumpTargets(row);
++    assert(targets.first == first && targets.last == last);
++  };
++  expectJump(-1, -1, -1);
++  expectJump(0, -1, -1);  // Collapsed chapter.
++  groups.toggle(0);
++  expectJump(0, 1, 3);    // Heading in the expanded chapter.
++  expectJump(1, -1, 3);
++  expectJump(2, 1, 3);
++  expectJump(3, 1, -1);
++  expectJump(4, -1, -1);  // Never jump into the next chapter.
++  groups.toggle(4);
++  expectJump(4, -1, -1);  // No redundant buttons in a one-clipping chapter.
++  expectJump(5, -1, -1);
++  groups.toggle(6);
++  expectJump(6, 7, 8);
++  expectJump(8, 7, -1);
++  expectJump(9, -1, -1);
++  expectJump(10, -1, -1);
++  groups.build({{1, 0}, {1, 3}, {3, 5}, {4, 4}});  // Color filter retains expanded chapters.
++  expectJump(1, -1, 2);
++  expectJump(2, 1, -1);
++  expectJump(3, -1, -1);  // Filtered chapter has only one result.
++  groups.toggle(0);
++  expectJump(0, -1, -1);
+   for (int total = 0; total <= 300; ++total) {
+     for (int rows = 1; rows <= 20; ++rows) {
+       ClippingListPaging pager{total, rows, 0};
+diff --git a/test/highlight_word_edit/CMakeLists.txt b/test/highlight_word_edit/CMakeLists.txt
+index 2e96ab7ddf99b27ee97d0d068fda7fffa540a22d..e30dee7d9e131b6b50f09c47d334b8ef3c5e267e 100644
+--- a/test/highlight_word_edit/CMakeLists.txt
++++ b/test/highlight_word_edit/CMakeLists.txt
+@@ -19,7 +19,7 @@ add_custom_command(OUTPUT ${RED_SHADE_INC} ${RED_PAINT_INC} ${DITHER_FILL_INC}
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractRedHighlightInk.py ${REPO_ROOT} ${CMAKE_CURRENT_BINARY_DIR}
+  DEPENDS ExtractRedHighlightInk.py ${REPO_ROOT}/lib/GfxRenderer/GfxRenderer.cpp ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp)
+ add_executable(RedHighlightInkTest RedHighlightInkTest.cpp ${RED_SHADE_INC} ${RED_PAINT_INC} ${DITHER_FILL_INC})
+-target_include_directories(RedHighlightInkTest PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${REPO_ROOT}/lib/GfxRenderer)
++target_include_directories(RedHighlightInkTest PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${REPO_ROOT}/lib/GfxRenderer ${REPO_ROOT}/src)
+ target_link_libraries(RedHighlightInkTest PRIVATE GTest::gtest_main)
+ gtest_discover_tests(RedHighlightInkTest)
+ 
 diff --git a/test/highlight_word_edit/ClippingMergeStoreTest.cpp b/test/highlight_word_edit/ClippingMergeStoreTest.cpp
-index 42c20f0..56466f8 100644
+index 42c20f0f158d3386ec38e09b7f18a427a5e0ba51..56466f82e879b6620b5ecccc57c3dc638bbee91b 100644
 --- a/test/highlight_word_edit/ClippingMergeStoreTest.cpp
 +++ b/test/highlight_word_edit/ClippingMergeStoreTest.cpp
 @@ -4,6 +4,7 @@
@@ -1859,7 +2605,7 @@ index 42c20f0..56466f8 100644
 +  EXPECT_EQ(textAt(worker, 1), "New original-book range");
 +}
 diff --git a/test/highlight_word_edit/ExtractMergeStore.py b/test/highlight_word_edit/ExtractMergeStore.py
-index 98803eb..122485a 100644
+index 98803eb3d2d4cccac23a962416abfb9038d556c6..122485ae695a720e10fbe482c24c1e14d0b3d4d2 100644
 --- a/test/highlight_word_edit/ExtractMergeStore.py
 +++ b/test/highlight_word_edit/ExtractMergeStore.py
 @@ -6,7 +6,10 @@ def block(signature):
@@ -1875,7 +2621,7 @@ index 98803eb..122485a 100644
   'bool ClippingStore::readChapterTitle(const size_t index, std::string& out) const', 'bool ClippingStore::readChapterTitle(const size_t index, std::string& out, FsFile& reader)', 'bool ClippingStore::openTextReader(', 'const Clipping* ClippingStore::clippingAt(',
   'bool ClippingStore::removeClippingAt(', 'bool ClippingStore::removeClippings(', 'void ClippingStore::clearAll()', 'bool ClippingStore::readClippingText(const size_t index,', 'bool ClippingStore::readClippingText(const Clipping& clipping, std::string& out) const', 'bool ClippingStore::readClippingText(const Clipping& clipping, std::string& out, FsFile& reader)', 'bool ClippingStore::readClippingNote(', 'bool ClippingStore::setClippingNote(',
 diff --git a/test/highlight_word_edit/ExtractReaderCreation.py b/test/highlight_word_edit/ExtractReaderCreation.py
-index 26ce362..c47d821 100644
+index 26ce362623d497eac3293be7b6980580c23cf0b0..c47d8213f58289653a2a568ba0e6eb6449cc35d8 100644
 --- a/test/highlight_word_edit/ExtractReaderCreation.py
 +++ b/test/highlight_word_edit/ExtractReaderCreation.py
 @@ -3,4 +3,10 @@ import sys
@@ -1890,8 +2636,152 @@ index 26ce362..c47d821 100644
 + head, branches = body.split('#if FREEINK_DEVICE_X4PRO', 1)
 + body = head + branches.split('#else', 1)[1]
 +Path(sys.argv[2]).write_text(body)
+diff --git a/test/highlight_word_edit/ExtractRedHighlightInk.py b/test/highlight_word_edit/ExtractRedHighlightInk.py
+index 78d3abf4b733b7d32df0beed79e488f2f2124624..f242c53548c63ba60ca457b10721b8ed546af4c9 100644
+--- a/test/highlight_word_edit/ExtractRedHighlightInk.py
++++ b/test/highlight_word_edit/ExtractRedHighlightInk.py
+@@ -12,6 +12,6 @@ a=text.index('void GfxRenderer::protectGrayscaleHighlights(')
+ b=text.index('\nbool GfxRenderer::storeBwBuffer()',a)
+ (out/'GrayProtection.inc').write_text(text[a:b])
+ text=(root/'src/activities/reader/EpubReaderActivity.cpp').read_text()
+-a=text.index('  const auto paintMarker =')
++a=text.index('  const auto shadeGreenNormally =')
+ b=text.index('  int bezelTop =',a)
+ (out/'RedPaint.inc').write_text(text[a:b])
+diff --git a/test/highlight_word_edit/RedHighlightInkTest.cpp b/test/highlight_word_edit/RedHighlightInkTest.cpp
+index 5ef1a03d4f67f0b16e8e0a01019d6154f67de4d3..fdbc78fa14af648dfb64b8f64082da52f1a61537 100644
+--- a/test/highlight_word_edit/RedHighlightInkTest.cpp
++++ b/test/highlight_word_edit/RedHighlightInkTest.cpp
+@@ -6,12 +6,12 @@
+ #include <vector>
+ #include <cstring>
+ #include "HighlightDither.h"
++#include "clippings/ClippingHighlightGeometry.h"
+ enum class Color {Clear,White,Black,LightGray,DarkGray,HighlightGreen,DeepGray};
+ enum class ClippingColor {LightGrey,DarkGrey,Solid,Green};
+-namespace ClippingHighlightGeometry {
+-struct GapRect {int x,y,width,height;};
+-template<class Callback> void paintSeparated(GapRect r,int,int,Callback callback) {callback(r);}
+-}
++struct PageTextLine {
++  int clipWidth = 0, clipHeight = 0, clipX = 0, clipY = 0;
++};
+ struct GfxRenderer {
+   std::array<uint8_t,16> pixels{};
+   uint8_t* frameBuffer=pixels.data(); uint32_t frameBufferSize=4;
+@@ -22,6 +22,14 @@ struct GfxRenderer {
+   RenderMode renderMode=BW;
+   uint8_t* target=nullptr; int origin=0,rows=4;
+   void protectGrayscaleHighlights(const uint8_t*) const;
++  void protectGrayscaleHighlightRect(int,int,int,int) const;
++  void shadeReverseGreenHighlight(int,int,int,int,const uint8_t* = nullptr) const;
++  void beginTextClip(int,int,int,int) const {}
++  void endTextClip() const {}
++  void fillRect(int x, int y, int w, int h, bool black) const {
++    if (black) fillRectImpl<Color::Black>(x,y,w,h);
++    else fillRectImpl<Color::White>(x,y,w,h);
++  }
+   void markGrayProtectionRect(uint8_t* mask,int x,int y,int w,int h) const {
+     for(int yy=std::max(0,y);yy<std::min(getScreenHeight(),y+h);++yy)
+       for(int xx=std::max(0,x);xx<std::min(getScreenWidth(),x+w);++xx) {
+@@ -70,7 +78,10 @@ struct PagePaint {
+  std::unique_ptr<uint8_t[]> original=std::make_unique<uint8_t[]>(16);
+  std::array<ClippingColor,2> colors{ClippingColor::DarkGrey,ClippingColor::Solid};
+  std::unique_ptr<uint8_t[]>* grayProtection=nullptr;
+- int contourSeams=0;
++ ClippingHighlightGeometry::RibbonSeams contourSeams;
++ ClippingHighlightGeometry::GreenRibbonInk storedGreen;
++ ClippingHighlightGeometry::GreenRibbonInk* greenInk = &storedGreen;
++ int orientedMarginLeft = 0, orientedMarginTop = 0;
+  PagePaint() {
+    renderer.pixels.fill(0xff);
+    // Thin strokes and a descender cover different dither phases.
+@@ -81,7 +92,7 @@ struct PagePaint {
+  bool ink(int x,int y) const {return !(original[y]&(0x80>>x));}
+  void paint(ClippingHighlightGeometry::GapRect rect,int owner) {
+ #include "RedPaint.inc"
+-   paintMarker(rect,owner);
++   paintMarker(rect,owner,PageTextLine{});
+  }
+ };
+ TEST(RedHighlightInk, RedHasWhiteGlyphsAndDescendersOnItsDarkBackground) {
+@@ -179,3 +190,74 @@ TEST(HighlightGrayscale, RotationMapsProtectionAndKeepsSeparatorGapsClear) {
+   for(int x=0;x<3;++x) {int px,py;r.screenToPanel(x,0,px,py);EXPECT_EQ((plane[py]>>(7-px))&1,x==1 ? 1 : 0);}
+  }
+ }
++
++
++TEST(GreenHighlightInk, ReversesInkOnceInOverlappingBandsAndRetainsHalfTone) {
++ PagePaint p;
++ p.colors[0] = ClippingColor::Green;
++ p.original.reset();  // Green must not depend on a second framebuffer.
++ const auto clean = p.renderer.pixels;
++ p.paint({0,0,6,3},0);
++ p.paint({2,1,6,3},0);
++ p.storedGreen.forEachUnionBand([&](const auto& r) {
++   p.renderer.shadeReverseGreenHighlight(r.x,r.y,r.width,r.height);
++ });
++ for (int y=0;y<4;++y) for (int x=0;x<8;++x) {
++   const bool marked = (x<6&&y<3)||(x>=2&&y>=1);
++   const bool originalWhite = (clean[y] & (0x80 >> x)) != 0;
++   EXPECT_EQ(p.renderer.get(x,y), marked ? !originalWhite || !highlightDither::black(highlightDither::Green,x,y)
++                                        : originalWhite);
++ }
++ p.renderer.invertRect(0,0,8,4);
++ EXPECT_FALSE(p.renderer.get(3,0));  // Dark-mode presentation: ink is now dark.
++ EXPECT_TRUE(p.renderer.get(0,0));   // Original dark dither becomes light.
++}
++
++TEST(GreenHighlightInk, GeometryUnionDoesNotBridgeDisjointSpansOrShadeAnythingTwice) {
++ ClippingHighlightGeometry::GreenRibbonInk green;
++ const ClippingHighlightGeometry::GapRect pieces[]{{0,0,2,2},{2,0,2,2},{0,1,4,2},{1,4,2,1},
++                                                  {5,2,2,1},{5,1,1,2},{3,0,1,4}};
++ for (const auto& r:pieces) ASSERT_TRUE(green.add(r));
++ std::array<int,7*5> painted{};
++ green.forEachUnionBand([&](const auto& r) {
++   for (int y=r.y;y<r.y+r.height;++y) for (int x=r.x;x<r.x+r.width;++x) ++painted[y*7+x];
++ });
++ for (int y=0;y<5;++y) for (int x=0;x<7;++x) {
++   bool expected=false;
++   for (const auto& r:pieces) expected |= r.x<=x&&x<r.x+r.width&&r.y<=y&&y<r.y+r.height;
++   EXPECT_EQ(painted[y*7+x], expected ? 1 : 0);
++ }
++}
++
++TEST(GreenHighlightInk, OverflowRetainsEveryMarkedSpanInOldLowMemoryShade) {
++ PagePaint p;
++ p.colors[0] = ClippingColor::Green;
++ // Fill the geometry range with unrelated, noncoalescible spans while
++ // keeping an on-page mark for checking that it too survives the fallback.
++ p.paint({0,0,2,2},0);
++ for (int i=1;i<192;++i) ASSERT_TRUE(p.storedGreen.add({10,2*i,1,1}));
++ p.paint({4,0,2,2},0);
++ EXPECT_TRUE(p.storedGreen.fallback);
++ EXPECT_EQ(p.storedGreen.count,0);
++ EXPECT_FALSE(p.renderer.get(0,0));
++ EXPECT_FALSE(p.renderer.get(4,0));
++ EXPECT_TRUE(p.renderer.get(7,0));
++}
++
++TEST(HighlightGrayscale, GeometryProtectionMatchesExistingMaskInEveryOrientationAndMode) {
++ for (auto orientation:{GfxRenderer::Portrait,GfxRenderer::PortraitInverted,
++                       GfxRenderer::LandscapeClockwise,GfxRenderer::LandscapeCounterClockwise}) {
++   for (bool absolute:{false,true}) for (auto mode:{GfxRenderer::GRAYSCALE_LSB,GfxRenderer::GRAYSCALE_MSB}) {
++     GfxRenderer r;
++     r.orientation=orientation; r.absoluteGrayPlanes=absolute; r.renderMode=mode;
++     r.pixels[0]=0xa5;r.pixels[1]=0x5a;r.pixels[2]=0x69;r.pixels[3]=0x96;
++     std::array<uint8_t,4> mask{},expected{0x5c,0xff,0xff,0xc5}, actual=expected;
++     r.markGrayProtectionRect(mask.data(),1,1,2,3);
++     r.target=expected.data()+1;r.origin=1;r.rows=2;
++     r.protectGrayscaleHighlights(mask.data());
++     r.target=actual.data()+1;
++     r.protectGrayscaleHighlightRect(1,1,2,3);
++     EXPECT_EQ(actual,expected);
++   }
++ }
++}
 diff --git a/test/highlight_word_edit/merge_stubs/ClippingStore.h b/test/highlight_word_edit/merge_stubs/ClippingStore.h
-index 441cf7b..aec7468 100644
+index 441cf7bf6330778a5993fdb3fcdd88c5c30f1037..aec74682788c7494bd324f3bf32cbbb11238d6a9 100644
 --- a/test/highlight_word_edit/merge_stubs/ClippingStore.h
 +++ b/test/highlight_word_edit/merge_stubs/ClippingStore.h
 @@ -5,9 +5,6 @@
