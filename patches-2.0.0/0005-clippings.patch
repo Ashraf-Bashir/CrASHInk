@@ -657,7 +657,7 @@ index adb2e12e481b96e04957014ea96d32e99d8fba16..346a003f5986c4b20dc65f0033bcf63e
  #endif
    int dictionaryTitleHeight() const;
 diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
-index e800f400eac6ecec21c21951114934ef03cd3746..7ae1c7ad619a8970a00ddd1cf0c3f2adf2a1d529 100644
+index e800f400eac6ecec21c21951114934ef03cd3746..4c9947f2293eb4a6be784e0b7b188d7925e211d4 100644
 --- a/src/activities/reader/EpubReaderActivity.h
 +++ b/src/activities/reader/EpubReaderActivity.h
 @@ -23,6 +23,9 @@
@@ -678,7 +678,7 @@ index e800f400eac6ecec21c21951114934ef03cd3746..7ae1c7ad619a8970a00ddd1cf0c3f2ad
    // A Sync Progress return can leave non-reader UI on the panel. This is a
    // one-shot clean base for its first image page; normal image-page cleanup
    // uses pagesUntilFullRefresh independently.
-@@ -346,11 +350,31 @@ class EpubReaderActivity final : public Activity {
+@@ -346,11 +350,47 @@ class EpubReaderActivity final : public Activity {
    std::unique_ptr<EndOfBookOptions> endOfBookOptions;
    std::atomic<bool> endOfBookMenuActive{false};
 
@@ -707,10 +707,26 @@ index e800f400eac6ecec21c21951114934ef03cd3746..7ae1c7ad619a8970a00ddd1cf0c3f2ad
 +  };
 +  std::array<ClippingTouchTarget, CLIPPING_MAX_PAGE_MATCHES> currentPageClippingTouchTargets{};
 +  size_t currentPageClippingTouchTargetCount = 0;
++  struct ClippingTouchPage {
++    uint32_t revision = 0;
++    int spine = -1;
++    int page = -1;
++    uint32_t layout = 0;
++    bool operator==(const ClippingTouchPage&) const = default;
++  } paintedClippingTouchPage;  // RenderLock protects this and its target geometry.
++  struct FreshClippingTouch {
++    struct Point { int x, y; };
++    ClippingTouchPage page;
++    uint32_t savedAt;
++    std::optional<Point> tap;
++  };
++  // Main-loop-only; retains at most one tap during the existing post-save redraw.
++  std::optional<FreshClippingTouch> freshClippingTouch;
++  ClippingTouchPage clippingTouchPage() const;
  #endif
    using SavedPosition = EpubLinkReturnState::Position;
    static constexpr int MAX_FOOTNOTE_DEPTH = EpubLinkReturnState::MAX_DEPTH;
-@@ -424,7 +448,7 @@ class EpubReaderActivity final : public Activity {
+@@ -424,7 +464,7 @@ class EpubReaderActivity final : public Activity {
                        int orientedMarginBottom, int orientedMarginLeft, bool updatePanel);
    bool ensureGrayscaleStripScratch();
    void releaseGrayscaleStripScratch(bool force = false);
@@ -719,17 +735,17 @@ index e800f400eac6ecec21c21951114934ef03cd3746..7ae1c7ad619a8970a00ddd1cf0c3f2ad
    void renderStatusBar() const;
    void refreshChapterGroupEstimate(uint16_t viewportWidth, uint16_t viewportHeight);
    bool resolveChapterGroupPageProgress(int& currentPage, int& pageCount, float& chapterProgress,
-@@ -539,6 +563,9 @@ class EpubReaderActivity final : public Activity {
+@@ -539,6 +579,9 @@ class EpubReaderActivity final : public Activity {
    void resetPinchFontGesture();
    void buildFootnoteTouchTargets(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft);
    bool handleTouchFootnoteLink(int touchX, int touchY);
-+  bool handleTouchClippingTap(int touchX, int touchY);
++  bool handleTouchClippingTap(bool tapped, int touchX, int touchY);
 +  void showClippingEditor(size_t clippingIndex);
 +  void showOnPageHighlight(size_t clippingIndex);
  #endif
    void suppressPowerShortcutRelease();
    bool consumeLongPowerButtonRelease();
-@@ -636,8 +663,8 @@ class EpubReaderActivity final : public Activity {
+@@ -636,8 +679,8 @@ class EpubReaderActivity final : public Activity {
    bool backgroundSectionBuildHasHeap();
    void idlePrewarmNextPage();
    bool skipLoopDelay() override {
@@ -1628,10 +1644,10 @@ index 0000000000000000000000000000000000000000..4102d4011cffeea95b5504b8e73e9d69
 +};
 diff --git a/src/activities/reader/HighlightEditActivity.cpp b/src/activities/reader/HighlightEditActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..01464c836ce33b553ec56865b26d96604cd526d4
+index 0000000000000000000000000000000000000000..894ec54267af7c7195c758b414f2865ac28c38b6
 --- /dev/null
 +++ b/src/activities/reader/HighlightEditActivity.cpp
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,413 @@
 +#include "clippings/HighlightMerge.h"
 +#include "HighlightEditActivity.h"
 +
@@ -1651,6 +1667,11 @@ index 0000000000000000000000000000000000000000..01464c836ce33b553ec56865b26d9660
 +#include "fontIds.h"
 +
 +namespace {
++constexpr int firstColorButton = 7;
++constexpr std::array colorChoices = {ClippingColor::LightGrey, ClippingColor::Green, ClippingColor::DarkGrey,
++                                     ClippingColor::Solid};
++constexpr int buttonCount = firstColorButton + static_cast<int>(colorChoices.size());
++
 +// KOReader's boundary controls use the symbols ◁▒▒, ▷☓▒, ▒☓◁, ▒▒▷.
 +// Draw the same outline arrows, crossed-out word and shaded word blocks
 +// directly: the UI font need not contain these Unicode glyphs.
@@ -1713,6 +1734,7 @@ index 0000000000000000000000000000000000000000..01464c836ce33b553ec56865b26d9660
 +void HighlightEditActivity::onEnter() {
 +  Activity::onEnter();
 +  const Clipping* clipping = CLIPPINGS.clippingAt(index);
++  if (clipping) originalColor = draftColor = clipping->color;
 +  if (clipping && CLIPPINGS.readClippingText(index, draft)) {
 +    spine = clipping->spineIndex;
 +    tableSelection = clipping->tableSelection != UINT16_MAX;
@@ -1763,11 +1785,11 @@ index 0000000000000000000000000000000000000000..01464c836ce33b553ec56865b26d9660
 +  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
 +  constexpr int gap = 6;
 +  constexpr int height = 44;
-+  const int row = button < 4 ? 0 : 1;
-+  const int cols = row == 0 ? 4 : 3;
-+  const int col = row == 0 ? button : button - 4;
++  const int rowsFromBottom = button >= firstColorButton ? 3 : button < 4 ? 2 : 1;
++  const int cols = rowsFromBottom == 1 ? 3 : 4;
++  const int col = button >= firstColorButton ? button - firstColorButton : button < 4 ? button : button - 4;
 +  const int width = (safe.width - gap * (cols + 1)) / cols;
-+  return Rect{safe.x + gap + col * (width + gap), safe.y + safe.height - (2 - row) * (height + gap), width, height};
++  return Rect{safe.x + gap + col * (width + gap), safe.y + safe.height - rowsFromBottom * (height + gap), width, height};
 +}
 +
 +Rect HighlightEditActivity::closeRect() const {
@@ -1870,8 +1892,12 @@ index 0000000000000000000000000000000000000000..01464c836ce33b553ec56865b26d9660
 +void HighlightEditActivity::accept() {
 +  RenderLock lock(*this);
 +  applyQueuedActions();
-+  if (!changed) return;
-+  if (HighlightMerge::save(book, spine, index, location, draft)) {
++  const bool colorChanged = draftColor != originalColor;
++  if (!changed && !colorChanged) return;
++  const std::optional<ClippingColor> color = colorChanged ? std::make_optional(draftColor) : std::nullopt;
++  const bool saved = changed ? HighlightMerge::save(book, spine, index, location, draft, color)
++                             : CLIPPINGS.setColor(index, draftColor);
++  if (saved) {
 +    finish();
 +  } else {
 +    LOG_ERR("CLIP", "Failed to save edited clipping %u", static_cast<unsigned>(index));
@@ -1923,7 +1949,7 @@ index 0000000000000000000000000000000000000000..01464c836ce33b553ec56865b26d9660
 +    }
 +    return;
 +  }
-+  for (int i = 0; i < 7; ++i) {
++  for (int i = 0; i < buttonCount; ++i) {
 +    const Rect rect = buttonRect(i);
 +    if (!mappedInput.wasTapInRect(rect.x, rect.y, rect.width, rect.height)) continue;
 +    if (i < 4) {
@@ -1944,7 +1970,12 @@ index 0000000000000000000000000000000000000000..01464c836ce33b553ec56865b26d9660
 +        requestUpdate();
 +      }
 +    } else {
-+      cancel();
++      RenderLock lock(*this);
++      const auto color = colorChoices[i - firstColorButton];
++      if (CLIPPINGS.clippingAt(index) && color != draftColor) {
++        draftColor = color;
++        requestUpdate();
++      }
 +    }
 +    return;
 +  }
@@ -1967,7 +1998,8 @@ index 0000000000000000000000000000000000000000..01464c836ce33b553ec56865b26d9660
 +  const int width = std::max(1, safe.width - 24);
 +  const int lineStep = renderer.getLineHeight(UI_10_FONT_ID) + 4;
 +  const int top = contextTop + lineStep + 4;
-+  const int rows = std::max(1, (buttonRect(0).y - top - lineStep - 44) / std::max(1, lineStep));
++  const int controlsTop = buttonRect(firstColorButton).y;
++  const int rows = std::max(1, (controlsTop - top - lineStep - 44) / std::max(1, lineStep));
 +  size_t offset = 0;
 +  int lines = 0;
 +  while (offset < draft.size()) {
@@ -2002,20 +2034,26 @@ index 0000000000000000000000000000000000000000..01464c836ce33b553ec56865b26d9660
 +  }
 +  char page[24];
 +  snprintf(page, sizeof(page), "%d/%d", previewPage + 1, previewPages);
-+  renderer.drawText(SMALL_FONT_ID, safe.x + 12, buttonRect(0).y - 30,
++  renderer.drawText(SMALL_FONT_ID, safe.x + 12, controlsTop - 30,
 +                    failed ? tr(STR_HIGHLIGHT_EDIT_UNAVAILABLE) : page);
-+  const char* labels[] = {tr(STR_DELETE), tr(STR_OPEN), tr(STR_SAVE)};
-+  for (int i = 0; i < 7; ++i) {
++  const char* labels[] = {tr(STR_DELETE), tr(STR_OPEN), tr(STR_SAVE), tr(STR_HIGHLIGHT_LIGHT_GREY),
++                          tr(STR_HIGHLIGHT_GREEN), tr(STR_HIGHLIGHT_DARK_GREY), tr(STR_HIGHLIGHT_BLACK)};
++  for (int i = 0; i < buttonCount; ++i) {
 +    const Rect rect = buttonRect(i);
-+    renderer.drawRect(rect.x, rect.y, rect.width, rect.height, true);
++    const bool activeColor = i >= firstColorButton && colorChoices[i - firstColorButton] == draftColor;
++    if (activeColor)
++      renderer.fillRect(rect.x, rect.y, rect.width, rect.height, true);
++    else
++      renderer.drawRect(rect.x, rect.y, rect.width, rect.height, true);
 +    if (i < 4) {
 +      drawBoundaryIcon(renderer, rect, i);
 +      continue;
 +    }
 +    const std::string label = renderer.truncatedText(UI_10_FONT_ID, labels[i - 4], rect.width - 8);
 +    renderer.drawText(UI_10_FONT_ID, rect.x + (rect.width - renderer.getTextWidth(UI_10_FONT_ID, label.c_str())) / 2,
-+                      rect.y + (rect.height - renderer.getLineHeight(UI_10_FONT_ID)) / 2, label.c_str());
-+    if (i == 6 && !changed) {
++                      rect.y + (rect.height - renderer.getLineHeight(UI_10_FONT_ID)) / 2, label.c_str(),
++                      !activeColor);
++    if (i == 6 && !changed && draftColor == originalColor) {
 +      // Dim the label and frame without an extra framebuffer or gray refresh.
 +      for (int y = rect.y; y < rect.y + rect.height; ++y)
 +        for (int x = rect.x + ((y - rect.y) & 1); x < rect.x + rect.width; x += 2) renderer.drawPixel(x, y, false);
@@ -2025,15 +2063,16 @@ index 0000000000000000000000000000000000000000..01464c836ce33b553ec56865b26d9660
 +}
 diff --git a/src/activities/reader/HighlightEditActivity.h b/src/activities/reader/HighlightEditActivity.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..00e0828ad1b1ecc44c980308242a944215c81f2d
+index 0000000000000000000000000000000000000000..051ad345cb344bf7bbcf3897da7910b102f65f55
 --- /dev/null
 +++ b/src/activities/reader/HighlightEditActivity.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,57 @@
 +#pragma once
 +#include <Epub.h>
 +
 +#include <array>
 +#include <atomic>
++#include <cstdint>
 +#include <memory>
 +#include <string>
 +
@@ -2042,6 +2081,8 @@ index 0000000000000000000000000000000000000000..00e0828ad1b1ecc44c980308242a9442
 +#include "clippings/HighlightDraftState.h"
 +#include "clippings/HighlightWordEdit.h"
 +#include "components/UITheme.h"
++
++enum class ClippingColor : uint8_t;
 +
 +// A temporary draft owns only the selected text and one replacement buffer,
 +// bounded by CLIPPING_TEXT_MAX. The chapter is streamed rather than retained.
@@ -2064,6 +2105,7 @@ index 0000000000000000000000000000000000000000..00e0828ad1b1ecc44c980308242a9442
 +  bool editable = false;
 +  bool tableSelection = false;
 +  HighlightDraftState originalDraft;
++  ClippingColor originalColor{}, draftColor{};
 +  std::atomic<bool> changed{false};
 +  XPathTextLocation location{};
 +  std::array<HighlightWordEdit::Action, 32> queuedActions{};
@@ -2951,13 +2993,14 @@ index 0000000000000000000000000000000000000000..dc37389e6aef97e8a10c3782a95ed657
 +};
 diff --git a/src/clippings/HighlightMerge.h b/src/clippings/HighlightMerge.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..d77159d232d29f807c3a502a3ef66a3294e77e65
+index 0000000000000000000000000000000000000000..caabbd7530a3b8f7f29598b28e4c7f2a5deacb04
 --- /dev/null
 +++ b/src/clippings/HighlightMerge.h
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,19 @@
 +#pragma once
 +#include <cstddef>
 +#include <memory>
++#include <optional>
 +#include <string>
 +
 +#include "ChapterXPathResolver.h"
@@ -2967,7 +3010,7 @@ index 0000000000000000000000000000000000000000..d77159d232d29f807c3a502a3ef66a32
 +// Commit only: no chapter reads, allocations or writes during dragging/button
 +// presses. Cancel and reversed draft edits retain the original saved records.
 +bool save(const std::shared_ptr<Epub>& book, uint16_t spine, size_t& index, XPathTextLocation& location,
-+          const std::string& text);
++          const std::string& text, std::optional<ClippingColor> color = std::nullopt);
 +// New highlights use the same plan before any store write. An overlap edits
 +// an existing survivor atomically instead of appending a duplicate first.
 +ClippingStore::AddResult add(const std::shared_ptr<Epub>& book, const Clipping& metadata, const char* chapterTitle,
@@ -4924,16 +4967,18 @@ index 0000000..8c38e0a
 +Path(sys.argv[2]).write_text(s[a:b])
 diff --git a/test/highlight_word_edit/ExtractEditorActions.py b/test/highlight_word_edit/ExtractEditorActions.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..14e86a04d632baef371ac3b3d41a6eb410eda394
+index 0000000000000000000000000000000000000000..f68e4c12ffe53b0a299c9bad93d16a45e2886f89
 --- /dev/null
 +++ b/test/highlight_word_edit/ExtractEditorActions.py
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,8 @@
 +from pathlib import Path
 +import sys
 +source=Path(sys.argv[1]).read_text()
 +a=source.index('void HighlightEditActivity::cancel()')
 +b=source.index('void HighlightEditActivity::render(',a)
-+Path(sys.argv[2]).write_text(source[a:b])
++constants=source.index('constexpr int firstColorButton')
++end=source.index('// KOReader',constants)
++Path(sys.argv[2]).write_text(source[constants:end] + source[a:b])
 diff --git a/test/highlight_word_edit/ExtractOnPageActions.py b/test/highlight_word_edit/ExtractOnPageActions.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..b041c08ae6696d0a009e238d9a2cb9321fa47f58
@@ -5084,13 +5129,15 @@ index 0000000000000000000000000000000000000000..4f03290d5caaeb2f8aa9834a74fb1ecb
 +}
 diff --git a/test/highlight_word_edit/HighlightEditorActionsTest.cpp b/test/highlight_word_edit/HighlightEditorActionsTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..f9a4c85e2fa46f97fc2ced9c422bc631641ae73c
+index 0000000000000000000000000000000000000000..ae2d9964e9e703667e2899fed17e96b8e0a5c382
 --- /dev/null
 +++ b/test/highlight_word_edit/HighlightEditorActionsTest.cpp
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,199 @@
++#include <array>
 +#include <cassert>
 +#include <cstdint>
 +#include <iostream>
++#include <optional>
 +#include <string>
 +#include <utility>
 +#define LOG_ERR(...) \
@@ -5103,15 +5150,23 @@ index 0000000000000000000000000000000000000000..f9a4c85e2fa46f97fc2ced9c422bc631
 +  int x, y, width, height;
 +};
 +struct Renderer {};
++enum class ClippingColor : uint8_t { LightGrey, DarkGrey, Solid, Green };
 +struct Clipping {
++  ClippingColor color = ClippingColor::LightGrey;
 +  uint16_t spineIndex = 2, startPage = 7, pageCount = 30, paragraphIndex = 12;
 +};
 +struct Store {
 +  Clipping clip;
 +  bool saveOk = true, deleteOk = true;
-+  unsigned saves = 0, deletes = 0;
-+  bool updateClippingText(size_t, const std::string&) {
++  unsigned saves = 0, colors = 0, deletes = 0;
++  bool updateClippingText(size_t, const std::string&, std::optional<ClippingColor> color) {
 +    ++saves;
++    if (saveOk && color) clip.color = *color;
++    return saveOk;
++  }
++  bool setColor(size_t, ClippingColor color) {
++    ++colors;
++    if (saveOk) clip.color = color;
 +    return saveOk;
 +  }
 +  bool removeClippingAt(size_t) {
@@ -5121,7 +5176,9 @@ index 0000000000000000000000000000000000000000..f9a4c85e2fa46f97fc2ced9c422bc631
 +  const Clipping* clippingAt(size_t) const { return &clip; }
 +} CLIPPINGS;
 +namespace HighlightMerge {
-+inline bool save(int, int, size_t& index, int&, const std::string& text) { return CLIPPINGS.updateClippingText(index,text); }
++inline bool save(int, int, size_t& index, int&, const std::string& text, std::optional<ClippingColor> color) {
++  return CLIPPINGS.updateClippingText(index, text, color);
++}
 +}
 +struct ClippingJumpResult {
 +  uint16_t spineIndex, page, pageCount, paragraphIndex, clippingIndex;
@@ -5154,6 +5211,7 @@ index 0000000000000000000000000000000000000000..f9a4c85e2fa46f97fc2ced9c422bc631
 +  size_t index = 4;
 +  int book = 0, spine = 0, location = 0;
 +  std::string draft = "edited quote";
++  ClippingColor originalColor{}, draftColor{};
 +  bool changed = false, failed = false, finished = false, cancelled = false, opened = false;
 +  int previewPage = 0, previewPages = 3, updates = 0;
 +  ClippingJumpResult jump{};
@@ -5226,7 +5284,53 @@ index 0000000000000000000000000000000000000000..f9a4c85e2fa46f97fc2ced9c422bc631
 +  pages.mappedInput.swipe = Input::SwipeDir::Down;
 +  pages.loop();
 +  assert(pages.previewPage == 1);
-+  std::cout << "Delete/Open/Save/Cancel routing, disabled Save, immediate Delete and long-quote paging passed\n";
++  for (int i = 0; i < 4; ++i) {
++    constexpr std::array expected = {ClippingColor::LightGrey, ClippingColor::Green, ClippingColor::DarkGrey,
++                                     ClippingColor::Solid};
++    HighlightEditActivity pick;
++    pick.mappedInput.tap = 7 + i;
++    pick.loop();
++    assert(pick.draftColor == expected[i] && !pick.finished && CLIPPINGS.colors == 0);
++    assert(CLIPPINGS.clip.color == ClippingColor::LightGrey);
++  }
++  HighlightEditActivity colorCancel;
++  colorCancel.mappedInput.tap = 8;
++  colorCancel.loop();
++  colorCancel.mappedInput.tap = 100;
++  colorCancel.loop();
++  assert(colorCancel.cancelled && CLIPPINGS.colors == 0 && CLIPPINGS.clip.color == ClippingColor::LightGrey);
++  HighlightEditActivity colorOpen;
++  colorOpen.mappedInput.tap = 9;
++  colorOpen.loop();
++  colorOpen.mappedInput.tap = 5;
++  colorOpen.loop();
++  assert(colorOpen.opened && CLIPPINGS.colors == 0 && CLIPPINGS.clip.color == ClippingColor::LightGrey);
++  HighlightEditActivity colorReverted;
++  colorReverted.mappedInput.tap = 10;
++  colorReverted.loop();
++  colorReverted.mappedInput.tap = 7;
++  colorReverted.loop();
++  colorReverted.mappedInput.tap = 6;
++  colorReverted.loop();
++  assert(!colorReverted.finished && CLIPPINGS.colors == 0);
++  HighlightEditActivity colorSaved;
++  colorSaved.mappedInput.tap = 9;
++  colorSaved.loop();
++  colorSaved.mappedInput.tap = 6;
++  colorSaved.loop();
++  assert(colorSaved.finished && CLIPPINGS.colors == 1 && CLIPPINGS.saves == 2);
++  assert(CLIPPINGS.clip.color == ClippingColor::DarkGrey);
++  HighlightEditActivity both;
++  both.changed = true;
++  both.originalColor = both.draftColor = CLIPPINGS.clip.color;
++  both.mappedInput.tap = 8;
++  both.loop();
++  assert(both.changed && both.draft == "edited quote");
++  both.mappedInput.tap = 6;
++  both.loop();
++  assert(both.finished && CLIPPINGS.colors == 1 && CLIPPINGS.saves == 3);
++  assert(CLIPPINGS.clip.color == ClippingColor::Green);
++  std::cout << "Highlight editor range and color draft, Save, Cancel, Open, Delete and paging passed\n";
 +}
 diff --git a/test/highlight_word_edit/HighlightWordEditTest.cpp b/test/highlight_word_edit/HighlightWordEditTest.cpp
 new file mode 100644
@@ -5980,7 +6084,7 @@ index 0000000000000000000000000000000000000000..3ee4cd8d68c51ec071e89b1097d10e05
 +  if (!bookFilePath.empty()) SyncPending::mark(bookFilePath, SyncPending::CLIPPINGS_BIT);
 +}
 diff --git a/src/ClippingStore.cpp b/src/ClippingStore.cpp
-index 8a993f4..4b2ca89 100644
+index 8a993f48cce9e4b68577b69d1edc688e207a3912..5c57b4484fa259edda6930c81461b204d84929c1 100644
 --- a/src/ClippingStore.cpp
 +++ b/src/ClippingStore.cpp
 @@ -1,10 +1,10 @@
@@ -6135,7 +6239,7 @@ index 8a993f4..4b2ca89 100644
  bool copyBytes(FsFile& in, FsFile& out, uint16_t length) {
    std::array<uint8_t, TEXT_COPY_BUFFER_SIZE> buffer{};
    while (length > 0) {
-@@ -135,126 +128,196 @@ bool copyBytes(FsFile& in, FsFile& out, uint16_t length) {
+@@ -135,126 +128,207 @@ bool copyBytes(FsFile& in, FsFile& out, uint16_t length) {
    }
    return true;
  }
@@ -6168,22 +6272,27 @@ index 8a993f4..4b2ca89 100644
 -      legacyIds.push_back(key);
 -    else
 -      key.clear();
-+bool ClippingStore::updateClippingText(const size_t index, const std::string& text) {
-+  ++contentRevision_;
-+  if (index >= clippings.size() || text.empty() || text.size() > CLIPPING_TEXT_MAX) return false;
++bool ClippingStore::updateClippingText(const size_t index, const std::string& text,
++                                       std::optional<ClippingColor> color, uint32_t sourceStart, uint32_t sourceEnd) {
++  const bool verified = sourceStart < sourceEnd && sourceEnd != UINT32_MAX;
++  if (!verified && (sourceStart != UINT32_MAX || sourceEnd != UINT32_MAX)) return false;
++  if (index >= clippings.size() || text.empty() || text.size() > CLIPPING_TEXT_MAX ||
++      (color && *color > ClippingColor::Green)) return false;
 +  if (loadFailed_) return false;
 +  const Clipping previous = clippings[index];
 +  const bool previousDirty = dirty;
 +  Clipping& clipping = clippings[index];
++  if (color) clipping.color = *color;
 +  clipping.textFilter = {};
 +  clipping.textLength = static_cast<uint16_t>(text.size());
 +  size_t words = 1;
 +  for (char ch : text) if (ch == ' ') ++words;
 +  clipping.wordCount = static_cast<uint16_t>(std::min<size_t>(words, UINT16_MAX));
-+  // An edit invalidates page/word ordinals. Text matching redraws the new range
-+  // across pages, and Readest sync detects the changed text on its next run.
-+  clipping.layoutSignature = 0;
-+  clipping.sourceStart = clipping.sourceEnd = UINT32_MAX;
++  // A text edit invalidates the displayed page/word ordinals. Keep any
++  // newly verified XHTML positions in the same transaction as the text.
++  clipping.layoutSignature = verified && clippingIsReadestImport(previous) ? CLIPPING_READEST_SOURCE_SIGNATURE : 0;
++  clipping.sourceStart = sourceStart;
++  clipping.sourceEnd = sourceEnd;
 +  clipping.resolvedLayoutBoundaries = 0;
 +  dirty = true;
 +  if (!writeToFile(&text, index)) {
@@ -6195,6 +6304,7 @@ index 8a993f4..4b2ca89 100644
 -  if (key.empty()) key = newClippingSyncId();
 -  key.insert(0, scope);
 +  dirty = false;
++  ++contentRevision_;
    return true;
  }
 -// Scan on one open SD handle. A matching v5 ID also needs its original passage
@@ -6231,9 +6341,12 @@ index 8a993f4..4b2ca89 100644
 -      if (previousText == text && index == SIZE_MAX) index = i;
 -      continue;  // Prefer an already scoped match anywhere in the file.
 +
-+bool ClippingStore::mergeClippingText(size_t& index, const std::string& text, const uint8_t* remove, const size_t count) {
-+  if (loadFailed_ || !remove || count != clippings.size() || index >= count || remove[index] ||
-+      text.empty() || text.size() > CLIPPING_TEXT_MAX) return false;
++bool ClippingStore::mergeClippingText(size_t& index, const std::string& text, const uint8_t* remove, const size_t count,
++                                      std::optional<ClippingColor> color, uint32_t sourceStart, uint32_t sourceEnd) {
++  const bool verified = sourceStart < sourceEnd && sourceEnd != UINT32_MAX;
++  if (!verified && (sourceStart != UINT32_MAX || sourceEnd != UINT32_MAX)) return false;
++  if (loadFailed_ || !remove || count != clippings.size() || index >= count || remove[index] || text.empty() ||
++      text.size() > CLIPPING_TEXT_MAX || (color && *color > ClippingColor::Green)) return false;
 +  std::string combinedNote;
 +  bool mergeNotes = false;
 +  for (size_t i = 0; i < count; ++i) {
@@ -6257,13 +6370,15 @@ index 8a993f4..4b2ca89 100644
 +  const Clipping previous = clippings[index];
 +  const bool previousDirty = dirty;
 +  auto& clipping = clippings[index];
++  if (color) clipping.color = *color;
 +  clipping.textFilter = {};
 +  clipping.textLength = static_cast<uint16_t>(text.size());
 +  size_t words = 1;
 +  for (char ch : text) if (ch == ' ') ++words;
 +  clipping.wordCount = static_cast<uint16_t>(std::min<size_t>(words, UINT16_MAX));
-+  clipping.layoutSignature = 0;
-+  clipping.sourceStart = clipping.sourceEnd = UINT32_MAX;
++  clipping.layoutSignature = verified && clippingIsReadestImport(previous) ? CLIPPING_READEST_SOURCE_SIGNATURE : 0;
++  clipping.sourceStart = sourceStart;
++  clipping.sourceEnd = sourceEnd;
 +  clipping.resolvedLayoutBoundaries = 0;
 +  for (size_t i = 0; i < count; ++i) {
 +    if (!remove[i]) continue;
@@ -6416,7 +6531,7 @@ index 8a993f4..4b2ca89 100644
  }
  
  ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, const uint16_t startPage,
-@@ -263,17 +326,36 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
+@@ -263,17 +337,36 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
                                                      const uint16_t wordCount, const char* chapterTitle,
                                                      const uint16_t paragraphIndex, const std::string& text,
                                                      const uint16_t tableSelection, const uint32_t layoutSignature,
@@ -6456,7 +6571,7 @@ index 8a993f4..4b2ca89 100644
    clipping.spineIndex = spineIndex;
    clipping.startPage = startPage;
    clipping.endPage = endPage;
-@@ -282,56 +364,114 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
+@@ -282,56 +375,114 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
    clipping.endWordIndex = endWordIndex;
    clipping.wordCount = wordCount;
    clipping.paragraphIndex = paragraphIndex;
@@ -6601,7 +6716,7 @@ index 8a993f4..4b2ca89 100644
    return true;
  }
  
-@@ -342,7 +482,7 @@ const Clipping* ClippingStore::clippingAt(const size_t index) const {
+@@ -342,7 +493,7 @@ const Clipping* ClippingStore::clippingAt(const size_t index) const {
  
  bool ClippingStore::cacheResolvedLayoutRange(const size_t index, const uint16_t page, const uint16_t startWord,
                                               const uint16_t endWord, const uint32_t layoutSignature) {
@@ -6610,7 +6725,7 @@ index 8a993f4..4b2ca89 100644
    if (!cacheClippingResolvedLayoutRange(clippings[index], page, startWord, endWord, layoutSignature)) {
      return false;
    }
-@@ -350,58 +490,6 @@ bool ClippingStore::cacheResolvedLayoutRange(const size_t index, const uint16_t
+@@ -350,58 +501,6 @@ bool ClippingStore::cacheResolvedLayoutRange(const size_t index, const uint16_t
    return true;
  }
  
@@ -6669,7 +6784,7 @@ index 8a993f4..4b2ca89 100644
  bool ClippingStore::readClippingPreview(const size_t index, std::string& out) const {
    out.clear();
    const Clipping* clipping = clippingAt(index);
-@@ -430,35 +518,55 @@ bool ClippingStore::readClippingText(const size_t index, std::string& out) const
+@@ -430,35 +529,55 @@ bool ClippingStore::readClippingText(const size_t index, std::string& out) const
    return readClippingText(*clipping, out);
  }
  
@@ -6738,7 +6853,7 @@ index 8a993f4..4b2ca89 100644
      dirty = false;
      return true;
    }
-@@ -466,58 +574,27 @@ bool ClippingStore::saveToFile() {
+@@ -466,58 +585,27 @@ bool ClippingStore::saveToFile() {
  }
  
  void ClippingStore::clearAll() {
@@ -6814,7 +6929,7 @@ index 8a993f4..4b2ca89 100644
    FsFile f;
    if (!Storage.openFileForRead("CLIP", path, f)) {
      return false;
-@@ -525,9 +602,13 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
+@@ -525,9 +613,13 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
  
    uint8_t version = 0;
    uint16_t count = 0;
@@ -6831,7 +6946,7 @@ index 8a993f4..4b2ca89 100644
      f.close();
      LOG_ERR("CLIP", "Failed to read clipping header: %s", path.c_str());
      return false;
-@@ -538,47 +619,24 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
+@@ -538,47 +630,24 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
      f.close();
      return false;
    }
@@ -6892,7 +7007,7 @@ index 8a993f4..4b2ca89 100644
    }
    for (uint16_t i = 0; i < count; ++i) {
      Clipping clipping;
-@@ -601,45 +659,33 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
+@@ -601,45 +670,33 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
        LOG_ERR("CLIP", "Clipping file truncated at table selection, record %u: %s", i, path.c_str());
        return false;
      }
@@ -6958,7 +7073,7 @@ index 8a993f4..4b2ca89 100644
      if (version == LEGACY_VERSION) {
        uint32_t textLen = 0;
        if (!serialization::tryReadPod(f, textLen)) {
-@@ -649,7 +695,10 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
+@@ -649,7 +706,10 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
        }
        clipping.textOffset = static_cast<uint32_t>(f.position());
        clipping.textLength = static_cast<uint16_t>(std::min<uint32_t>(textLen, CLIPPING_TEXT_MAX));
@@ -6970,7 +7085,7 @@ index 8a993f4..4b2ca89 100644
          f.close();
          LOG_ERR("CLIP", "Clipping file truncated at text, record %u: %s", i, path.c_str());
          return false;
-@@ -666,324 +715,322 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
+@@ -666,324 +726,322 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
          return false;
        }
        clipping.textOffset = static_cast<uint32_t>(f.position());
@@ -7585,7 +7700,7 @@ index 8a993f4..4b2ca89 100644
    return true;
  }
  
-@@ -997,6 +1044,7 @@ bool ClippingStore::getAllClippedBooks(std::vector<ClippedBookEntry>& out) {
+@@ -997,6 +1055,7 @@ bool ClippingStore::getAllClippedBooks(std::vector<ClippedBookEntry>& out) {
  
    const auto files = Storage.listFiles(CLIPPINGS_DIR);
    for (const auto& name : files) {
@@ -7593,7 +7708,7 @@ index 8a993f4..4b2ca89 100644
      ClippingFileHeader header;
      const std::string fullPath = std::string(CLIPPINGS_DIR) + "/" + name.c_str();
      if (!readClippingFileHeader(fullPath, name.c_str(), header)) continue;
-@@ -1015,47 +1063,7 @@ bool ClippingStore::getAllClippedBooks(std::vector<ClippedBookEntry>& out) {
+@@ -1015,47 +1074,7 @@ bool ClippingStore::getAllClippedBooks(std::vector<ClippedBookEntry>& out) {
    return true;
  }
  
@@ -7641,7 +7756,7 @@ index 8a993f4..4b2ca89 100644
    const std::string path = storeFilePathForBook(filePath, bookType);
    if (Storage.exists(path.c_str())) {
      Storage.remove(path.c_str());
-@@ -1065,58 +1073,9 @@ void ClippingStore::deleteForFilePath(const std::string& filePath, const std::st
+@@ -1065,58 +1084,9 @@ void ClippingStore::deleteForFilePath(const std::string& filePath, const std::st
  bool ClippingStore::migrateForFilePath(const std::string& oldFilePath, const std::string& newFilePath,
                                         const std::string& title, const std::string& author,
                                         const std::string& bookType) {
@@ -7703,7 +7818,7 @@ index 8a993f4..4b2ca89 100644
  }
  
  bool ClippingStore::hasStoredStateForFilePath(const std::string& filePath, const std::string& bookType) {
-@@ -1155,7 +1114,8 @@ bool ClippingStore::beginRenameMigration(const std::string& oldFilePath, const s
+@@ -1155,7 +1125,8 @@ bool ClippingStore::beginRenameMigration(const std::string& oldFilePath, const s
  
    ClippingStore reader;
    ClippingRecords migratedClippings;
@@ -7713,7 +7828,7 @@ index 8a993f4..4b2ca89 100644
      LOG_ERR("CLIP", "Failed to load source clippings for rename: %s", migration.sourcePath.c_str());
      return false;
    }
-@@ -1184,16 +1144,16 @@ bool ClippingStore::beginRenameMigration(const std::string& oldFilePath, const s
+@@ -1184,16 +1155,16 @@ bool ClippingStore::beginRenameMigration(const std::string& oldFilePath, const s
      migration.destinationBackedUp = true;
    }
  
@@ -7733,7 +7848,7 @@ index 8a993f4..4b2ca89 100644
      LOG_ERR("CLIP", "Failed to write transactional clipping rename: %s", migration.destinationPath.c_str());
      rollbackRenameMigration(migration);
      return false;
-@@ -1203,7 +1163,6 @@ bool ClippingStore::beginRenameMigration(const std::string& oldFilePath, const s
+@@ -1203,7 +1174,6 @@ bool ClippingStore::beginRenameMigration(const std::string& oldFilePath, const s
  
  bool ClippingStore::commitRenameMigration(RenameMigration& migration) {
    if (!migration.active) return true;
@@ -7741,7 +7856,7 @@ index 8a993f4..4b2ca89 100644
    bool ok = true;
    if (Storage.exists(migration.sourcePath.c_str()) && !Storage.remove(migration.sourcePath.c_str())) {
      LOG_ERR("CLIP", "Failed to delete renamed clipping source: %s", migration.sourcePath.c_str());
-@@ -1233,3 +1192,63 @@ bool ClippingStore::rollbackRenameMigration(RenameMigration& migration) {
+@@ -1233,3 +1203,63 @@ bool ClippingStore::rollbackRenameMigration(RenameMigration& migration) {
    if (ok) migration.active = false;
    return ok;
  }
@@ -7806,10 +7921,10 @@ index 8a993f4..4b2ca89 100644
 +
 +std::string ClippingStore::syncStorePathForBook(const std::string& path) { return storeFilePathForBook(path, "epub"); }
 diff --git a/src/ClippingStore.h b/src/ClippingStore.h
-index fba951e..b49f51b 100644
+index fba951e5ea0cd287bc9e448e60141ccf7de6a3f2..db073aa59d520b089575c653563ed6522c70ae72 100644
 --- a/src/ClippingStore.h
 +++ b/src/ClippingStore.h
-@@ -1,23 +1,27 @@
+@@ -1,23 +1,28 @@
  #pragma once
  
  #include <Memory.h>
@@ -7819,6 +7934,7 @@ index fba951e..b49f51b 100644
 +
  #include <cstddef>
  #include <cstdint>
++#include <optional>
  #include <string>
  #include <string_view>
 -#include <utility>
@@ -7844,7 +7960,7 @@ index fba951e..b49f51b 100644
  inline constexpr uint16_t CLIPPING_MAX_PAGE_MATCHES = 16;
  inline constexpr uint32_t CLIPPING_WORD_LAYOUT_VERSION = 2;
  inline constexpr uint8_t CLIPPING_LAYOUT_START_RESOLVED = 1U << 0;
-@@ -30,14 +34,24 @@ inline uint32_t clippingWordLayoutSignature(const uint32_t readerLayoutSignature
+@@ -30,14 +35,24 @@ inline uint32_t clippingWordLayoutSignature(const uint32_t readerLayoutSignature
    uint32_t signature = readerLayoutSignature;
    signature ^= CLIPPING_WORD_LAYOUT_VERSION;
    signature *= 16777619U;
@@ -7872,7 +7988,7 @@ index fba951e..b49f51b 100644
    uint16_t spineIndex = 0;
    uint16_t startPage = 0;
    uint16_t endPage = 0;
-@@ -46,21 +60,22 @@ struct Clipping {
+@@ -46,21 +61,22 @@ struct Clipping {
    uint16_t endWordIndex = 0;
    uint16_t wordCount = 0;
    uint16_t paragraphIndex = UINT16_MAX;
@@ -7902,7 +8018,7 @@ index fba951e..b49f51b 100644
  };
  
  // Checked, bounded index storage: vector::reserve aborts on allocation failure
-@@ -80,7 +95,8 @@ class ClippingRecords {
+@@ -80,7 +96,8 @@ class ClippingRecords {
    bool reserve(size_t capacity) {
      if (capacity <= reserved) return true;
      if (capacity > CLIPPING_MAX_PER_BOOK) return false;
@@ -7912,7 +8028,7 @@ index fba951e..b49f51b 100644
      auto next = makeUniqueNoThrow<Clipping[]>(capacity);
      if (!next) return false;
      if (count) std::copy_n(records.get(), count, next.get());
-@@ -104,14 +120,31 @@ class ClippingRecords {
+@@ -104,14 +121,31 @@ class ClippingRecords {
      std::move(first + index + 1, first + count, first + index);
      --count;
    }
@@ -7947,7 +8063,7 @@ index fba951e..b49f51b 100644
    void clear() { count = 0; }
    void release() {
      records.reset();
-@@ -148,6 +181,13 @@ struct ClippedBookEntry {
+@@ -148,6 +182,13 @@ struct ClippedBookEntry {
    uint16_t count = 0;
  };
  
@@ -7961,14 +8077,18 @@ index fba951e..b49f51b 100644
  class ClippingStore {
   public:
    enum class AddResult : uint8_t {
-@@ -169,45 +209,61 @@ class ClippingStore {
+@@ -169,45 +210,65 @@ class ClippingStore {
    bool loadForBook(const std::string& filePath, const std::string& title, const std::string& author,
                     const std::string& bookType);
    void unload();
-+  bool updateClippingText(size_t index, const std::string& text);
++  bool updateClippingText(size_t index, const std::string& text,
++                          std::optional<ClippingColor> color = std::nullopt,
++                          uint32_t sourceStart = UINT32_MAX, uint32_t sourceEnd = UINT32_MAX);
 +  // One transactional rewrite replaces the survivor and removes absorbed
 +  // records. The survivor index is rebased only after successful publication.
-+  bool mergeClippingText(size_t& index, const std::string& text, const uint8_t* remove, size_t count);
++  bool mergeClippingText(size_t& index, const std::string& text, const uint8_t* remove, size_t count,
++                         std::optional<ClippingColor> color = std::nullopt,
++                          uint32_t sourceStart = UINT32_MAX, uint32_t sourceEnd = UINT32_MAX);
  
    AddResult addClipping(uint16_t spineIndex, uint16_t startPage, uint16_t endPage, uint16_t pageCount,
                          uint16_t startWordIndex, uint16_t endWordIndex, uint16_t wordCount, const char* chapterTitle,
@@ -8038,7 +8158,7 @@ index fba951e..b49f51b 100644
    static void deleteForFilePath(const std::string& filePath, const std::string& bookType);
    static bool migrateForFilePath(const std::string& oldFilePath, const std::string& newFilePath,
                                   const std::string& title, const std::string& author, const std::string& bookType);
-@@ -221,54 +277,44 @@ class ClippingStore {
+@@ -221,54 +282,44 @@ class ClippingStore {
   private:
    static ClippingStore instance;
  
@@ -8119,7 +8239,7 @@ index fba951e..b49f51b 100644
    return clipping.layoutSignature != 0 && currentLayoutSignature != 0 &&
           clipping.layoutSignature == currentLayoutSignature;
  }
-@@ -324,4 +370,15 @@ inline bool cacheClippingResolvedLayoutRange(Clipping& clipping, const uint16_t
+@@ -324,4 +375,15 @@ inline bool cacheClippingResolvedLayoutRange(Clipping& clipping, const uint16_t
    return changed;
  }
  
@@ -8842,7 +8962,7 @@ index 2c6c8cd..e39f4a2 100644
    void finishTouchLookupOnCurrentPage(const std::string& phrase, size_t wordCount,
                                        const DictionaryClippingRequest& request);
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index 9b4be6b..8e89d4d 100644
+index 9b4be6b971623110e98c6e527b0ff59ddad70fba..85981abff302ec76e40c5d8464714079f14e8ea9 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
 @@ -1,3 +1,6 @@
@@ -9065,11 +9185,7 @@ index 9b4be6b..8e89d4d 100644
 +  int index = -1;
 +  std::unique_ptr<Page> page;
 +  bool failed = false;
- 
--  // Only read a neighbor if this page has an otherwise plausible short fragment.
--  // A coincidental trailing "and" must agree with text across the page break.
--  ClippingPageMatch shortMatch;
--  if (!findClippingTextInPages(page, clippingText, shortMatch, nullptr, expectedTableColumn, true)) return false;
++
 +  Page* load(Section& section, const int requestedIndex) {
 +    if (index != requestedIndex) {
 +      page.reset();
@@ -9080,7 +9196,11 @@ index 9b4be6b..8e89d4d 100644
 +    return page.get();
 +  }
 +};
-+
+
+-  // Only read a neighbor if this page has an otherwise plausible short fragment.
+-  // A coincidental trailing "and" must agree with text across the page break.
+-  ClippingPageMatch shortMatch;
+-  if (!findClippingTextInPages(page, clippingText, shortMatch, nullptr, expectedTableColumn, true)) return false;
 +bool findHyphenatedClippingContinuation(Section& section, const Page& page, const std::string& text,
 +                                        ClippingPageMatch& match, ClippingNeighborPageCache& neighborCache,
 +                                        const int currentPage) {
@@ -9265,17 +9385,18 @@ index 9b4be6b..8e89d4d 100644
    sdFontSystem.setSettingsPersistenceCallback(nullptr, nullptr);
    // Drop the scalable-family catalog retained during reading. The active font
    // and its PSRAM face lifetime remain managed by SdCardFontSystem.
-@@ -3774,6 +3911,9 @@ void EpubReaderActivity::loop() {
+@@ -3774,6 +3911,10 @@ void EpubReaderActivity::loop() {
    if (!atEndOfBook && touch.tapped && handleTouchFootnoteLink(touch.x, touch.y)) {
      return;
    }
-+  if (!atEndOfBook && touch.tapped && handleTouchClippingTap(touch.x, touch.y)) {
++  if (!atEndOfBook && (touch.tapped || freshClippingTouch) &&
++      handleTouchClippingTap(touch.tapped, touch.x, touch.y)) {
 +    return;
 +  }
  #endif
  
    // Long-press Confirm: execute the configured reader action without opening the menu.
-@@ -3956,8 +4096,13 @@ void EpubReaderActivity::loop() {
+@@ -3956,8 +4097,13 @@ void EpubReaderActivity::loop() {
      if (drainPendingManualPageTurn()) {
        return;
      }
@@ -9290,7 +9411,7 @@ index 9b4be6b..8e89d4d 100644
      return;
    }
  
-@@ -4199,7 +4344,7 @@ bool EpubReaderActivity::handleTouchDictionaryLookup() {
+@@ -4199,7 +4345,7 @@ bool EpubReaderActivity::handleTouchDictionaryLookup() {
      touchDictionaryLookupHandled = false;
      return false;
    }
@@ -9299,7 +9420,7 @@ index 9b4be6b..8e89d4d 100644
      return false;
    }
  
-@@ -4209,7 +4354,7 @@ bool EpubReaderActivity::handleTouchDictionaryLookup() {
+@@ -4209,7 +4355,7 @@ bool EpubReaderActivity::handleTouchDictionaryLookup() {
  }
  
  std::unique_ptr<Page> EpubReaderActivity::reloadDictionaryLookupPage(const int pageOffset) {
@@ -9308,7 +9429,7 @@ index 9b4be6b..8e89d4d 100644
    // A Page is variable-sized and can reach tens of KB, so it must remain a
    // fallible heap object. It exists only while rebuilding the parent selection
    // or a rare full-screen modal background, then is released immediately.
-@@ -4925,7 +5070,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+@@ -4925,7 +5071,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
      }
      case EpubReaderMenuAction::VIEW_CLIPPINGS: {
        pauseReadingPaceTimer("clipping_list");
@@ -9317,7 +9438,7 @@ index 9b4be6b..8e89d4d 100644
                               [this, returnToReaderMenu](const ActivityResult& result) {
                                 if (!result.isCancelled) {
                                   const auto& clipping = std::get<ClippingJumpResult>(result.data);
-@@ -5206,6 +5351,21 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5206,6 +5352,21 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
      return;
    }
  
@@ -9339,7 +9460,7 @@ index 9b4be6b..8e89d4d 100644
    ReaderViewportLayout layout{};
    ClipWordStore wordStore;
    int readerFontId = 0;
-@@ -5229,7 +5389,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5229,7 +5390,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
      clippingLayoutSignature = clippingWordLayoutSignature(section->layoutSignature());
      layout = computeReaderViewportLayout(renderer, automaticPageTurnActive);
      readerFontId = activeSectionFontId > 0 ? activeSectionFontId : SETTINGS.getReaderFontId();
@@ -9348,7 +9469,7 @@ index 9b4be6b..8e89d4d 100644
      if (renderer.isSdCardFont(readerFontId)) {
        // Four 256-entry buckets (~4.2 KB plus reusable RTL strings) cannot fit
        // on the reader task stack. They live only while clipping pages are scanned.
-@@ -5244,16 +5404,32 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5244,16 +5405,32 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
        }
      }
      const int lineHeight = renderer.getLineHeight(readerFontId);
@@ -9385,7 +9506,7 @@ index 9b4be6b..8e89d4d 100644
        LOG_ERR("CLIP", "Low heap for clipping selection (%u free, %u max alloc, need block %u); skipping",
                heapBeforeWords.freeHeap, heapBeforeWords.maxAllocHeap,
                wordReserveBytes + CLIP_SELECTION_WORD_RESERVE_HEADROOM);
-@@ -5261,7 +5437,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5261,7 +5438,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
        requestUpdate();
        return;
      }
@@ -9394,7 +9515,7 @@ index 9b4be6b..8e89d4d 100644
      wordStore.textPool.reserve(CLIP_SELECTION_INITIAL_TEXT_RESERVE);
      bool wordLimitLogged = false;
      bool textPoolLimitLogged = false;
-@@ -5319,7 +5495,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5319,7 +5496,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
          const auto& block = *line.block;
          for (uint16_t i = 0; i < block.wordCount(); ++i) {
            const char* wordText = block.wordText(i);
@@ -9403,7 +9524,7 @@ index 9b4be6b..8e89d4d 100644
            if (pageWordGeometry(renderer, readerFontId, line, block, i).width > 0) ++pageSelectableWords;
          }
          return true;
-@@ -5354,7 +5530,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5354,7 +5531,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
          const auto& block = *line.block;
          for (uint16_t i = 0; i < block.wordCount() && estimatedWords < wordsToKeep; ++i) {
            const char* wordText = block.wordText(i);
@@ -9412,7 +9533,7 @@ index 9b4be6b..8e89d4d 100644
            if (pageWordGeometry(renderer, readerFontId, line, block, i).width <= 0) continue;
            if (selectableWordIndex++ < firstWordToKeep) continue;
  
-@@ -5382,6 +5558,11 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5382,6 +5559,11 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
              static_cast<uint8_t>((std::clamp<int>(block.getCharacterSpacing(), 0, 5) + 1) / 2);
          for (uint16_t i = 0; i < count; ++i) {
            const char* wordText = block.wordText(i);
@@ -9424,7 +9545,7 @@ index 9b4be6b..8e89d4d 100644
            // The first word of a wrapped line can still have an authored preceding space.
            hasSpaceBefore |= block.wordHasSpaceBefore(i);
            if (!hasVisibleWordText(wordText)) {
-@@ -5432,6 +5613,19 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5432,6 +5614,19 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
            word.hasSpaceBefore = wordHasSpaceBefore;
            word.followsWordInBlock = followsWordInBlock;
            word.trackingJoinSlack = trackingJoinSlack;
@@ -9444,7 +9565,7 @@ index 9b4be6b..8e89d4d 100644
            wordStore.words.push_back(word);
          }
          return !textPoolFull && wordStore.words.size() < maxSelectableWords;
-@@ -5511,28 +5705,41 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5511,28 +5706,47 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
                                                      clippingLayoutSignature](const ActivityResult& result) {
      MemoryBudget::logHeapShape("clip.child_destroyed");
      const char* clippingFeedback = nullptr;
@@ -9489,13 +9610,19 @@ index 9b4be6b..8e89d4d 100644
          }
 -        saved = addResult == ClippingStore::AddResult::Added && exported;
 +        const bool saved = addResult == ClippingStore::AddResult::Added && (exported || merged);
++#if CROSSINK_APP_CAP_TOUCH
++        if (saved && mappedInput.hasTouch() && SETTINGS.touchReaderControls) {
++          RenderLock lock(*this);
++          freshClippingTouch = FreshClippingTouch{clippingTouchPage(), static_cast<uint32_t>(millis()), std::nullopt};
++        }
++#endif
          clippingFeedback = addResult == ClippingStore::AddResult::LimitReached ? tr(STR_CLIPPING_LIMIT_REACHED)
 -                           : saved                                             ? tr(STR_CLIPPING_SAVED)
 +                           : saved                                             ? nullptr
                                                                                 : tr(STR_CLIPPING_FAILED);
        }
      }
-@@ -5541,11 +5748,6 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5541,11 +5755,6 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
      MemoryBudget::logHeapShape("clip.after_font_release");
      pendingHeapShapeReaderRedrawStages.fetch_or(HEAP_SHAPE_REDRAW_CLIP, std::memory_order_relaxed);
      if (clippingFeedback) {
@@ -9507,7 +9634,7 @@ index 9b4be6b..8e89d4d 100644
        {
          RenderLock lock(*this);
          drawToast(renderer, clippingFeedback);
-@@ -7235,7 +7437,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+@@ -7235,7 +7444,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
          const Clipping* clipping = CLIPPINGS.clippingAt(pendingClippingIndex);
          const uint16_t fallbackPage = static_cast<uint16_t>(std::max(0, section->currentPage));
          std::string clippingText;
@@ -9516,7 +9643,7 @@ index 9b4be6b..8e89d4d 100644
          if (clipping) CLIPPINGS.readClippingText(*clipping, clippingText);
          section->currentPage =
              clipping ? resolveClippingJumpPage(*section, *clipping, clippingText, fallbackPage) : fallbackPage;
-@@ -7284,7 +7486,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+@@ -7284,7 +7493,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
          const Clipping* clipping = CLIPPINGS.clippingAt(pendingClippingIndex);
          const uint16_t fallbackPage = static_cast<uint16_t>(std::max(0, section->currentPage));
          std::string clippingText;
@@ -9525,7 +9652,7 @@ index 9b4be6b..8e89d4d 100644
          if (clipping) CLIPPINGS.readClippingText(*clipping, clippingText);
          section->currentPage =
              clipping ? resolveClippingJumpPage(*section, *clipping, clippingText, fallbackPage) : fallbackPage;
-@@ -8117,8 +8319,17 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8117,8 +8326,17 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      openingFeedback.finish();
    }
  
@@ -9544,7 +9671,7 @@ index 9b4be6b..8e89d4d 100644
      drawPublisherPageMarkers(renderer, *page, orientedMarginTop, contentBottom, foregroundBlack);
  #if CROSSINK_APP_CAP_TOUCH
      if (activeFootnotePreview) {
-@@ -8167,6 +8378,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8167,6 +8385,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
        imageReplayOk = page->renderImages(renderer, fontId, orientedMarginLeft, orientedMarginTop) && imageReplayOk;
      }
      finalizeBufferComposition();
@@ -9552,7 +9679,7 @@ index 9b4be6b..8e89d4d 100644
    };
    if (updatePanel && pageHasImagesNeedingDecode) {
      drawTextAndRules();
-@@ -8243,6 +8455,10 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8243,6 +8462,10 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
      }
    };
    drawPageFeedback(false);
@@ -9563,7 +9690,7 @@ index 9b4be6b..8e89d4d 100644
    if (!updatePanel) {
      return true;
    }
-@@ -8380,11 +8596,17 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8380,11 +8603,17 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    if (needsAnyGrayscale) {
      ensureGrayscaleStripScratch();
    }
@@ -9582,16 +9709,40 @@ index 9b4be6b..8e89d4d 100644
      return true;
    }
    if (imageReplayFailed) return displayMonochromePage();
-@@ -8484,84 +8706,487 @@ bool EpubReaderActivity::handleTouchFootnoteLink(const int touchX, const int tou
+@@ -8484,84 +8713,517 @@ bool EpubReaderActivity::handleTouchFootnoteLink(const int touchX, const int tou
    navigateToHref(currentPageFootnotes[bestIndex].href, true, /*preferFootnotePreview=*/true);
    return true;
  }
 +
-+bool EpubReaderActivity::handleTouchClippingTap(const int touchX, const int touchY) {
-+  if (!SETTINGS.touchReaderControls || !mappedInput.hasTouch() || RenderLock::peek() ||
-+      currentPageClippingTouchTargetCount == 0) {
++EpubReaderActivity::ClippingTouchPage EpubReaderActivity::clippingTouchPage() const {
++  return {CLIPPINGS.contentRevision(), currentSpineIndex, section ? section->currentPage : -1,
++          section ? section->layoutSignature() : 0};
++}
++
++bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, int touchY) {
++  if (!SETTINGS.touchReaderControls || !mappedInput.hasTouch()) {
++    freshClippingTouch.reset();
 +    return false;
 +  }
++
++  if (tapped && freshClippingTouch) freshClippingTouch->tap = FreshClippingTouch::Point{touchX, touchY};
++  if (RenderLock::peek()) return freshClippingTouch && freshClippingTouch->tap.has_value();
++  RenderLock lock(*this, RenderLock::Mode::Try);
++  if (!lock.ownsLock()) return freshClippingTouch && freshClippingTouch->tap.has_value();
++  const auto current = clippingTouchPage();
++  if (freshClippingTouch && freshClippingTouch->page != current) freshClippingTouch.reset();
++  if (paintedClippingTouchPage != current) return freshClippingTouch && freshClippingTouch->tap.has_value();
++  bool replay = false;
++  if (freshClippingTouch) {
++    const auto point = freshClippingTouch->tap;
++    freshClippingTouch.reset();
++    if (!tapped && point) {
++      touchX = point->x;
++      touchY = point->y;
++      replay = true;
++    }
++  }
++  if ((!tapped && !replay) || currentPageClippingTouchTargetCount == 0) return false;
 +
 +  int bestIndex = -1;
 +  int64_t bestDistance = std::numeric_limits<int64_t>::max();
@@ -9622,8 +9773,13 @@ index 9b4be6b..8e89d4d 100644
 +    }
 +  }
 +
-+  if (bestIndex < 0) return false;
-+  showOnPageHighlight(currentPageClippingTouchTargets[bestIndex].clippingIndex);
++  const auto clippingIndex = bestIndex < 0 ? SIZE_MAX : currentPageClippingTouchTargets[bestIndex].clippingIndex;
++  lock.unlock();
++  // Preserve the reader's usual priority when a tap was retained before link
++  // geometry was available.
++  if (replay && handleTouchFootnoteLink(touchX, touchY)) return true;
++  if (clippingIndex == SIZE_MAX) return false;
++  showOnPageHighlight(clippingIndex);
 +  return true;
 +}
 +
@@ -9713,14 +9869,14 @@ index 9b4be6b..8e89d4d 100644
 +    if (!MemoryBudget::hasHeap(MemoryBudget::snapshot(), 20U * 1024U, 8U * 1024U)) return nullptr;
 +    clippingPageMatches = makeUniqueNoThrow<ClippingPageMatchCache>();
 +    if (!clippingPageMatches) return nullptr;
-   }
++  }
 +  const ClippingPageMatchCache::Key key{section.get(), section->layoutSignature(), CLIPPINGS.contentRevision(),
 +                                        currentSpineIndex, section->pageCount};
 +  if (clippingPageMatches->resetFor(key)) {
 +    clippingPrepareRetryAt = 0;
 +    clippingPreparePage.reset();
 +    clippingPreparePageNumber = -1;
-+  }
+   }
 +  return clippingPageMatches.get();
 +}
  
@@ -9833,10 +9989,7 @@ index 9b4be6b..8e89d4d 100644
 +        !textFilter.mayMatch(clipping.textFilter, tableColumnForSelection(clipping.tableSelection) != UINT8_MAX)) {
 +      ++highlightRejected;
 +      continue;
-     }
--    if (found) {
--      matches[matchCount++] = match;
--      if (matchCount >= matches.size()) break;
++    }
 +    if (!matchedStoredRange && shouldSearchText) {
 +      clippingText.clear();
 +      if (!clippingReaderAttempted) {
@@ -9894,7 +10047,10 @@ index 9b4be6b..8e89d4d 100644
 +        }
 +        return false;
 +      });
-+    }
+     }
+-    if (found) {
+-      matches[matchCount++] = match;
+-      if (matchCount >= matches.size()) break;
 +    if (matchedSourceRange || matchedStoredRange || matchedText) {
 +      if (!clippingHasSourceRange(clipping) && !clippingSourceRangeBlocked(clipping) &&
 +          (matchedStoredRange || uniqueTextMatch)) {
@@ -9943,6 +10099,7 @@ index 9b4be6b..8e89d4d 100644
 +#if CROSSINK_APP_CAP_TOUCH
 +  currentPageClippingTouchTargets.fill({});
 +  currentPageClippingTouchTargetCount = 0;
++  paintedClippingTouchPage = clippingTouchPage();
 +#endif
  
 -  const auto isHighlightedWord = [&matches, matchCount](const uint16_t pageWordIndex, const PageTextLine& line,
@@ -10001,8 +10158,8 @@ index 9b4be6b..8e89d4d 100644
      }
 -    return false;
 +    return -1;
-+  };
-+
+   };
+
 +  // Layout spacing can be tighter than the font's ink box. Reserve room
 +  // for descenders even after applying the ribbon's outer bottom inset.
 +  int measuredFont = 0;
@@ -10017,8 +10174,8 @@ index 9b4be6b..8e89d4d 100644
 +    }
 +    const int spacing = line.lineHeight > 0 ? line.lineHeight : renderer.getLineHeight(fontId);
 +    return ClippingHighlightGeometry::ribbonHeight(spacing, inkHeight);
-   };
- 
++  };
++
 +  // At most 16 small row descriptors (192 bytes on the render stack).
 +  // Resident rows plus at most two boundary-word measurements per clipping;
 +  // no chapter reads, allocations, or additional screen refreshes.
@@ -10121,7 +10278,7 @@ index 9b4be6b..8e89d4d 100644
        hasPreviousHighlight = false;
        return true;
      }
-@@ -8575,16 +9200,17 @@ void EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -8575,16 +9237,17 @@ void EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
      const bool hasEmSpace = hasEmSpacePrefix(wordText);
      const int lineFontId = block.wordFontId(renderer, fontId, wordIndex);
      const auto textStyle = static_cast<EpdFontFamily::Style>(block.wordStyle(wordIndex) & ~EpdFontFamily::UNDERLINE);
@@ -10146,7 +10303,7 @@ index 9b4be6b..8e89d4d 100644
      if (wordIndex + 1 < block.wordCount()) {
        const uint16_t nextIndex = static_cast<uint16_t>(wordIndex + 1);
        const char* nextWordText = block.wordText(nextIndex);
-@@ -8594,12 +9220,36 @@ void EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -8594,12 +9257,36 @@ void EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
        const int nextSkipX = nextHasEmSpace ? renderer.getTextAdvanceX(lineFontId, "\xe2\x80\x83", nextTextStyle) : 0;
        const PageWordGeometry nextGeometry = pageWordGeometry(renderer, fontId, line, block, nextIndex);
        const int nextWordX = orientedMarginLeft + line.xPos + nextGeometry.xOffset + nextSkipX;
@@ -10184,7 +10341,7 @@ index 9b4be6b..8e89d4d 100644
      if (wordW > 0) {
        const bool clipped = line.clipWidth > 0 && line.clipHeight > 0;
        if (clipped) {
-@@ -8611,20 +9261,85 @@ void EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -8611,20 +9298,85 @@ void EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
        // No-break spaces are stored as hidden layout words. Bridge to the next
        // visible word in the same line even when that hidden token interrupted
        // the immediate-word lookahead above.
@@ -10274,7 +10431,7 @@ index 9b4be6b..8e89d4d 100644
  }
  
  void EpubReaderActivity::renderStatusBar() const {
-@@ -9268,6 +9983,10 @@ bool EpubReaderActivity::saveProgressBeforeRestart() {
+@@ -9268,6 +10020,10 @@ bool EpubReaderActivity::saveProgressBeforeRestart() {
    // Silent network-mode restarts skip onExit(); coordinate with the render task.
    RenderLock lock(*this);
    bool saved = checkpointReadingStatsBeforeRestart();
@@ -11143,10 +11300,10 @@ index 0000000..6dc328d
 +}  // namespace clippingSource
 diff --git a/src/clippings/HighlightMerge.cpp b/src/clippings/HighlightMerge.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d9193129b6d923a0553f9f93a27d364a87b603d7
+index 0000000000000000000000000000000000000000..b7fd3db66d06d76506812c93948c2a9819c8d096
 --- /dev/null
 +++ b/src/clippings/HighlightMerge.cpp
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,171 @@
 +#include "HighlightMerge.h"
 +
 +#include <Logging.h>
@@ -11160,6 +11317,21 @@ index 0000000000000000000000000000000000000000..d9193129b6d923a0553f9f93a27d364a
 +
 +namespace HighlightMerge {
 +namespace {
++// A text hit resolved by estimated book progress does not identify which
++// occurrence was selected. Validate it against the actual saved source
++// coordinates before using it as authority to remove another record.
++bool verifySource(const std::shared_ptr<Epub>& book, const Clipping& clip,
++                  const XPathTextLocation& location, std::string& scratch) {
++  XPathSourceRange source;
++  auto physicalCandidate = location;
++  // We are validating this candidate against a pre-existing anchor, not
++  // promoting the first occurrence of an ambiguous text lookup as an anchor.
++  physicalCandidate.ambiguous = false;
++  return clippingHasSourceRange(clip) &&
++         !location.loose &&
++         ChapterXPathResolver::extractText(book, clip.spineIndex, physicalCandidate, scratch, &source) &&
++         source.valid() && source.first == clip.sourceStart && source.end == clip.sourceEnd;
++}
 +struct Candidate {
 +  uint32_t start = UINT32_MAX, end = 0;
 +  size_t index = 0;
@@ -11172,10 +11344,14 @@ index 0000000000000000000000000000000000000000..d9193129b6d923a0553f9f93a27d364a
 +bool plan(const std::shared_ptr<Epub>& book, uint16_t spine, uint16_t table, size_t index,
 +          const XPathTextLocation& location, Plan& result) {
 +  result.combined = location;
++  // The initiating occurrence and each absorbed record were validated
++  // against their concrete source ranges. The resulting union is located.
++  result.combined.ambiguous = false;
 +  const auto& records = CLIPPINGS.getClippings();
 +  size_t candidates = 0;
 +  for (size_t i = 0; i < records.size(); ++i)
-+    if (i != index && records[i].spineIndex == spine && records[i].tableSelection == table) ++candidates;
++    if (i != index && records[i].spineIndex == spine && records[i].tableSelection == table &&
++        clippingHasSourceRange(records[i])) ++candidates;
 +  if (!candidates) return true;
 +  // Commit-lifetime scratch: one byte per saved record, and 12 bytes per
 +  // same-chapter candidate on ESP32. Fallible; never retain other quote texts.
@@ -11191,14 +11367,15 @@ index 0000000000000000000000000000000000000000..d9193129b6d923a0553f9f93a27d364a
 +  size_t used = 0;
 +  for (size_t i = 0; i < records.size(); ++i) {
 +    const auto& clipping = records[i];
-+    if (i == index || clipping.spineIndex != spine || clipping.tableSelection != table) continue;
++    if (i == index || clipping.spineIndex != spine || clipping.tableSelection != table ||
++        !clippingHasSourceRange(clipping)) continue;
 +    auto& candidate = ranges[used++];
 +    candidate.index = i;
 +    if (!CLIPPINGS.readClippingText(i, other)) return false;
 +    XPathTextLocation found;
 +    const float hint = clipping.pageCount ? static_cast<float>(clipping.startPage) / clipping.pageCount : -1.0f;
-+    if (ChapterXPathResolver::locateText(book, spine, other, hint, found) && !found.loose &&
-+        found.total == location.total) {
++    if (ChapterXPathResolver::locateText(book, spine, other, hint, found) && found.total == location.total &&
++        verifySource(book, clipping, found, other)) {
 +      candidate.start = found.start;
 +      candidate.end = found.end;
 +    }
@@ -11226,23 +11403,37 @@ index 0000000000000000000000000000000000000000..d9193129b6d923a0553f9f93a27d364a
 +  }
 +  return true;
 +}
-+bool commit(const std::shared_ptr<Epub>& book, uint16_t spine, size_t& index, Plan& plan) {
++bool commit(const std::shared_ptr<Epub>& book, uint16_t spine, size_t& index, Plan& plan,
++            std::optional<ClippingColor> color = std::nullopt) {
 +  std::string joined;
-+  if (!ChapterXPathResolver::extractText(book, spine, plan.combined, joined) || joined.empty() ||
-+      joined.size() > CLIPPING_TEXT_MAX)
++  XPathSourceRange source;
++  if (!ChapterXPathResolver::extractText(book, spine, plan.combined, joined, &source) || joined.empty() ||
++      joined.size() > CLIPPING_TEXT_MAX || !source.valid())
 +    return false;
-+  return CLIPPINGS.mergeClippingText(index, joined, plan.remove.get(), CLIPPINGS.clippingCount());
++  return CLIPPINGS.mergeClippingText(index, joined, plan.remove.get(), CLIPPINGS.clippingCount(), color,
++                                     source.first, source.end);
 +}
 +}  // namespace
 +bool save(const std::shared_ptr<Epub>& book, uint16_t spine, size_t& index, XPathTextLocation& location,
-+          const std::string& text) {
++          const std::string& text, std::optional<ClippingColor> color) {
 +  const auto* active = CLIPPINGS.clippingAt(index);
 +  if (!active || active->spineIndex != spine || location.loose || location.start > location.end || text.empty())
 +    return false;
++  // The editor holds one strict visible location and adjusts its edges.
++  // Never replace an already anchored quote with a guessed occurrence.
++  std::string scratch;
++  XPathSourceRange edited;
++  const bool activeAnchored = clippingHasSourceRange(*active);
++  const bool verified = !location.ambiguous &&
++      ChapterXPathResolver::extractText(book, spine, location, scratch, &edited) && edited.valid() &&
++      scratch == text &&
++      (!activeAnchored || (edited.end > active->sourceStart && edited.first < active->sourceEnd));
++  if (!verified) return !activeAnchored && CLIPPINGS.updateClippingText(index, text, color);
++  if (!activeAnchored) return CLIPPINGS.updateClippingText(index, text, color, edited.first, edited.end);
 +  Plan result;
 +  if (!plan(book, spine, active->tableSelection, index, location, result)) return false;
-+  if (!result.merged) return CLIPPINGS.updateClippingText(index, text);
-+  if (!commit(book, spine, index, result)) return false;
++  if (!result.merged) return CLIPPINGS.updateClippingText(index, text, color, edited.first, edited.end);
++  if (!commit(book, spine, index, result, color)) return false;
 +  location = result.combined;
 +  return true;
 +}
@@ -11256,10 +11447,14 @@ index 0000000000000000000000000000000000000000..d9193129b6d923a0553f9f93a27d364a
 +  // the established new-clipping path available for otherwise valid selections.
 +  const auto& records = CLIPPINGS.getClippings();
 +  const bool hasCandidates = std::any_of(records.begin(), records.end(), [&](const Clipping& clipping) {
-+    return clipping.spineIndex == metadata.spineIndex && clipping.tableSelection == metadata.tableSelection;
++    return clipping.spineIndex == metadata.spineIndex && clipping.tableSelection == metadata.tableSelection &&
++           clippingHasSourceRange(clipping) && clipping.sourceStart < metadata.sourceEnd &&
++           metadata.sourceStart < clipping.sourceEnd;
 +  });
-+  if (hasCandidates && ChapterXPathResolver::locateText(book, metadata.spineIndex, text, hint, location) &&
-+      !location.loose) {
++  std::string scratch;
++  if (hasCandidates && clippingHasSourceRange(metadata) &&
++      ChapterXPathResolver::locateText(book, metadata.spineIndex, text, hint, location) &&
++      verifySource(book, metadata, location, scratch)) {
 +    Plan result;
 +    if (!plan(book, metadata.spineIndex, metadata.tableSelection, SIZE_MAX, location, result))
 +      return Result::SaveFailed;
@@ -12553,10 +12748,10 @@ index 0000000000000000000000000000000000000000..2e96ab7ddf99b27ee97d0d068fda7fff
 +add_test(NAME clipping_capacity COMMAND clipping_capacity_test)
 diff --git a/test/highlight_word_edit/ClippingMergeStoreTest.cpp b/test/highlight_word_edit/ClippingMergeStoreTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..421a730b1479637e082f5ed5721332978ce748f9
+index 0000000000000000000000000000000000000000..42c20f0f158d3386ec38e09b7f18a427a5e0ba51
 --- /dev/null
 +++ b/test/highlight_word_edit/ClippingMergeStoreTest.cpp
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,475 @@
 +#include <HalStorage.h>
 +#include <gtest/gtest.h>
 +
@@ -12709,7 +12904,7 @@ index 0000000000000000000000000000000000000000..421a730b1479637e082f5ed572133297
 +    else
 +      fake::failWritePath = "/clips.bin.tmp";
 +    const uint8_t remove[] = {1, 0, 1};
-+    EXPECT_FALSE(store.mergeClippingText(index, "first second third", remove, 3));
++    EXPECT_FALSE(store.mergeClippingText(index, "first second third", remove, 3, ClippingColor::Green));
 +    ASSERT_EQ(store.clippings.size(), 3u);
 +    EXPECT_EQ(index, 1u);
 +    EXPECT_EQ(store.contentRevision(), revision);
@@ -12718,8 +12913,49 @@ index 0000000000000000000000000000000000000000..421a730b1479637e082f5ed572133297
 +      EXPECT_EQ(store.clippings[i].textOffset, original[i].textOffset);
 +      EXPECT_EQ(store.clippings[i].textLength, original[i].textLength);
 +      EXPECT_EQ(store.clippings[i].layoutSignature, original[i].layoutSignature);
++      EXPECT_EQ(store.clippings[i].color, original[i].color);
 +    }
 +  }
++}
++TEST(ClippingMergeStore, SavesColorTogetherWithReplacedOrMergedText) {
++  auto store = seed();
++  ASSERT_TRUE(store.updateClippingText(0, "A longer first quote", ClippingColor::Green));
++  ClippingRecords loaded;
++  ASSERT_TRUE(store.readFromFile("/clips.bin", loaded));
++  EXPECT_EQ(loaded[0].color, ClippingColor::Green);
++  EXPECT_EQ(textAt(store, 0), "A longer first quote");
++  const uint8_t remove[] = {1, 0, 0};
++  size_t index = 1;
++  ASSERT_TRUE(store.mergeClippingText(index, "First and second together", remove, 3, ClippingColor::DarkGrey));
++  ASSERT_TRUE(store.readFromFile("/clips.bin", loaded));
++  ASSERT_EQ(loaded.size(), 2u);
++  EXPECT_EQ(loaded[index].color, ClippingColor::DarkGrey);
++  EXPECT_EQ(textAt(store, index), "First and second together");
++}
++TEST(ClippingMergeStore, VerifiedEditedSourcesSurviveReloadAndRollback) {
++  auto store = seed();
++  store.clippings[0].pageCount = CLIPPING_READEST_VIRTUAL_PAGES;
++  store.clippings[0].layoutSignature = 0;
++  ASSERT_TRUE(store.updateClippingText(0, "A longer first quote", ClippingColor::Green, 15, 35));
++  ClippingRecords loaded;
++  ASSERT_TRUE(store.readFromFile("/clips.bin", loaded));
++  ASSERT_TRUE(clippingHasSourceRange(loaded[0]));
++  EXPECT_EQ(loaded[0].sourceStart, 15u);
++  EXPECT_EQ(loaded[0].sourceEnd, 35u);
++  EXPECT_FALSE(store.updateClippingText(0, "Invalid source", std::nullopt, 70, 5));
++  fake::failRenameToPath = "/clips.bin";
++  EXPECT_FALSE(store.updateClippingText(0, "Rollback", ClippingColor::DarkGrey, 15, 36));
++  EXPECT_EQ(store.clippings[0].sourceEnd, 35u);
++  EXPECT_EQ(store.clippings[0].color, ClippingColor::Green);
++  fake::failRenameToPath.clear();
++  const uint8_t remove[] = {0, 1, 0};
++  size_t index = 0;
++  ASSERT_TRUE(store.mergeClippingText(index, "First and second together", remove, 3, std::nullopt, 12, 47));
++  ASSERT_TRUE(store.readFromFile("/clips.bin", loaded));
++  ASSERT_EQ(loaded.size(), 2u);
++  ASSERT_TRUE(clippingHasSourceRange(loaded[index]));
++  EXPECT_EQ(loaded[index].sourceStart, 12u);
++  EXPECT_EQ(loaded[index].sourceEnd, 47u);
 +}
 +TEST(ClippingMergeStore, InvalidMaskAndDifferentChapterCannotDeleteQuotes) {
 +  auto store = seed();
@@ -13133,10 +13369,10 @@ index 0000000000000000000000000000000000000000..98803eb3d2d4cccac23a962416abfb90
 + 'bool ClippingStore::updateClippingText(', 'bool ClippingStore::mergeClippingText(', 'bool ClippingStore::writeToFile(']))
 diff --git a/test/highlight_word_edit/HighlightMergeTest.cpp b/test/highlight_word_edit/HighlightMergeTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd377f640f11
+index 0000000000000000000000000000000000000000..992f678cce4efd96a0bc9bbd4e9a9033c5d70e0a
 --- /dev/null
 +++ b/test/highlight_word_edit/HighlightMergeTest.cpp
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,296 @@
 +#include <gtest/gtest.h>
 +
 +#include "ClippingStore.h"
@@ -13163,21 +13399,41 @@ index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd37
 +    CLIPPINGS.records.push_back(c);
 +  }
 +}
++void anchor(const std::shared_ptr<Epub>& epub, Clipping& clip, const std::string& text, float hint = -1) {
++  auto loc = locate(epub, text, hint);
++  // Fixtures model positions already captured by selection, not inferred
++  // storage anchors. Resolve the specific occurrence picked by the fixture.
++  loc.ambiguous = false;
++  XPathSourceRange source;
++  std::string normalized;
++  ASSERT_TRUE(ChapterXPathResolver::extractText(epub, 0, loc, normalized, &source));
++  ASSERT_TRUE(source.valid());
++  clip.sourceStart = source.first;
++  clip.sourceEnd = source.end;
++}
++void anchorRecords(const std::shared_ptr<Epub>& epub) {
++  for (auto& clip : CLIPPINGS.records) anchor(epub, clip, clip.text);
++}
 +}  // namespace
 +TEST(HighlightMerge, OneSharedWordMergesUnionWithoutDuplicatingItAndRebasesIndex) {
 +  auto epub = book("alpha bravo charlie delta echo");
 +  reset({"bravo charlie delta", "alpha"});
++  anchorRecords(epub);
 +  auto range = locate(epub, "alpha bravo");
 +  size_t index = 1;
-+  ASSERT_TRUE(HighlightMerge::save(epub, 0, index, range, "alpha bravo"));
++  ASSERT_TRUE(HighlightMerge::save(epub, 0, index, range, "alpha bravo", ClippingColor::Green));
 +  ASSERT_EQ(CLIPPINGS.records.size(), 1u);
 +  EXPECT_EQ(index, 0u);
 +  EXPECT_EQ(CLIPPINGS.records[0].text, "alpha bravo charlie delta");
 +  EXPECT_EQ(CLIPPINGS.writes, 1u);
++  EXPECT_EQ(CLIPPINGS.records[0].color, ClippingColor::Green);
++  EXPECT_EQ(CLIPPINGS.records[0].sourceStart, 0u);
++  EXPECT_EQ(CLIPPINGS.records[0].sourceEnd, 25u);
 +}
 +TEST(HighlightMerge, SharedWordsThroughSeveralHighlightsMergeTransitivelyRegardlessOfListOrder) {
 +  auto epub = book("alpha bravo charlie delta echo foxtrot");
 +  reset({"echo foxtrot", "charlie delta echo", "alpha"});
++  anchorRecords(epub);
 +  auto range = locate(epub, "alpha bravo charlie");
 +  size_t index = 2;
 +  ASSERT_TRUE(HighlightMerge::save(epub, 0, index, range, "alpha bravo charlie"));
@@ -13187,6 +13443,7 @@ index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd37
 +TEST(HighlightMerge, AdjacentHighlightsAndSeparateRepeatedWordsStaySeparate) {
 +  auto epub = book("alpha bravo charlie delta");
 +  reset({"charlie delta", "alpha"});
++  anchorRecords(epub);
 +  auto range = locate(epub, "alpha bravo");
 +  size_t index = 1;
 +  ASSERT_TRUE(HighlightMerge::save(epub, 0, index, range, "alpha bravo"));
@@ -13204,6 +13461,7 @@ index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd37
 +TEST(HighlightMerge, DifferentChaptersAndTableColumnsAreNeverAbsorbed) {
 +  auto epub = book("alpha bravo charlie");
 +  reset({"bravo charlie", "bravo charlie", "alpha"});
++  anchorRecords(epub);
 +  CLIPPINGS.records[0].spineIndex = 1;
 +  CLIPPINGS.records[1].tableSelection = 2;
 +  auto range = locate(epub, "alpha bravo");
@@ -13223,6 +13481,7 @@ index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd37
 +  auto epub = book("alpha bravo charlie");
 +  for (int mode = 0; mode < 3; ++mode) {
 +    reset({"bravo charlie", "alpha"});
++    anchorRecords(epub);
 +    failMergeAllocation = mode == 0;
 +    CLIPPINGS.failRead = mode == 1;
 +    CLIPPINGS.failSave = mode == 2;
@@ -13244,7 +13503,9 @@ index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd37
 +TEST(HighlightMerge, NewlyCreatedHighlightMergesOneWordOverlapWithoutAppendingDuplicate) {
 +  auto epub = book("alpha bravo charlie delta");
 +  reset({"bravo charlie delta"});
++  anchorRecords(epub);
 +  Clipping metadata;
++  anchor(epub, metadata, "alpha bravo");
 +  size_t index = SIZE_MAX;
 +  bool merged = false;
 +  ASSERT_EQ(HighlightMerge::add(epub, metadata, "Chapter", "alpha bravo", index, merged),
@@ -13259,7 +13520,9 @@ index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd37
 +TEST(HighlightMerge, NewHighlightCanBridgeSeveralSavedQuotes) {
 +  auto epub = book("alpha bravo charlie delta echo foxtrot");
 +  reset({"alpha bravo", "echo foxtrot"});
++  anchorRecords(epub);
 +  Clipping metadata;
++  anchor(epub, metadata, "bravo charlie delta echo");
 +  size_t index = SIZE_MAX;
 +  bool merged = false;
 +  ASSERT_EQ(HighlightMerge::add(epub, metadata, "Chapter", "bravo charlie delta echo", index, merged),
@@ -13269,6 +13532,53 @@ index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd37
 +  EXPECT_EQ(CLIPPINGS.records[0].text, "alpha bravo charlie delta echo foxtrot");
 +  EXPECT_EQ(CLIPPINGS.adds, 0u);
 +  EXPECT_EQ(CLIPPINGS.writes, 1u);
++}
++TEST(HighlightMerge, RepeatedPhrasingAtTheWrongSourceCannotDeleteEitherSelection) {
++  auto epub = book("alpha bravo charlie lead alpha bravo charlie tail");
++  for (bool existingAtSecond : {false, true}) {
++    reset({"bravo charlie"});
++    anchor(epub, CLIPPINGS.records[0], "bravo charlie", existingAtSecond ? 0.9f : 0.0f);
++    const auto oldStart = CLIPPINGS.records[0].sourceStart;
++    EXPECT_EQ(oldStart, existingAtSecond ? 31u : 6u);
++    Clipping metadata;
++    anchor(epub, metadata, "alpha bravo", existingAtSecond ? 0.0f : 0.9f);
++    size_t index = SIZE_MAX;
++    bool merged = false;
++    ASSERT_EQ(HighlightMerge::add(epub, metadata, "Chapter", "alpha bravo", index, merged),
++              ClippingStore::AddResult::Added);
++    ASSERT_EQ(CLIPPINGS.records.size(), 2u);
++    EXPECT_FALSE(merged);
++    EXPECT_EQ(CLIPPINGS.records[0].text, "bravo charlie");
++    EXPECT_EQ(CLIPPINGS.records[0].sourceStart, oldStart);
++    EXPECT_EQ(CLIPPINGS.records[index].sourceStart, metadata.sourceStart);
++  }
++}
++TEST(HighlightMerge, UnanchoredNeighborIsNotEligibleForDeletionOnEdit) {
++  auto epub = book("alpha bravo charlie delta");
++  reset({"bravo charlie", "alpha"});
++  anchor(epub, CLIPPINGS.records[1], "alpha");
++  auto range = locate(epub, "alpha bravo");
++  size_t index = 1;
++  ASSERT_TRUE(HighlightMerge::save(epub, 0, index, range, "alpha bravo"));
++  ASSERT_EQ(CLIPPINGS.records.size(), 2u);
++  EXPECT_EQ(CLIPPINGS.records[0].text, "bravo charlie");
++  EXPECT_EQ(CLIPPINGS.records[1].text, "alpha bravo");
++  EXPECT_EQ(CLIPPINGS.records[1].sourceStart, 0u);
++  EXPECT_EQ(CLIPPINGS.records[1].sourceEnd, 11u);
++  EXPECT_EQ(CLIPPINGS.merges, 0u);
++}
++TEST(HighlightMerge, WrongOccurrenceCannotReplaceExactExistingAnchor) {
++  auto epub = book("alpha bravo padding alpha bravo charlie");
++  reset({"alpha"});
++  anchor(epub, CLIPPINGS.records[0], "alpha", 0.9f);
++  const auto original = CLIPPINGS.records[0];
++  auto wrong = locate(epub, "alpha bravo", 0.0f);
++  size_t index = 0;
++  EXPECT_FALSE(HighlightMerge::save(epub, 0, index, wrong, "alpha bravo"));
++  EXPECT_EQ(CLIPPINGS.records[0].sourceStart, original.sourceStart);
++  EXPECT_EQ(CLIPPINGS.records[0].sourceEnd, original.sourceEnd);
++  EXPECT_EQ(CLIPPINGS.records[0].text, "alpha");
++  EXPECT_EQ(CLIPPINGS.writes, 0u);
 +}
 +TEST(HighlightMerge, NewAdjacentQuoteRemainsSeparateAndFirstHighlightUsesFastAppend) {
 +  auto epub = book("alpha bravo charlie");
@@ -13289,10 +13599,12 @@ index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd37
 +  auto epub = book("alpha bravo charlie");
 +  for (int mode = 0; mode < 3; ++mode) {
 +    reset({"bravo charlie"});
++    anchorRecords(epub);
 +    failMergeAllocation = mode == 0;
 +    CLIPPINGS.failRead = mode == 1;
 +    CLIPPINGS.failSave = mode == 2;
 +    Clipping metadata;
++    anchor(epub, metadata, "alpha bravo");
 +    size_t index = SIZE_MAX;
 +    bool merged = false;
 +    EXPECT_EQ(HighlightMerge::add(epub, metadata, "Chapter", "alpha bravo", index, merged),
@@ -13328,6 +13640,10 @@ index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd37
 +    std::string text;
 +  } clip;
 +  clip.text = text;
++  Clipping selected;
++  anchor(epub, selected, text);
++  clip.sourceStart = selected.sourceStart;
++  clip.sourceEnd = selected.sourceEnd;
 +  const int currentSpineIndex = 0;
 +  const uint32_t clippingLayoutSignature = 17;
 +  const std::string chapterTitle = "Chapter", bookTitle = "Book", author = "Author";
@@ -13341,6 +13657,7 @@ index 0000000000000000000000000000000000000000..2635308ac338cc037b4fba7ce019fd37
 +  auto epub = book("alpha bravo charlie delta");
 +  for (bool failed : {false, true}) {
 +    reset({"bravo charlie delta"});
++    anchorRecords(epub);
 +    failExport = failed;
 +    const auto result = createFromReader(epub, "alpha bravo");
 +    EXPECT_EQ(result.result, ClippingStore::AddResult::Added);
@@ -13733,13 +14050,14 @@ index 0000000..49d365a
 +}
 diff --git a/test/highlight_word_edit/merge_stubs/ClippingStore.h b/test/highlight_word_edit/merge_stubs/ClippingStore.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..0408f9243d66f0aa994f58afbcbe0aeeae69d17a
+index 0000000000000000000000000000000000000000..441cf7bf6330778a5993fdb3fcdd88c5c30f1037
 --- /dev/null
 +++ b/test/highlight_word_edit/merge_stubs/ClippingStore.h
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,97 @@
 +#pragma once
 +#include <algorithm>
 +#include <cstdint>
++#include <optional>
 +#include <string>
 +#include <vector>
 +inline constexpr size_t CLIPPING_TEXT_MAX = 60 * 1024, CLIPPING_TEXT_RESERVE = 4096;
@@ -13755,6 +14073,9 @@ index 0000000000000000000000000000000000000000..0408f9243d66f0aa994f58afbcbe0aee
 +  uint32_t layoutSignature = 0;
 +  std::string text;
 +};
++inline bool clippingHasSourceRange(const Clipping& clip) {
++  return clip.sourceStart < clip.sourceEnd && clip.sourceEnd != UINT32_MAX;
++}
 +struct MergeStore {
 +  std::vector<Clipping> records;
 +  bool failRead = false, failSave = false;
@@ -13798,17 +14119,26 @@ index 0000000000000000000000000000000000000000..0408f9243d66f0aa994f58afbcbe0aee
 +    text = records[i].text;
 +    return true;
 +  }
-+  bool updateClippingText(size_t i, const std::string& text) {
++  bool updateClippingText(size_t i, const std::string& text, std::optional<ClippingColor> color,
++                          uint32_t sourceStart = UINT32_MAX, uint32_t sourceEnd = UINT32_MAX) {
 +    if (failSave) return false;
 +    ++writes;
 +    records[i].text = text;
++    records[i].sourceStart = sourceStart;
++    records[i].sourceEnd = sourceEnd;
++    if (color) records[i].color = *color;
 +    return true;
 +  }
-+  bool mergeClippingText(size_t& index, const std::string& text, const uint8_t* remove, size_t count) {
++  bool mergeClippingText(size_t& index, const std::string& text, const uint8_t* remove, size_t count,
++                         std::optional<ClippingColor> color,
++                          uint32_t sourceStart = UINT32_MAX, uint32_t sourceEnd = UINT32_MAX) {
 +    if (failSave) return false;
 +    ++writes;
 +    ++merges;
 +    records[index].text = text;
++    records[index].sourceStart = sourceStart;
++    records[index].sourceEnd = sourceEnd;
++    if (color) records[index].color = *color;
 +    size_t write = 0, newIndex = 0;
 +    for (size_t i = 0; i < count; ++i) {
 +      if (remove[i]) continue;

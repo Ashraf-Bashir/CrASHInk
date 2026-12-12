@@ -1,5 +1,5 @@
 diff --git a/lib/GfxRenderer/GfxRenderer.cpp b/lib/GfxRenderer/GfxRenderer.cpp
-index 3245b16f03632ff52ee3992d88cf376af9b152c5..ad591b914a4647b509d76c09c5a7646dc445d2e4 100644
+index 3245b16f03632ff52ee3992d88cf376af9b152c5..2f7dc960880819f1f9baef45e1ff025e2b5c7742 100644
 --- a/lib/GfxRenderer/GfxRenderer.cpp
 +++ b/lib/GfxRenderer/GfxRenderer.cpp
 @@ -3657,6 +3657,15 @@ bool GfxRenderer::combinesGrayscaleBase() const {
@@ -18,8 +18,29 @@ index 3245b16f03632ff52ee3992d88cf376af9b152c5..ad591b914a4647b509d76c09c5a7646d
  bool GfxRenderer::displayWindow(int x, int y, int width, int height) const {
    if (fadingFix) return false;
    int x0, y0, x1, y1;
+@@ -3795,6 +3804,20 @@ void GfxRenderer::protectGrayscaleHighlights(const uint8_t* mask) const {
+   }
+ }
+
++void GfxRenderer::overlayGrayscaleHighlights(const uint8_t* mask) const {
++  // Overlay masks use one bits for gray. Keep any black glyph/decoration in
++  // the saved BW page untouched. Only a separate target has that clean base.
++  if (!mask || renderMode == BW || absoluteGrayPlanes || !isStripTargetActive()) return;
++  auto* target = getWriteTarget();
++  const int origin = getWriteOriginY();
++  if (!target || target == frameBuffer || origin < 0) return;
++  const size_t first = static_cast<size_t>(origin) * panelWidthBytes;
++  const size_t last = std::min<size_t>(frameBufferSize, first + static_cast<size_t>(getWriteRows()) * panelWidthBytes);
++  for (size_t at = first; at < last; ++at) {
++    target[at - first] |= mask[at] & frameBuffer[at];
++  }
++}
++
+ bool GfxRenderer::storeBwBuffer() {
+   // Allocate and copy each chunk
+   for (size_t i = 0; i < bwBufferChunks.size(); i++) {
 diff --git a/lib/GfxRenderer/GfxRenderer.h b/lib/GfxRenderer/GfxRenderer.h
-index 4398a93bf4771ab34f32caccc1352d51ead27169..5b9e2fc37fc54c975b28f67e45aae6a8b3d106d5 100644
+index 4398a93bf4771ab34f32caccc1352d51ead27169..c6d5a5721f78eb96db4a95c15b788de7146d5418 100644
 --- a/lib/GfxRenderer/GfxRenderer.h
 +++ b/lib/GfxRenderer/GfxRenderer.h
 @@ -363,6 +363,7 @@ class GfxRenderer {
@@ -30,8 +51,16 @@ index 4398a93bf4771ab34f32caccc1352d51ead27169..5b9e2fc37fc54c975b28f67e45aae6a8
    bool displayRetainedGrayscaleOverlay(int x, int y, int width, int height, bool restore = false) const;
    // Trapezoidal blit used by Flow/iPod-style carousels. Fits the bitmap into a
    // bounding box of width `w` and height `max(hL, hR)` whose top-left is (x, y).
+@@ -582,6 +583,7 @@ class GfxRenderer {
+   // markGrayProtectionRect is called only while composing the main BW target.
+   void markGrayProtectionRect(uint8_t* mask, int x, int y, int width, int height) const;
+   void protectGrayscaleHighlights(const uint8_t* mask) const;
++  void overlayGrayscaleHighlights(const uint8_t* mask) const;
+   bool storeBwBuffer();    // Returns true if buffer was stored successfully
+   void restoreBwBuffer();  // Restore and free the stored buffer
+   void cleanupGrayscaleWithFrameBuffer() const;
 diff --git a/src/activities/reader/DeferredGrayscale.h b/src/activities/reader/DeferredGrayscale.h
-index bee0a21842ee07ca7c853f6d9a40b2a32e13e5c4..1c8c044f9ef7c9359488e1550034f527acd30676 100644
+index bee0a21842ee07ca7c853f6d9a40b2a32e13e5c4..176871555b842626771a1c6988f50f50fc361d8a 100644
 --- a/src/activities/reader/DeferredGrayscale.h
 +++ b/src/activities/reader/DeferredGrayscale.h
 @@ -11,21 +11,23 @@ struct DeferredGrayscalePlanes {
@@ -66,14 +95,25 @@ index bee0a21842ee07ca7c853f6d9a40b2a32e13e5c4..1c8c044f9ef7c9359488e1550034f527
      LOG_ERR("READER", "Deferred grayscale allocation failed; using blocking pass");
      lsb.reset();
      msb.reset();
-@@ -45,11 +47,14 @@ inline bool allocateDeferredGrayscalePlanes(const GfxRenderer& renderer, Deferre
- // the caller takes its blocking path.
+@@ -41,28 +43,37 @@ inline bool allocateDeferredGrayscalePlanes(const GfxRenderer& renderer, Deferre
+ // The framebuffer stays untouched, so no BW snapshot/restore. renderPlane()
+ // draws one plane (clearScreen(0x00) already done, render mode set) and
+ // returns false on failure, which drops the gray pass. Returns false, with
+-// nothing displayed, on cleanup turns or when the panel/PSRAM cannot use this path:
+-// the caller takes its blocking path.
++// nothing displayed, on unsupported cleanup turns or when the panel/PSRAM
++// cannot use this path: the caller takes its blocking path. A caller that
++// supplies a positive combinedCleanupInterval can preserve the automatic
++// HALF cadence on a combined driver. Manual refreshes still use their own path.
  template <typename PlaneFn>
  bool displayDeferredGrayscale(GfxRenderer& renderer, int& pagesUntilFullRefresh, DeferredGrayscalePlanes& planes,
 -                              PlaneFn&& renderPlane) {
-+                              PlaneFn&& renderPlane, bool allowSingleTextMask = false) {
-   if (pagesUntilFullRefresh <= 1) return false;
+-  if (pagesUntilFullRefresh <= 1) return false;
++                              PlaneFn&& renderPlane, bool allowSingleTextMask = false,
++                              int combinedCleanupInterval = 0) {
    const bool combined = renderer.combinesGrayscaleBase();
++  const bool cleanup = pagesUntilFullRefresh <= 1;
++  if (cleanup && (!combined || combinedCleanupInterval <= 0 || pagesUntilFullRefresh < 0)) return false;
    if (!combined && !renderer.supportsDeferredGrayscaleBase()) return false;
 -  if (!allocateDeferredGrayscalePlanes(renderer, planes)) return false;
 +  // The caller must guarantee that the page is text-only and that LSB is
@@ -83,7 +123,16 @@ index bee0a21842ee07ca7c853f6d9a40b2a32e13e5c4..1c8c044f9ef7c9359488e1550034f527
    auto& lsb = planes.lsb;
    auto& msb = planes.msb;
    if (combined) {
-@@ -63,6 +68,7 @@ bool displayDeferredGrayscale(GfxRenderer& renderer, int& pagesUntilFullRefresh,
+     LOG_DBG("READER", "Combined grayscale: preparing full-page planes");
+-    renderer.displayGrayscaleBase(HalDisplay::FAST_REFRESH);
++    renderer.displayGrayscaleBase(cleanup ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+   } else {
+     LOG_DBG("READER", "Deferred grayscale: preparing planes during base refresh");
+     renderer.displayGrayscaleBaseAsync(HalDisplay::FAST_REFRESH);
+   }
+-  pagesUntilFullRefresh--;
++  if (cleanup) pagesUntilFullRefresh = combinedCleanupInterval;
++  else pagesUntilFullRefresh--;
    bool ok = true;
    for (const auto mode : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
      if (!ok) break;
@@ -91,7 +140,7 @@ index bee0a21842ee07ca7c853f6d9a40b2a32e13e5c4..1c8c044f9ef7c9359488e1550034f527
      renderer.setRenderMode(mode);
      renderer.beginStripTarget(mode == GfxRenderer::GRAYSCALE_LSB ? lsb.get() : msb.get(), 0,
                                renderer.getDisplayHeight());
-@@ -73,7 +79,7 @@ bool displayDeferredGrayscale(GfxRenderer& renderer, int& pagesUntilFullRefresh,
+@@ -73,7 +84,7 @@ bool displayDeferredGrayscale(GfxRenderer& renderer, int& pagesUntilFullRefresh,
    renderer.setRenderMode(GfxRenderer::BW);
    if (!combined) renderer.waitRefreshComplete();
    if (ok) {
@@ -101,12 +150,54 @@ index bee0a21842ee07ca7c853f6d9a40b2a32e13e5c4..1c8c044f9ef7c9359488e1550034f527
    }
    renderer.cleanupGrayscaleWithFrameBuffer();
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index f4c0fa7e0751c902e5f5ce3845790d26876f2731..d6b9b18229baba100ff77397a6b720f87fd6e34a 100644
+index 518d19680bf9083791d0594ee2c6286d3e8f7656..c8d3c81ed69b8b833e85fb204e7becf055d4f0c6 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
-@@ -8941,17 +8941,22 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8794,9 +8794,16 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+   // Optional, render-lifetime physical mask (~48 KiB on X4 Pro), allocated
+   // only for reversed highlights in PSRAM. Reuse it for all gray passes.
+   HeapByteBuffer highlightGrayProtection;
++  HeapByteBuffer smoothGreen;
++  // The text overlay uses the X4 Pro's existing combined B/W + gray transfer.
++  // Leave pages with images, explicit refreshes or inverted panels on B/W.
++  bool captureSmoothGreen = updatePanel && !pageHasImages && !renderer.isDisplayInverted() && foregroundBlack &&
++                            !deferQueuedTurnRendering && !activeFootnotePreview && pagesUntilFullRefresh >= 0 &&
++                            renderer.supportsSingleToneTextOverlay();
+   const auto finalizeBufferComposition = [&]() {
+     if (drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft,
+-                               needsTextGrayscale && updatePanel ? &highlightGrayProtection : nullptr) &&
++                               (needsTextGrayscale || captureSmoothGreen) && updatePanel ? &highlightGrayProtection : nullptr,
++                               captureSmoothGreen ? &smoothGreen : nullptr) &&
+         !highlightGrayProtection) {
+       // Allocation fallback: retain readable reversed ink if a protection
+       // mask cannot be obtained. Ordinary pages keep their normal smoothing.
+@@ -8849,6 +8856,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+       imageReplayOk = page->renderImages(renderer, fontId, orientedMarginLeft, orientedMarginTop) && imageReplayOk;
+     }
+     finalizeBufferComposition();
++    renderer.overlayGrayscaleHighlights(smoothGreen.get());
+     renderer.protectGrayscaleHighlights(highlightGrayProtection.get());
+   };
+   if (pageHasImages && !regionalImageMsb) {
+@@ -9003,18 +9011,38 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+     cleanImageBasePending = false;
      return true;
    }
++  if (smoothGreen) {
++    // Submit gray with the first text refresh even with font AA off. Its mask
++    // is identical in both passes, so the one-plane shortcut remains valid
++    // when the rest of the text also satisfies its constraints.
++    const bool singleMask = !highlightGrayProtection && (!needsTextGrayscale || !SETTINGS.twoToneTextAA);
++    if (ReaderUtils::displayDeferredGrayscale(renderer, pagesUntilFullRefresh, deferredGrayscalePlanes, [&]() {
++          composeGrayscaleBuffer();
++          return true;
++        }, singleMask, SETTINGS.getRefreshFrequency())) return true;
++    // Nothing reached the panel. Recompose with a continuous B/W underline
++    // instead of dropping the mark or falling back to the old dot pattern.
++    captureSmoothGreen = false;
++    smoothGreen.reset();
++    return displayMonochromePage();
++  }
    const bool needsAnyGrayscale = needsTextGrayscale || needsImageGrayscale;
 +  const bool allowSingleTextMask = needsTextGrayscale && !SETTINGS.twoToneTextAA &&
 +                                   !activeFootnotePreview && !highlightGrayProtection;
@@ -129,10 +220,79 @@ index f4c0fa7e0751c902e5f5ce3845790d26876f2731..d6b9b18229baba100ff77397a6b720f8
        // Cleanup turns still need the stronger HALF pass, but X3 grayscale
        // overlays settle better if the OEM precondition step runs before the
        // gray planes are written.
+@@ -9459,7 +9487,8 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
+ }
+
+ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int fontId, const int orientedMarginTop,
+-                                                const int orientedMarginLeft, HeapByteBuffer* grayProtection) {
++                                                const int orientedMarginLeft, HeapByteBuffer* grayProtection,
++                                                HeapByteBuffer* smoothGreen) {
+   if (!section || !CLIPPINGS.hasClippings() || renderer.getRenderMode() != GfxRenderer::BW) return false;
+
+ #if CROSSINK_APP_CAP_TOUCH
+@@ -9483,11 +9512,13 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+
+   std::array<ClippingColor, CLIPPING_MAX_PAGE_MATCHES> colors{};
+   bool needsLightInk = false;
++  bool hasGreen = false;
+   for (uint16_t i = 0; i < matchCount; ++i) {
+     if (const auto* clip = CLIPPINGS.clippingAt(matchClippingIndices[i])) {
+       colors[i] = clip->color;
+       needsLightInk |= clip->color == ClippingColor::Solid || clip->color == ClippingColor::DarkGrey;
+-      denseClippingCleanupPending |= clip->color != ClippingColor::LightGrey;
++      hasGreen |= clip->color == ClippingColor::Green;
++      denseClippingCleanupPending |= clip->color == ClippingColor::Solid || clip->color == ClippingColor::DarkGrey;
+     }
+   }
+   if (needsLightInk && grayProtection) {
+@@ -9495,6 +9526,16 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+     if (*grayProtection) std::memset(grayProtection->get(), 0, renderer.getBufferSize());
+     else LOG_ERR("ERS", "Cannot allocate reversed highlight gray protection");
+   }
++  if (hasGreen && smoothGreen && (!needsLightInk || (grayProtection && *grayProtection))) {
++    const size_t bytes = renderer.getBufferSize();
++    if (!*smoothGreen) {
++      constexpr size_t PSRAM_RESERVE = 128 * 1024;
++      const auto psram = MemoryBudget::psramSnapshot();
++      if (psram.freeHeap >= bytes + PSRAM_RESERVE && psram.maxAllocHeap >= bytes)
++        *smoothGreen = makePsramByteBufferNoThrow(bytes);
++    }
++    if (*smoothGreen) std::memset(smoothGreen->get(), 0, bytes);
++  }
+   HeapByteBuffer original;
+   if (needsLightInk) {
+     const size_t bytes = renderer.getBufferSize();
+@@ -9606,10 +9647,14 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+             renderer.invertRect(piece.x, piece.y, piece.width, piece.height, original.get());
+             renderer.invertRect(piece.x, piece.y, piece.width, piece.height);
+             renderer.shadeRect(piece.x, piece.y, piece.width, piece.height, Color::DeepGray);
++          } else if (color == ClippingColor::Green) {
++            if (smoothGreen && *smoothGreen) {
++              renderer.markGrayProtectionRect(smoothGreen->get(), piece.x, piece.y, piece.width, piece.height);
++            } else if (piece.height > 0) {
++              renderer.fillRect(piece.x, piece.y + piece.height - 1, piece.width, 1, true);
++            }
+           } else {
+-            const Color shade = color == ClippingColor::LightGrey ? Color::LightGray
+-                                : color == ClippingColor::Green ? Color::HighlightGreen
+-                                : Color::DarkGray;
++            const Color shade = color == ClippingColor::LightGrey ? Color::LightGray : Color::DarkGray;
+             renderer.shadeRect(piece.x, piece.y, piece.width, piece.height, shade);
+           }
+         });
 diff --git a/test/epub_grayscale/DeferredGrayscaleTest.cpp b/test/epub_grayscale/DeferredGrayscaleTest.cpp
-index c1f07fee500c24ecf6b839da9d659fb314b026ab..f2901f6a843014a13f2267da8d27a8586f926e66 100644
+index c1f07fee500c24ecf6b839da9d659fb314b026ab..0c3020632c3580c2f08e526e00dab345a9c55169 100644
 --- a/test/epub_grayscale/DeferredGrayscaleTest.cpp
 +++ b/test/epub_grayscale/DeferredGrayscaleTest.cpp
+@@ -1,7 +1,7 @@
+ #include <gtest/gtest.h>
+ class HalDisplay {
+  public:
+-  enum { FAST_REFRESH };
++  enum { FAST_REFRESH, HALF_REFRESH };
+ };
+ #include "DeferredGrayscale.h"
+ #include "ReaderGrayscale.h"
 @@ -120,6 +120,34 @@ TEST_F(DeferredGrayscaleTest, CombinedPageRendersEachPlaneOnceAndReusesBuffers)
    EXPECT_EQ(fakeheap::external.attempts, allocations);
  }
@@ -168,16 +328,145 @@ index c1f07fee500c24ecf6b839da9d659fb314b026ab..f2901f6a843014a13f2267da8d27a858
  TEST_F(DeferredGrayscaleTest, CombinedAllocationFailureLeavesStripFallbackUntouched) {
    GfxRenderer renderer;
    renderer.deferredSupported = false;
+@@ -162,3 +190,35 @@ TEST_F(DeferredGrayscaleTest, CombinedCleanupTurnsAndMissingPsramKeepExistingFal
+   EXPECT_TRUE(renderer.events.empty());
+   EXPECT_EQ(cadence, 5);
+ }
++
++TEST_F(DeferredGrayscaleTest, OptInGreenPreservesFastAndAutomaticCleanupWithoutSecondRefresh) {
++  GfxRenderer renderer(800, 480);
++  renderer.combinedBase = true;
++  renderer.singleToneTextOverlay = true;
++  ReaderUtils::DeferredGrayscalePlanes planes;
++  int renders = 0;
++  auto draw = [&] {
++    ++renders;
++    renderer.clearScreen(0x24);
++    return true;
++  };
++  int cadence = 2;
++  const auto combinedEvents = std::vector<std::string>{"combined-base", "copy", "gray", "cleanup"};
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, draw, true, 8));
++  EXPECT_EQ(renderer.combinedBaseRefresh, HalDisplay::FAST_REFRESH);
++  EXPECT_EQ(renderer.events, combinedEvents);
++  EXPECT_EQ(cadence, 1);
++  renderer.events.clear();
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, draw, true, 8));
++  EXPECT_EQ(renderer.combinedBaseRefresh, HalDisplay::HALF_REFRESH);
++  EXPECT_EQ(renderer.events, combinedEvents);
++  EXPECT_EQ(renderer.lsb, renderer.msb);
++  EXPECT_EQ(cadence, 8);
++  EXPECT_EQ(renders, 2);
++  renderer.events.clear();
++  cadence = -1;
++  EXPECT_FALSE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, draw, true, 8));
++  EXPECT_TRUE(renderer.events.empty());
++  EXPECT_EQ(renders, 2);
++  EXPECT_EQ(cadence, -1);
++}
 diff --git a/test/epub_grayscale/stubs/GfxRenderer.h b/test/epub_grayscale/stubs/GfxRenderer.h
-index 6f504c5b6ab6ccdae3bcbce1058bc04ed8b44c2d..0e76ed17215d0512f51a994eaea7a6ef8b1b35e4 100644
+index 6f504c5b6ab6ccdae3bcbce1058bc04ed8b44c2d..8ba1f4b982617c1b60bdec02991d9fba51a53407 100644
 --- a/test/epub_grayscale/stubs/GfxRenderer.h
 +++ b/test/epub_grayscale/stubs/GfxRenderer.h
-@@ -106,6 +106,8 @@ class GfxRenderer {
+@@ -105,7 +105,13 @@ class GfxRenderer {
+   }
    void clearScreen(uint8_t c = 0xff) { memset(getWriteTarget(), c, size_t(stride) * getWriteRows()); }
    bool combinesGrayscaleBase() const { return combinedBase && !inverted; }
-   void displayGrayscaleBase(int) { events.push_back("combined-base"); }
+-  void displayGrayscaleBase(int) { events.push_back("combined-base"); }
++  int combinedBaseRefresh = -99;
++  void displayGrayscaleBase(int mode) {
++    combinedBaseRefresh = mode;
++    events.push_back("combined-base");
++  }
 +  bool singleToneTextOverlay = false;
 +  bool supportsSingleToneTextOverlay() const { return singleToneTextOverlay; }
    bool supportsDeferredGrayscaleBase() const { return deferredSupported && !inverted; }
    void displayGrayscaleBaseAsync(int) { events.push_back("base"); }
    void copyGrayscalePlanes(const uint8_t* low, const uint8_t* high) {
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index 82aa90b085bc486f7256358d87c8693647304a11..cf1e758cd098dd3ea07067b74caa7a9a677399b3 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -475,7 +475,8 @@ class EpubReaderActivity final : public Activity {
+                       int orientedMarginBottom, int orientedMarginLeft, bool updatePanel);
+   bool ensureGrayscaleStripScratch();
+   void releaseGrayscaleStripScratch(bool force = false);
+-  bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft, HeapByteBuffer* grayProtection = nullptr);
++  bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft,
++                              HeapByteBuffer* grayProtection = nullptr, HeapByteBuffer* smoothGreen = nullptr);
+   void renderStatusBar() const;
+   void refreshChapterGroupEstimate(uint16_t viewportWidth, uint16_t viewportHeight);
+   bool resolveChapterGroupPageProgress(int& currentPage, int& pageCount, float& chapterProgress,
+diff --git a/test/highlight_word_edit/RedHighlightInkTest.cpp b/test/highlight_word_edit/RedHighlightInkTest.cpp
+index 490309c5e5e6660703748a1f7de98bd5d726e479..8d3f86dc7fded28ad27c79344ec58d994f5ee534 100644
+--- a/test/highlight_word_edit/RedHighlightInkTest.cpp
++++ b/test/highlight_word_edit/RedHighlightInkTest.cpp
+@@ -22,6 +22,14 @@ struct GfxRenderer {
+   RenderMode renderMode=BW;
+   uint8_t* target=nullptr; int origin=0,rows=4;
+   void protectGrayscaleHighlights(const uint8_t*) const;
++  void overlayGrayscaleHighlights(const uint8_t*) const;
++  bool isStripTargetActive() const { return target != nullptr; }
++  void fillRect(int x, int y, int w, int h, bool black) const {
++    auto& self = const_cast<GfxRenderer&>(*this);
++    for(int py=std::max(0,y);py<std::min(getScreenHeight(),y+h);++py)
++      for(int px=std::max(0,x);px<std::min(getScreenWidth(),x+w);++px)
++        self.put(px,py,!black);
++  }
+   void markGrayProtectionRect(uint8_t* mask,int x,int y,int w,int h) const {
+     for(int yy=std::max(0,y);yy<std::min(getScreenHeight(),y+h);++yy)
+       for(int xx=std::max(0,x);xx<std::min(getScreenWidth(),x+w);++xx) {
+@@ -70,6 +78,7 @@ struct PagePaint {
+  std::unique_ptr<uint8_t[]> original=std::make_unique<uint8_t[]>(16);
+  std::array<ClippingColor,2> colors{ClippingColor::DarkGrey,ClippingColor::Solid};
+  std::unique_ptr<uint8_t[]>* grayProtection=nullptr;
++ std::unique_ptr<uint8_t[]>* smoothGreen=nullptr;
+  int contourSeams=0;
+  PagePaint() {
+    renderer.pixels.fill(0xff);
+@@ -179,3 +188,45 @@ TEST(HighlightGrayscale, RotationMapsProtectionAndKeepsSeparatorGapsClear) {
+   for(int x=0;x<3;++x) {int px,py;r.screenToPanel(x,0,px,py);EXPECT_EQ((plane[py]>>(7-px))&1,x==1 ? 1 : 0);}
+  }
+ }
++
++TEST(HighlightGrayscale, SmoothGreenUsesUniformGrayOnWhitePaperOnly) {
++ PagePaint page;
++ page.colors[0]=ClippingColor::Green;
++ std::unique_ptr<uint8_t[]> mask=std::make_unique<uint8_t[]>(16);
++ page.smoothGreen=&mask;
++ const auto base=page.renderer.pixels;
++ page.paint({1,1,6,2},0);
++ EXPECT_EQ(page.renderer.pixels,base);
++ EXPECT_EQ(mask[0],0);
++ EXPECT_EQ(mask[1],0x7e);
++ EXPECT_EQ(mask[2],0x7e);
++ EXPECT_EQ(mask[3],0);
++ for(auto mode:{GfxRenderer::GRAYSCALE_LSB,GfxRenderer::GRAYSCALE_MSB}) {
++   std::array<uint8_t,4> gray{};
++   page.renderer.renderMode=mode;
++   page.renderer.target=gray.data();
++   page.renderer.overlayGrayscaleHighlights(mask.get());
++   for(size_t i=0;i<gray.size();++i) EXPECT_EQ(gray[i],mask[i]&base[i]);
++ }
++}
++
++TEST(HighlightGrayscale, SmoothGreenOverlayIsStripSafeAndDoesNotTouchAbsolutePlanes) {
++ GfxRenderer r; r.renderMode=GfxRenderer::GRAYSCALE_MSB;
++ r.pixels[1]=0x37;r.pixels[2]=0xac;
++ std::array<uint8_t,4> mask{0xff,0xf5,0xca,0xff}, strip{0x55,0x08,0x01,0x66};
++ r.target=strip.data()+1;r.origin=1;r.rows=2;
++ r.absoluteGrayPlanes=true;
++ r.overlayGrayscaleHighlights(mask.data());
++ EXPECT_EQ(strip,(std::array<uint8_t,4>{0x55,0x08,0x01,0x66}));
++ r.absoluteGrayPlanes=false;
++ r.overlayGrayscaleHighlights(mask.data());
++ EXPECT_EQ(strip,(std::array<uint8_t,4>{0x55,0x3d,0x89,0x66}));
++}
++
++TEST(HighlightGrayscale, GreenWithoutGrayscaleIsAContinuousUnderlineNotDots) {
++ PagePaint page;page.colors[0]=ClippingColor::Green;
++ const auto base=page.renderer.pixels;
++ page.paint({1,0,6,4},0);
++ for(size_t i=0;i<3;++i) EXPECT_EQ(page.renderer.pixels[i],base[i]);
++ EXPECT_EQ(page.renderer.pixels[3],base[3]&0x81);
++}

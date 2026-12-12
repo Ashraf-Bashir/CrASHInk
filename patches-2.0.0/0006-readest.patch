@@ -2130,7 +2130,7 @@ index c07271b..03f0e4c 100644
  }
 
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d942e2b8ed6 100644
+index 8e89d4dfe83abe3d487bbe4243a3f03ee7cfc3db..9b73394cf38d5c58fde473c31d3a40fee3d724e6 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
 @@ -44,6 +44,7 @@
@@ -2185,7 +2185,17 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
          if (fragmentResult.match == ClippingTextMatcher::TokenFragmentMatch::MISMATCH) {
            stoppedByMismatch = true;
            return false;
-@@ -629,6 +637,7 @@ bool findClippingTextInPages(const Pages& page, const std::string& clippingText,
+@@ -620,7 +628,8 @@ template <typename Pages>
+ bool findClippingTextInPages(const Pages& page, const std::string& clippingText, ClippingPageMatch& match,
+                              bool* uniqueMatch = nullptr, const uint8_t expectedTableColumn = UINT8_MAX,
+                              const bool allowShortBoundary = false, const uint16_t requiredBoundary = UINT16_MAX,
+-                             uint8_t* boundaryDirections = nullptr, bool* shortBoundaryFound = nullptr) {
++                             uint8_t* boundaryDirections = nullptr, bool* shortBoundaryFound = nullptr,
++                             const bool requireComplete = false) {
+   if (clippingText.empty()) return false;
+
+   const uint16_t tokenCount = countClipTokens(clippingText);
+@@ -629,6 +638,7 @@ bool findClippingTextInPages(const Pages& page, const std::string& clippingText,
    const bool tableColumnOnly = expectedTableColumn != UINT8_MAX;
  
    ClippingMatchTracker matches;
@@ -2193,7 +2203,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
  
    forEachVisiblePageWord(
        page, [&](const uint16_t wordIndex, const PageTextLine& line, const TextBlock& block, const size_t i) {
-@@ -650,7 +659,9 @@ bool findClippingTextInPages(const Pages& page, const std::string& clippingText,
+@@ -650,7 +660,9 @@ bool findClippingTextInPages(const Pages& page, const std::string& clippingText,
              break;
            }
            ClippingPageMatch candidate;
@@ -2204,7 +2214,24 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
                    ClippingTextMatcher::TokenFragmentMatch::MISMATCH &&
                matchClipRunFromPageWord(page, tokenCount, cursor, token, tokenLen, wordIndex, tokenIndex,
                                         minPartialMatch, expectedTableColumn, candidate, allowShortBoundary || shortBoundaryFound) &&
-@@ -672,8 +683,11 @@ bool findClippingTextInPages(const Pages& page, const std::string& clippingText,
+@@ -658,8 +670,9 @@ bool findClippingTextInPages(const Pages& page, const std::string& clippingText,
+                (candidate.startWord < requiredBoundary && candidate.endWord >= requiredBoundary))) {
+             const bool reliable = ClippingTextMatcher::isReliableRun(
+                 tokenIndex, candidate.reachesClipEnd, candidate.matchedTokens, minPartialMatch);
+-            if (!reliable && shortBoundaryFound) {
+-              *shortBoundaryFound = true;
++            const bool candidateComplete = candidate.startsAtClipStart && candidate.reachesClipEnd;
++            if ((requireComplete && !candidateComplete) || (!reliable && shortBoundaryFound)) {
++              if (shortBoundaryFound) *shortBoundaryFound = true;
+               if (boundaryDirections) {
+                 if (!candidate.reachesClipEnd) *boundaryDirections |= 1;
+                 if (!candidate.startsAtClipStart) *boundaryDirections |= 2;
+@@ -667,13 +680,15 @@ bool findClippingTextInPages(const Pages& page, const std::string& clippingText,
+               ++tokenIndex;
+               continue;
+             }
+-            const bool candidateComplete = candidate.startsAtClipStart && candidate.reachesClipEnd;
+             // The first hit is kept, unless a later one covers the whole
              // clipping: a full match always beats a partial run.
              if (matches.record(candidate.startWord, candidate.endWord) || (candidateComplete && !bestIsComplete)) {
                match = candidate;
@@ -2217,19 +2244,293 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
                return false;
              }
            }
-@@ -822,9 +836,8 @@ bool findClippingTextOnPage(Section& section, const Page& page, const std::strin
-     if (!(boundaryDirections & (direction > 0 ? 1 : 2))) continue;
-     const int neighborIndex = (requestedPage >= 0 ? requestedPage : section.currentPage) + direction;
-     if (neighborIndex < 0 || neighborIndex >= section.pageCount) continue;
+@@ -698,16 +713,6 @@ uint16_t countVisiblePageWords(const Page& page) {
+   return count;
+ }
+
+-// A view over two already-loaded pages; words are visited without copying text.
+-struct AdjacentClippingPages {
+-  const Page& first;
+-  const Page& second;
+-
+-  bool forEachTextLine(bool (*callback)(const PageTextLine&, void*), void* context) const {
+-    return first.forEachTextLine(callback, context) && second.forEachTextLine(callback, context);
+-  }
+-};
+-
+ // Readest sometimes starts a highlight on the full stop that ends the previous
+ // sentence (". If you simulate ..."). That stop belongs to the previous page
+ // word ("up."), so drop stray punctuation in front of the first letter or digit.
+@@ -744,111 +749,181 @@ struct ClippingNeighborPageCache {
+   }
+ };
+
+-bool findHyphenatedClippingContinuation(Section& section, const Page& page, const std::string& text,
+-                                        ClippingPageMatch& match, ClippingNeighborPageCache& neighborCache,
+-                                        const int currentPage) {
+-  if (currentPage <= 0) return false;
+-  const TextBlock* firstBlock = nullptr;
+-  uint16_t firstWord = 0;
++bool mayStartInsideHyphenatedClippingToken(const Page& page, const std::string& text) {
++  bool possible = false;
+   forEachVisiblePageWord(page, [&](uint16_t, const PageTextLine&, const TextBlock& block, size_t word) {
+-    firstBlock = &block;
+-    firstWord = static_cast<uint16_t>(word);
++    const char* cursor = text.c_str();
++    const char* token = nullptr;
++    size_t length = 0;
++    while (!possible && nextClipToken(cursor, token, length)) {
++      for (size_t offset = 0; offset < length;) {
++        ClippingTextMatcher::nextCodepoint(token, length, offset);
++        if (offset >= length) break;
++        if (matchPageWordToToken(block, static_cast<uint16_t>(word), token, length, offset, false, *cursor == '\0')
++                .match != ClippingTextMatcher::TokenFragmentMatch::MISMATCH) {
++          possible = true;
++          break;
++        }
++      }
++    }
+     return false;
+   });
+-  if (!firstBlock) return false;
+-  const uint16_t tokenCount = countClipTokens(text);
+-  const char* cursor = text.c_str();
++  return possible;
++}
++
++// Text-only records have no trustworthy coordinates. Prove a single whole
++// occurrence, not just a prefix/suffix at a page edge. Follow complete tokens
++// and layout-inserted hyphens through pages one at a time; a saved source or
++// layout range bypasses this deliberately bounded recovery path.
++bool findVerifiedClippingAcrossPages(Section& section, const Page& page, const std::string& text,
++                                     const uint8_t expectedTableColumn, ClippingNeighborPageCache& neighbors,
++                                     const int currentPage, const bool lookBehind, ClippingPageMatch& match) {
++  constexpr int MAX_TEXT_FALLBACK_PAGES = 4;
++  if (text.empty() || text.size() >= UINT16_MAX) return false;
++  struct Run {
++    ClippingPageMatch visible;
++    uint16_t firstPage = 0;
++    uint16_t token = 0;
++    uint16_t length = 0;
++    uint16_t cursor = 0;
++    uint16_t offset = 0;
++    bool touchesPage = false;
++  };
++  // Common-word starts may overlap even within one quote. Keep their proof
++  // states separate and fail closed if pathological text exceeds this budget.
++  std::array<Run, 8> runs{};
++  static_assert(sizeof(runs) <= 256);
++  size_t count = 0;
++  bool found = false;
++  bool foundOnPage = false;
++  bool ambiguous = false;
++  const char* textStart = text.c_str();
++  const char* cursor = textStart;
+   const char* token = nullptr;
+-  size_t tokenLength = 0;
+-  uint16_t tokenIndex = 0;
+-  while (nextClipToken(cursor, token, tokenLength)) {
+-    size_t offset = 0;
+-    while (offset < tokenLength) {
+-      ClippingTextMatcher::nextCodepoint(token, tokenLength, offset);
+-      if (offset >= tokenLength) break;
+-      if (matchPageWordToToken(*firstBlock, firstWord, token, tokenLength, offset, false, tokenIndex + 1 == tokenCount)
+-              .match == ClippingTextMatcher::TokenFragmentMatch::MISMATCH)
+-        continue;
+-      const Page* previous = neighborCache.load(section, currentPage - 1);
+-      if (!previous) return false;
+-      const TextBlock* lastBlock = nullptr;
+-      uint16_t lastWord = 0;
+-      forEachVisiblePageWord(*previous, [&](uint16_t, const PageTextLine&, const TextBlock& block, size_t word) {
+-        lastBlock = &block;
+-        lastWord = static_cast<uint16_t>(word);
+-        return true;
+-      });
+-      if (!lastBlock || !lastBlock->wordEndsWithInsertedHyphen(lastWord)) return false;
+-      const auto prefix = matchPageWordToToken(*lastBlock, lastWord, token, tokenLength, 0, tokenIndex == 0, false);
+-      if (prefix.match != ClippingTextMatcher::TokenFragmentMatch::CONTINUES_TOKEN || prefix.tokenBytes != offset)
+-        continue;
+-      ClippingPageMatch candidate;
+-      if (matchClipRunFromPageWord(page, tokenCount, cursor, token, tokenLength, 0, tokenIndex,
+-                                   std::min<uint16_t>(tokenCount, 3), UINT8_MAX, candidate, true, offset)) {
+-        match = candidate;
++  size_t length = 0;
++  if (!nextClipToken(cursor, token, length)) return false;
++  Run initial;
++  initial.token = static_cast<uint16_t>(token - textStart);
++  initial.length = static_cast<uint16_t>(length);
++  initial.cursor = static_cast<uint16_t>(cursor - textStart);
++  const char* lastToken = token;
++  while (nextClipToken(cursor, token, length)) lastToken = token;
++  const bool tableColumnOnly = expectedTableColumn != UINT8_MAX;
++  const int firstPage = lookBehind ? std::max(0, currentPage - MAX_TEXT_FALLBACK_PAGES + 1) : currentPage;
++  const int stopPage = std::min(static_cast<int>(section.pageCount), currentPage + MAX_TEXT_FALLBACK_PAGES);
++  for (int p = firstPage; p < stopPage && !ambiguous; ++p) {
++    if (p > currentPage &&
++        std::none_of(runs.begin(), runs.begin() + count, [](const Run& run) { return run.touchesPage; })) break;
++    const auto* candidatePage = p == currentPage ? &page : neighbors.load(section, p);
++    if (!candidatePage) return false;
++    forEachVisiblePageWord(*candidatePage, [&](uint16_t word, const PageTextLine& line, const TextBlock& block,
++                                               size_t blockWord) {
++      // Return true for a run that could still finish. A mismatching run or a
++      // complete occurrence can both be dropped from the active set.
++      const auto advance = [&](Run& run, const bool firstWord) {
++        const char* runToken = textStart + run.token;
++        const auto fragment =
++            matchPageWordToToken(block, static_cast<uint16_t>(blockWord), runToken, run.length, run.offset,
++                                 firstWord, runToken == lastToken);
++        if (fragment.match == ClippingTextMatcher::TokenFragmentMatch::MISMATCH) return false;
++        const bool finished = runToken == lastToken &&
++                              fragment.match == ClippingTextMatcher::TokenFragmentMatch::COMPLETES_TOKEN;
++        if (p == currentPage) {
++          if (!run.touchesPage) {
++            run.visible.startWord = word;
++            run.visible.startByte = static_cast<uint16_t>(fragment.wordByteStart);
++            run.visible.startsAtClipStart = firstWord;
++            run.touchesPage = true;
++          }
++          run.visible.endWord = word;
++          run.visible.endByte = finished ? static_cast<uint16_t>(fragment.wordByteEnd) : UINT16_MAX;
++          run.visible.reachesClipEnd = finished;
++        }
++        if (finished) {
++          // A whole repeat on a neighbor that was loaded for this proof
++          // makes the cross-page occurrence ambiguous from either side.
++          if (found) ambiguous = true;
++          else if (run.touchesPage) {
++            match = run.visible;
++            foundOnPage = true;
++          }
++          found = true;
++          return false;
++        }
++        if (fragment.match == ClippingTextMatcher::TokenFragmentMatch::CONTINUES_TOKEN) {
++          run.offset += static_cast<uint16_t>(fragment.tokenBytes);
++        } else {
++          const char* next = textStart + run.cursor;
++          const char* nextToken = nullptr;
++          size_t nextLength = 0;
++          if (!nextClipToken(next, nextToken, nextLength)) return false;
++          run.token = static_cast<uint16_t>(nextToken - textStart);
++          run.length = static_cast<uint16_t>(nextLength);
++          run.cursor = static_cast<uint16_t>(next - textStart);
++          run.offset = 0;
++        }
+         return true;
++      };
++      for (size_t i = 0; i < count;) {
++        auto& run = runs[i];
++        if (p - run.firstPage >= MAX_TEXT_FALLBACK_PAGES) {
++          run = runs[--count];
++        } else if (tableColumnOnly &&
++                   !ClippingHighlightGeometry::matchesTableSelection(run.visible.tableSelection, line.tableSelection)) {
++          ++i;
++        } else if (advance(run, false)) {
++          ++i;
++        } else {
++          run = runs[--count];
++        }
+       }
+-    }
+-    ++tokenIndex;
++      if (!ambiguous &&
++          (!tableColumnOnly || ClippingHighlightGeometry::matchesTableColumn(
++                                   expectedTableColumn, line.tableSelection, TableFragmentRow::MAX_SERIALIZED_CELLS))) {
++        Run start = initial;
++        start.firstPage = static_cast<uint16_t>(p);
++        start.visible.tableSelection = tableColumnOnly ? line.tableSelection : UINT16_MAX;
++        if (advance(start, true)) {
++          if (count < runs.size()) runs[count++] = start;
++          else ambiguous = true;
++        }
++      }
++      return !ambiguous;
++    });
+   }
+-  return false;
++  return foundOnPage && !ambiguous;
+ }
+
+ bool findClippingTextOnPage(Section& section, const Page& page, const std::string& rawClippingText,
+                             ClippingPageMatch& match, bool* uniqueMatch = nullptr,
+                             const uint8_t expectedTableColumn = UINT8_MAX,
+                             ClippingNeighborPageCache* sharedNeighborCache = nullptr, int requestedPage = -1) {
++  if (uniqueMatch) *uniqueMatch = false;
+   ClippingNeighborPageCache localNeighborCache;
+   auto& neighborCache = sharedNeighborCache ? *sharedNeighborCache : localNeighborCache;
+   const std::string clippingText = trimLeadingClipPunctuation(rawClippingText);
++  const int currentPage = requestedPage >= 0 ? requestedPage : section.currentPage;
+   uint8_t boundaryDirections = 0;
+   bool shortBoundaryFound = false;
+-  // Collect reliable runs and short boundary candidates in one traversal.
+-  if (findClippingTextInPages(page, clippingText, match, uniqueMatch, expectedTableColumn, false, UINT16_MAX,
+-                             &boundaryDirections, &shortBoundaryFound)) return true;
+-  // A page can begin with the suffix of a word hyphenated on the previous
+-  // page ("com-" / "plete"). It cannot match any token from offset zero.
+-  if (expectedTableColumn == UINT8_MAX &&
+-      findHyphenatedClippingContinuation(section, page, clippingText, match, neighborCache,
+-                                         requestedPage >= 0 ? requestedPage : section.currentPage)) {
+-    if (uniqueMatch) *uniqueMatch = false; // contextual continuation, not a whole-quote location
+-    return true;
+-  }
+-  if (!shortBoundaryFound) return false;
+-
+-  const uint16_t currentWordCount = countVisiblePageWords(page);
+-  if (currentWordCount == 0) return false;
+-  for (const int direction : {1, -1}) {
+-    if (!(boundaryDirections & (direction > 0 ? 1 : 2))) continue;
+-    const int neighborIndex = (requestedPage >= 0 ? requestedPage : section.currentPage) + direction;
+-    if (neighborIndex < 0 || neighborIndex >= section.pageCount) continue;
 -    // Keep at most one temporary neighboring page, and release it on each attempt.
 -    // loadPage scopes its reader or reuses the build handle; currentPage is unchanged.
 -    auto neighbor = section.loadPage(neighborIndex);
-+    // loadPage leaves currentPage unchanged; reuse this neighbor for later clips.
-+    const auto* neighbor = neighborCache.load(section, neighborIndex);
-     if (!neighbor) {
-       LOG_ERR("CLIP", "Could not verify clipping across page %d", neighborIndex);
-       continue;
-@@ -2765,6 +2778,10 @@ void EpubReaderActivity::onEnter() {
+-    if (!neighbor) {
+-      LOG_ERR("CLIP", "Could not verify clipping across page %d", neighborIndex);
+-      continue;
+-    }
+-    const bool nextPage = direction > 0;
+-    const uint16_t boundary = nextPage ? currentWordCount : countVisiblePageWords(*neighbor);
+-    if (boundary == 0) continue;
+-    const AdjacentClippingPages pages{nextPage ? page : *neighbor, nextPage ? *neighbor : page};
+-    if (!findClippingTextInPages(pages, clippingText, match, uniqueMatch, expectedTableColumn, false, boundary)) {
+-      continue;
+-    }
+-    if (nextPage) {
+-      match.endWord = currentWordCount - 1;
+-      match.reachesClipEnd = false;
+-      match.endByte = UINT16_MAX;
+-    } else {
+-      match.startWord = 0;
+-      match.endWord -= boundary;
+-      match.startsAtClipStart = false;
+-      match.startByte = 0;
+-    }
+-    return true;
+-  }
+-  return false;
++  bool pageUnique = false;
++  // A cheap local scan catches most quotes without any adjacent page loads.
++  // On its own, a partial run only tells us where to look for proof.
++  const bool complete = findClippingTextInPages(page, clippingText, match, &pageUnique, expectedTableColumn,
++                                                false, UINT16_MAX, &boundaryDirections, &shortBoundaryFound, true);
++  if (complete && !pageUnique) return false;
++  const bool lookBehind = currentPage > 0 &&
++                          ((boundaryDirections & 2) ||
++                           (expectedTableColumn == UINT8_MAX &&
++                            mayStartInsideHyphenatedClippingToken(page, clippingText)));
++  const bool lookAhead = currentPage + 1 < section.pageCount && (boundaryDirections & 1);
++  if (!lookBehind && !lookAhead) {
++    if (uniqueMatch) *uniqueMatch = complete;
++    return complete;
++  }
++  const bool verified = findVerifiedClippingAcrossPages(section, page, clippingText, expectedTableColumn,
++                                                        neighborCache, currentPage, lookBehind, match);
++  if (uniqueMatch) *uniqueMatch = verified;
++  return verified;
+ }
+
+ bool findClippingStoredRangeOnPage(const Page& page, const Clipping& clipping, const uint16_t currentPage,
+@@ -2766,6 +2841,10 @@ void EpubReaderActivity::onEnter() {
      EpubReaderUtils::Progress progress;
      if (EpubReaderUtils::loadProgress(*epub, progress)) {
        progressLoaded = true;
@@ -2240,7 +2541,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
        currentSpineIndex = progress.spineIndex;
        nextPageNumber = progress.pageNumber;
        cachedSpineIndex = currentSpineIndex;
-@@ -4909,6 +4926,36 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+@@ -4910,6 +4989,36 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
        }
        break;
      }
@@ -2277,7 +2578,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
      case EpubReaderMenuAction::NEARBY_POSITION_SYNC: {
        const int currentPage = section ? section->currentPage : nextPageNumber;
        const int totalPages = section ? section->estimatedTotalPages() : std::max(1, cachedChapterTotalPageCount);
-@@ -5235,10 +5282,16 @@ bool EpubReaderActivity::handleFrontlightPanelResult(const FrontlightPanelResult
+@@ -5236,10 +5345,16 @@ bool EpubReaderActivity::handleFrontlightPanelResult(const FrontlightPanelResult
    }
    if (result.action == FrontlightPanelAction::None) return handled;
    if (result.action != FrontlightPanelAction::SyncProgress &&
@@ -2294,7 +2595,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
  
    PendingOverlayResume resume;
    resume.origin = PendingOverlayOrigin::Reader;
-@@ -5836,6 +5889,9 @@ void EpubReaderActivity::executeReaderQuickAction(CrossPointSettings::LONG_PRESS
+@@ -5837,6 +5952,9 @@ void EpubReaderActivity::executeReaderQuickAction(CrossPointSettings::LONG_PRESS
        prepareManualRefresh();
        requestUpdate();
        break;
@@ -2304,7 +2605,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
      case CrossPointSettings::LONG_MENU_SYNC_PROGRESS:
        onReaderMenuConfirm(EpubReaderMenuAction::SYNC);
        break;
-@@ -5959,6 +6015,9 @@ bool EpubReaderActivity::handleShortcutAction(const uint8_t rawAction) {
+@@ -5960,6 +6078,9 @@ bool EpubReaderActivity::handleShortcutAction(const uint8_t rawAction) {
      case CrossPointSettings::SHORT_PWRBTN::PREVIOUS_PAGE:
        requestManualPageTurn(false, "home_button");
        return true;
@@ -2314,7 +2615,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
      case CrossPointSettings::SHORT_PWRBTN::NEARBY_POSITION_SYNC:
        onReaderMenuConfirm(EpubReaderMenuAction::NEARBY_POSITION_SYNC);
        return true;
-@@ -6061,6 +6120,9 @@ bool EpubReaderActivity::handleShortcutAction(const CrossPointSettings::SHORT_PW
+@@ -6062,6 +6183,9 @@ bool EpubReaderActivity::handleShortcutAction(const CrossPointSettings::SHORT_PW
      case CrossPointSettings::SHORT_PWRBTN::PREVIOUS_PAGE:
        requestManualPageTurn(false, "shortcut");
        return true;
@@ -2324,7 +2625,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
      case CrossPointSettings::SHORT_PWRBTN::NEARBY_POSITION_SYNC:
        onReaderMenuConfirm(EpubReaderMenuAction::NEARBY_POSITION_SYNC);
        return true;
-@@ -6269,6 +6331,9 @@ bool EpubReaderActivity::executeShortPowerButtonAction() {
+@@ -6270,6 +6394,9 @@ bool EpubReaderActivity::executeShortPowerButtonAction() {
    }
  
    switch (SETTINGS.shortPwrBtn) {
@@ -2334,7 +2635,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
      case CrossPointSettings::SHORT_PWRBTN::NEARBY_POSITION_SYNC:
        onReaderMenuConfirm(EpubReaderMenuAction::NEARBY_POSITION_SYNC);
        return true;
-@@ -6410,6 +6475,9 @@ bool EpubReaderActivity::executeLongPowerButtonAction() {
+@@ -6411,6 +6538,9 @@ bool EpubReaderActivity::executeLongPowerButtonAction() {
        mappedInput.suppressNextPowerConfirmRelease();
        executeReaderQuickAction(CrossPointSettings::LONG_MENU_SYNC_PROGRESS);
        return true;
@@ -2344,7 +2645,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
      case CrossPointSettings::SHORT_PWRBTN::NEARBY_POSITION_SYNC:
        mappedInput.suppressNextPowerConfirmRelease();
        onReaderMenuConfirm(EpubReaderMenuAction::NEARBY_POSITION_SYNC);
-@@ -7735,14 +7803,19 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+@@ -7736,14 +7866,19 @@ void EpubReaderActivity::render(RenderLock&& lock) {
      const int totalPages = section->estimatedTotalPages();
      // render() also runs on menu/bookmark/screenshot re-renders. Avoid repeating
      // the same progress.bin write unless the rendered position or estimated total changed.
@@ -2365,7 +2666,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
      silentIndexNextChapterIfNeeded(viewportWidth, viewportHeight);
      queueCompletionPromptIfNeeded();
    }
-@@ -8086,7 +8159,8 @@ bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageC
+@@ -8087,7 +8222,8 @@ bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageC
      // another file open while a still-building EPUB section keeps files open.
      section->releaseBuildFile();
    }
@@ -2375,7 +2676,7 @@ index 170d45579dd2aecad7ac16ebcfbacd5fc0b68f31..be8f2d9b423eebf5af25a2dbce5d7d94
    if (saved) {
      lastSavedSpineIndex = spineIndex;
      lastSavedPage = currentPage;
-@@ -8941,7 +9015,8 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
+@@ -8942,7 +9078,8 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
        if (CLIPPINGS.readClippingText(clipping, clippingText, clippingReader)) {
          const uint8_t expectedTableColumn = tableColumnForSelection(clipping.tableSelection);
          matchedText =
@@ -5316,10 +5617,10 @@ index 0000000..a2ee89c
 +}  // namespace ReadestLinks
 diff --git a/src/readest/ReadestClient.cpp b/src/readest/ReadestClient.cpp
 new file mode 100644
-index 0000000..e9d4a67
+index 0000000000000000000000000000000000000000..ad6b0a0dde6aa3c05b5ca3b7392bef29f4a73151
 --- /dev/null
 +++ b/src/readest/ReadestClient.cpp
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,705 @@
 +#include "ReadestClient.h"
 +
 +#include <ArduinoJson.h>
@@ -5340,6 +5641,7 @@ index 0000000..e9d4a67
 +
 +#include "ReadestStore.h"
 +#include "ReadestTextEpub.h"
++#include "ReadestTransportTrust.h"
 +
 +namespace {
 +// Use Readest's permanent project URL; its former vanity auth host is being retired.
@@ -5374,9 +5676,16 @@ index 0000000..e9d4a67
 +// Sends one JSON request. With keepBody=false the response is drained and
 +// dropped chunk by chunk (the sync POST echoes every stored record back).
 +int sendJson(freeink::SecureHttpClient& http, const char* method, const std::string& url, const std::string& bearer,
-+             const bool supabase, const std::string& body, const bool keepBody, char* errorPrefix = nullptr,
-+             size_t prefixSize = 0) {
-+  http.setInsecure();
++             const bool supabase, const std::string& body, const bool keepBody, const bool verifiedTls,
++             char* errorPrefix = nullptr, size_t prefixSize = 0) {
++  if (verifiedTls) {
++    const char* root = ReadestTransportTrust::serviceRoot(url, supabase);
++    if (!root) return -1;
++    http.setCACert(root);
++    http.setFollowRedirects(0);
++  } else {
++    http.setInsecure();
++  }
 +  http.setTimeout(REQUEST_TIMEOUT_MS);
 +  http.setUserAgent(USER_AGENT);
 +  if (!http.begin(url)) {
@@ -5510,16 +5819,26 @@ index 0000000..e9d4a67
 +bool isDummyHash(const char* hash) { return hash && std::strcmp(hash, "00000000000000000000000000000000") == 0; }
 +}  // namespace
 +
++bool ReadestClient::hasVerifiedTlsTrust() {
++  return ReadestTransportTrust::googleRoot[0] != '\0';
++}
++
++bool ReadestClient::requireVerifiedTls() {
++  verifiedTls = true;  // A missing root never changes the policy to insecure.
++  return hasVerifiedTlsTrust();
++}
++
 +ReadestClient::Error ReadestClient::requestToken(const char* grantType, const std::string& body) {
 +  lastHttpCode = 0;
 +  lastStage = RequestStage::Auth;
++  if (cancelled()) return NETWORK_ERROR;
 +  if (insufficientHeap()) return LOW_MEMORY;
 +
 +  int code = 0;
 +  JsonDocument doc;
 +  {
 +    freeink::SecureHttpClient http;
-+    code = sendJson(http, "POST", std::string(SUPABASE_AUTH_URL) + grantType, "", true, body, true);
++    code = sendJson(http, "POST", std::string(SUPABASE_AUTH_URL) + grantType, "", true, body, true, verifiedTls);
 +    lastHttpCode = code;
 +    lastStage = RequestStage::Auth;
 +    LOG_DBG("RDS", "Token (%s) response: %d", grantType, code);
@@ -5569,6 +5888,7 @@ index 0000000..e9d4a67
 +}
 +
 +ReadestClient::Error ReadestClient::ensureSession() {
++  if (cancelled()) return NETWORK_ERROR;
 +  if (!accessToken.empty()) return OK;
 +  if (!READEST_STORE.hasCredentials()) return NO_CREDENTIALS;
 +
@@ -5589,9 +5909,13 @@ index 0000000..e9d4a67
 +                                     const std::string& body, bool keepBody, RequestStage stage) {
 +  requestFailure = OK;
 +  for (int attempt = 0; attempt < 2; ++attempt) {
++    if (cancelled()) {
++      requestFailure = NETWORK_ERROR;
++      return -1;
++    }
 +    lastStage = stage;
 +    const int code =
-+        sendJson(http, method, url, accessToken, false, body, keepBody, responsePrefix, sizeof(responsePrefix));
++        sendJson(http, method, url, accessToken, false, body, keepBody, verifiedTls, responsePrefix, sizeof(responsePrefix));
 +    lastHttpCode = code;
 +    bool rejected = code == 401;
 +    if (code == 403) {
@@ -5678,6 +6002,7 @@ index 0000000..e9d4a67
 +  int64_t since = 0;
 +  std::string previousLast;
 +  for (int page = 0; page < BOOKS_MAX_PAGES; ++page) {
++    if (cancelled()) return NETWORK_ERROR;
 +    if (insufficientHeap()) return LOW_MEMORY;
 +    const std::string url = std::string(SYNC_URL) + "?since=" + std::to_string(since) +
 +                            "&type=books&book=&meta_hash=&limit=" + std::to_string(BOOKS_PAGE_SIZE);
@@ -5801,7 +6126,7 @@ index 0000000..e9d4a67
 +
 +  // Only the text: chapters, OPF/NCX and container, fetched with range
 +  // requests. Images and fonts, usually most of the file, are never downloaded.
-+  if (!ReadestTextEpub::download(downloadUrl, destPath)) return SERVER_ERROR;
++  if (!ReadestTextEpub::download(downloadUrl, destPath, verifiedTls, cancellationFlag)) return SERVER_ERROR;
 +  return OK;
 +}
 +
@@ -6003,12 +6328,13 @@ index 0000000..e9d4a67
 +}
 diff --git a/src/readest/ReadestClient.h b/src/readest/ReadestClient.h
 new file mode 100644
-index 0000000..6944c0a
+index 0000000000000000000000000000000000000000..cae3e5e0fa9ad28968f2f41c8250e7a294bc7825
 --- /dev/null
 +++ b/src/readest/ReadestClient.h
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,123 @@
 +#pragma once
 +
++#include <atomic>
 +#include <cstdint>
 +#include <string>
 +#include <vector>
@@ -6071,6 +6397,11 @@ index 0000000..6944c0a
 +    LOW_MEMORY,
 +  };
 +
++  // The reader's background path requires certificate + hostname verification.
++  static bool hasVerifiedTlsTrust();
++  bool requireVerifiedTls();
++  void setCancellationFlag(const std::atomic<bool>* flag) { cancellationFlag = flag; }
++
 +  // Sign in with the stored email/password and persist the new session.
 +  Error signIn();
 +
@@ -6110,6 +6441,9 @@ index 0000000..6944c0a
 + private:
 +  enum class RequestStage { Auth, Library, Notes, Position, Push, Download };
 +  std::string accessToken;
++  bool verifiedTls = false;
++  const std::atomic<bool>* cancellationFlag = nullptr;
++  bool cancelled() const { return cancellationFlag && cancellationFlag->load(std::memory_order_relaxed); }
 +  int lastHttpCode = 0;
 +  Error requestFailure = OK;
 +  RequestStage lastStage = RequestStage::Auth;
@@ -6366,11 +6700,13 @@ index 0000000..494028a
 +#define READEST_STORE ReadestStore::getInstance()
 diff --git a/src/readest/ReadestTextEpub.cpp b/src/readest/ReadestTextEpub.cpp
 new file mode 100644
-index 0000000..7b1bdc8
+index 0000000000000000000000000000000000000000..72a2efd1856765e42689d4acde793d5ecda2c742
 --- /dev/null
 +++ b/src/readest/ReadestTextEpub.cpp
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,309 @@
 +#include "ReadestTextEpub.h"
++
++#include "ReadestTransportTrust.h"
 +
 +#include <HalStorage.h>
 +#include <Logging.h>
@@ -6445,9 +6781,13 @@ index 0000000..7b1bdc8
 +
 +// Range GET that streams the body to `sink`. Anything but a 206 is refused
 +// before its body is consumed.
-+bool rangeGet(freeink::SecureHttpClient& http, const std::string& url, const size_t first, const size_t last,
++bool rangeGet(freeink::SecureHttpClient& http, const std::string& url, const std::atomic<bool>* cancellationFlag,
++              const size_t first, const size_t last,
 +              const std::function<bool(const uint8_t*, size_t)>& sink, std::string* contentRange = nullptr) {
-+  if (!http.begin(url)) return false;
++  const auto cancelled = [cancellationFlag] {
++    return cancellationFlag && cancellationFlag->load(std::memory_order_relaxed);
++  };
++  if (cancelled() || !http.begin(url)) return false;
 +  const std::string range = last == SIZE_MAX ? "bytes=-" + std::to_string(first)
 +                                             : "bytes=" + std::to_string(first) + "-" + std::to_string(last);
 +  http.addHeader("Range", range);
@@ -6459,7 +6799,7 @@ index 0000000..7b1bdc8
 +      return false;
 +    }
 +    return sink(data, len);
-+  });
++  }, cancelled);
 +  if (code != 206 || refused || !http.responseComplete()) {
 +    LOG_ERR("RDS", "Range %s failed: code=%d complete=%d", range.c_str(), code, http.responseComplete() ? 1 : 0);
 +    return false;
@@ -6471,18 +6811,28 @@ index 0000000..7b1bdc8
 +
 +namespace ReadestTextEpub {
 +
-+bool download(const std::string& url, const std::string& destPath) {
++bool download(const std::string& url, const std::string& destPath, const bool verifiedTls,
++              const std::atomic<bool>* cancellationFlag) {
 +  freeink::SecureHttpClient http;  // one kept-alive TLS connection for every range
-+  http.setInsecure();
++  if (verifiedTls) {
++    const char* root = ReadestTransportTrust::storageRoot(url);
++    if (!root) return false;
++    http.setCACert(root);
++    // A presigned URL already names its exact destination; don't forward the
++    // private path or range request to a second origin or a downgraded URL.
++    http.setFollowRedirects(0);
++  } else {
++    http.setInsecure();
++    http.setFollowRedirects(3);
++  }
 +  http.setTimeout(REQUEST_TIMEOUT_MS);
 +  http.setUserAgent(USER_AGENT);
-+  http.setFollowRedirects(3);
 +
 +  // 1. The tail of the archive holds the end-of-central-directory record.
 +  std::string tail;
 +  std::string contentRange;
 +  if (!rangeGet(
-+          http, url, TAIL_SIZE, SIZE_MAX,
++          http, url, cancellationFlag, TAIL_SIZE, SIZE_MAX,
 +          [&](const uint8_t* data, const size_t len) {
 +            if (tail.size() + len > TAIL_SIZE) return false;
 +            tail.append(reinterpret_cast<const char*>(data), len);
@@ -6524,7 +6874,7 @@ index 0000000..7b1bdc8
 +    central = tail.substr(centralOffset - tailStart, centralSize);
 +  } else {
 +    central.reserve(centralSize);
-+    if (!rangeGet(http, url, centralOffset, static_cast<size_t>(centralOffset) + centralSize - 1,
++    if (!rangeGet(http, url, cancellationFlag, centralOffset, static_cast<size_t>(centralOffset) + centralSize - 1,
 +                  [&](const uint8_t* data, const size_t len) {
 +                    central.append(reinterpret_cast<const char*>(data), len);
 +                    return central.size() <= centralSize;
@@ -6594,7 +6944,7 @@ index 0000000..7b1bdc8
 +    const uint32_t rangeEnd = entries[j].localEnd;  // exclusive
 +    size_t current = i;
 +    uint32_t position = rangeStart;
-+    ok = rangeGet(http, url, rangeStart, rangeEnd - 1, [&](const uint8_t* data, size_t len) {
++    ok = rangeGet(http, url, cancellationFlag, rangeStart, rangeEnd - 1, [&](const uint8_t* data, size_t len) {
 +      while (len > 0) {
 +        while (current <= j && (!entries[current].keep || position >= entries[current].localEnd)) ++current;
 +        if (current > j) return true;  // trailing bytes of the range
@@ -6665,12 +7015,13 @@ index 0000000..7b1bdc8
 +}  // namespace ReadestTextEpub
 diff --git a/src/readest/ReadestTextEpub.h b/src/readest/ReadestTextEpub.h
 new file mode 100644
-index 0000000..0ca19c3
+index 0000000000000000000000000000000000000000..1adc490659c7fc9991bda60985c833642ed34288
 --- /dev/null
 +++ b/src/readest/ReadestTextEpub.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,24 @@
 +#pragma once
 +
++#include <atomic>
 +#include <cstddef>
 +#include <string>
 +
@@ -6689,7 +7040,8 @@ index 0000000..0ca19c3
 + * the archive is ZIP64.
 + */
 +namespace ReadestTextEpub {
-+bool download(const std::string& url, const std::string& destPath);
++bool download(const std::string& url, const std::string& destPath, bool verifiedTls = false,
++              const std::atomic<bool>* cancellationFlag = nullptr);
 +}  // namespace ReadestTextEpub
 diff --git a/test/CMakeLists.txt b/test/CMakeLists.txt
 index 4b02c19..1707027 100644
@@ -7027,7 +7379,7 @@ index 0000000..639fa74
 +}
 diff --git a/test/readest_http/CMakeLists.txt b/test/readest_http/CMakeLists.txt
 new file mode 100644
-index 0000000..7113443
+index 0000000000000000000000000000000000000000..34a29f8f4fadb141b78d8637eefdd797bbb2eabc
 --- /dev/null
 +++ b/test/readest_http/CMakeLists.txt
 @@ -0,0 +1,33 @@
@@ -7050,7 +7402,7 @@ index 0000000..7113443
 +add_executable(readest_http_test ReadestHttpTest.cpp ${CLIENT_INC})
 +target_include_directories(readest_http_test PRIVATE stubs ${CMAKE_CURRENT_BINARY_DIR}
 +  ${REPO_ROOT}/src/readest ${READEST_JSON_DIR})
-+target_compile_features(readest_http_test PRIVATE cxx_std_17)
++target_compile_features(readest_http_test PRIVATE cxx_std_20)
 +target_compile_options(readest_http_test PRIVATE -UNDEBUG)
 +add_test(NAME readest_http COMMAND readest_http_test)
 +
@@ -7088,13 +7440,14 @@ index 0000000..0eb0eca
 +Path(sys.argv[2]).write_text(s[a:b]+'\n')
 diff --git a/test/readest_http/ReadestHttpTest.cpp b/test/readest_http/ReadestHttpTest.cpp
 new file mode 100644
-index 0000000..b7b68e2
+index 0000000000000000000000000000000000000000..ccbf409698fdeafe01edcb3292cce01e56c51d90
 --- /dev/null
 +++ b/test/readest_http/ReadestHttpTest.cpp
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,261 @@
 +#include "ReadestHighlightColor.h"
 +#include <SecureHttpClient.h>
 +
++#include <atomic>
 +#include <cassert>
 +#include <iostream>
 +#include <string>
@@ -7115,7 +7468,7 @@ index 0000000..b7b68e2
 +} store;
 +#define READEST_STORE store
 +namespace ReadestTextEpub {
-+bool download(const std::string&, const std::string&) { return true; }
++bool download(const std::string&, const std::string&, bool, const std::atomic<bool>*) { return true; }
 +}  // namespace ReadestTextEpub
 +#include "ReadestClientUnderTest.inc"
 +using namespace freeink;
@@ -7136,6 +7489,35 @@ index 0000000..b7b68e2
 +
 +  ReadestBook book;
 +  book.hash = "book";
++  {
++    reset();
++    replies = {{200, token}, {200, R"({"notes":[]})"}};
++    ReadestClient secured;
++    assert(ReadestClient::hasVerifiedTlsTrust() && secured.requireVerifiedTls());
++    std::vector<ReadestNote> notes;
++    assert(secured.pullNotes(book, notes) == ReadestClient::OK);
++    assert(requests.size() == 2);
++    for (const auto& request : requests) {
++      assert(!request.insecure && request.trustedRoot == ReadestTransportTrust::googleRoot && request.redirects == 0);
++    }
++    done();
++
++    reset();
++    std::atomic<bool> stop{true};
++    ReadestClient cancelled;
++    assert(cancelled.requireVerifiedTls());
++    cancelled.setCancellationFlag(&stop);
++    assert(cancelled.pullNotes(book, notes) == ReadestClient::NETWORK_ERROR);
++    assert(requests.empty());
++    assert(store.saves == 0);
++  }
++  static_assert(!ReadestTransportTrust::serviceRoot("http://web.readest.com/api/sync", false));
++  static_assert(!ReadestTransportTrust::serviceRoot("https://web.readest.com.invalid/api/sync", false));
++  static_assert(!ReadestTransportTrust::serviceRoot("https://web.readest.com@untrusted.invalid/api/sync", false));
++  static_assert(!ReadestTransportTrust::storageRoot("http://s3.eu-west-1.amazonaws.com/book.epub"));
++  static_assert(!ReadestTransportTrust::storageRoot("https://x.r2.cloudflarestorage.com/book.epub"));
++  static_assert(ReadestTransportTrust::storageRoot("https://s3.eu-west-1.amazonaws.com/book.epub") ==
++                ReadestTransportTrust::amazonRoot);
 +  {
 +    reset();
 +    book.metaHash = "edition";
@@ -7431,10 +7813,10 @@ index 0000000..6c1ee02
 +#define LOG_INF(...) ((void)0)
 diff --git a/test/readest_http/stubs/SecureHttpClient.h b/test/readest_http/stubs/SecureHttpClient.h
 new file mode 100644
-index 0000000..1808cc2
+index 0000000000000000000000000000000000000000..d78fa1c383cb508bf0ef4474ca04b39875e9186c
 --- /dev/null
 +++ b/test/readest_http/stubs/SecureHttpClient.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,71 @@
 +#pragma once
 +#include <cassert>
 +#include <cstdint>
@@ -7454,15 +7836,23 @@ index 0000000..1808cc2
 +};
 +struct Request {
 +  std::string method, url, body, authorization;
++  const char* trustedRoot;
++  bool insecure;
++  int redirects;
 +};
 +inline std::deque<Reply> replies;
 +inline std::vector<Request> requests;
 +class SecureHttpClient {
 +  std::string url, response, authorization;
 +  int code = 0;
++  const char* root = nullptr;
++  bool skipsVerification = false;
++  int redirects = 0;
 +
 + public:
-+  void setInsecure() {}
++  void setInsecure() { skipsVerification = true; root = nullptr; }
++  void setCACert(const char* newRoot) { root = newRoot; skipsVerification = false; }
++  void setFollowRedirects(int hops) { redirects = hops; }
 +  void setTimeout(uint32_t) {}
 +  void setUserAgent(const char*) {}
 +  bool begin(const std::string& u) {
@@ -7487,7 +7877,7 @@ index 0000000..1808cc2
 +  template <class Callback>
 +  int sendRequest(const char* m, const uint8_t* p, size_t n, Callback cb) {
 +    assert(!replies.empty());
-+    requests.push_back({m, url, p ? std::string(reinterpret_cast<const char*>(p), n) : "", authorization});
++    requests.push_back({m, url, p ? std::string(reinterpret_cast<const char*>(p), n) : "", authorization, root, skipsVerification, redirects});
 +    auto r = replies.front();
 +    replies.pop_front();
 +    code = r.code;
@@ -8236,3 +8626,189 @@ index 951e555..f6b530d 100644
 +  EXPECT_EQ(quote, "same phrase");
 +  EXPECT_FALSE(source.valid());
 +}
+diff --git a/test/clipping_page_turn/ClippingPageCacheTest.cpp b/test/clipping_page_turn/ClippingPageCacheTest.cpp
+index 4f81b4e97092e2257ca1b9fc4da3b98a42070959..9d63bcbfe210f6838391a5f43c63d9435605e7a6 100644
+--- a/test/clipping_page_turn/ClippingPageCacheTest.cpp
++++ b/test/clipping_page_turn/ClippingPageCacheTest.cpp
+@@ -280,6 +280,84 @@ int main() {
+       assert(page==1||result.matches[0].endByte==UINT16_MAX);
+     }
+   }
++  {
++    EpubReaderActivity reader;
++    // The full first quote ends on page 0. Page 1 opens with ten of its words,
++    // but that is part of a separately saved quote, NOT a continuation.
++    const std::string first = "Only this sentence comes before these ten words that are shared between the two separate quotes";
++    const std::string second = "these ten words that are shared between the two separate quotes are not proof";
++    auto& pages = reader.section->pages;
++    pages[0].block.words = {"Only", "this", "sentence", "comes", "before", "these", "ten", "words", "that", "are",
++                            "shared", "between", "the", "two", "separate", "quotes", "Unselected"};
++    pages[1].block.words = {"these", "ten", "words", "that", "are", "shared", "between", "the", "two", "separate", "quotes"};
++    pages[2].block.words = {"are", "not", "proof", "Unselected"};
++    CLIPPINGS.records = {Clipping{}, Clipping{}};
++    CLIPPINGS.texts = {first, second};
++    for (size_t i = 0; i < CLIPPINGS.records.size(); ++i)
++      CLIPPINGS.records[i].textFilter.build(CLIPPINGS.texts[i].data(), CLIPPINGS.texts[i].size());
++    for (int page = 0; page < 3; ++page) {
++      ClippingPageMatchCache::Entry result;
++      result.page = page;
++      reader.collectClippingPageMatches(pages[page], result, false);
++      assert(result.ready && result.count == 1 && result.clippingIndices[0] == (page == 0 ? 0U : 1U));
++      assert(result.matches[0].startWord == 0 && result.matches[0].endWord == (page == 0 ? 15 : page == 1 ? 10 : 2));
++      assert(result.matches[0].startsAtClipStart == (page != 2));
++      assert(result.matches[0].reachesClipEnd == (page != 1));
++    }
++  }
++  {
++    EpubReaderActivity reader;
++    auto& page = reader.section->pages[0];
++    page.block.words = {"The", "same", "quote", "between", "The", "same", "quote", "after"};
++    page.block.sources = {{0,3}, {4,8}, {9,14}, {15,22}, {23,26}, {27,31}, {32,37}, {38,43}};
++    CLIPPINGS.records = {Clipping{}};
++    CLIPPINGS.texts = {"The same quote"};
++    ClippingPageMatchCache::Entry unanchored;
++    unanchored.page = 0;
++    reader.collectClippingPageMatches(page, unanchored, false);
++    assert(unanchored.ready && unanchored.count == 0);
++    // Identical quote text with distinct source ranges is NOT ambiguous.
++    CLIPPINGS.records.emplace_back();
++    CLIPPINGS.texts.emplace_back("The same quote");
++    CLIPPINGS.records[0].sourceStart = 0;
++    CLIPPINGS.records[0].sourceEnd = 14;
++    CLIPPINGS.records[1].sourceStart = 23;
++    CLIPPINGS.records[1].sourceEnd = 37;
++    ClippingPageMatchCache::Entry anchored;
++    anchored.page = 0;
++    reader.collectClippingPageMatches(page, anchored, false);
++    assert(anchored.ready && anchored.count == 2);
++    assert(anchored.matches[0].startWord == 0 && anchored.matches[0].endWord == 2);
++    assert(anchored.matches[1].startWord == 4 && anchored.matches[1].endWord == 6);
++  }
++  {
++    EpubReaderActivity reader;
++    // One whole occurrence straddles the page break; the same full text
++    // occurs again immediately afterward. Neither is safe without an anchor.
++    auto& pages = reader.section->pages;
++    pages[0].block.words = {"north"};
++    pages[0].block.sources = {{0,5}};
++    pages[1].block.words = {"east", "between", "north", "east"};
++    pages[1].block.sources = {{6,10}, {11,18}, {19,24}, {25,29}};
++    CLIPPINGS.records = {Clipping{}};
++    CLIPPINGS.texts = {"north east"};
++    for (int page = 0; page < 2; ++page) {
++      ClippingPageMatchCache::Entry result;
++      result.page = page;
++      reader.collectClippingPageMatches(pages[page], result, false);
++      assert(result.ready && result.count == 0);
++    }
++    CLIPPINGS.records[0].sourceStart = 0;
++    CLIPPINGS.records[0].sourceEnd = 10;
++    for (int page = 0; page < 2; ++page) {
++      ClippingPageMatchCache::Entry result;
++      result.page = page;
++      reader.collectClippingPageMatches(pages[page], result, false);
++      assert(result.ready && result.count == 1 && result.matches[0].startWord == 0 && result.matches[0].endWord == 0);
++      assert(result.matches[0].startsAtClipStart == (page == 0));
++      assert(result.matches[0].reachesClipEnd == (page == 1));
++    }
++  }
+   CLIPPINGS.reads = 0;
+   EpubReaderActivity reader;
+   Clipping clip;
+diff --git a/src/readest/ReadestTransportTrust.h b/src/readest/ReadestTransportTrust.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..56c6984c8146f0fc77e69c0c062c5db3bb4394e1
+--- /dev/null
++++ b/src/readest/ReadestTransportTrust.h
+@@ -0,0 +1,91 @@
++#pragma once
++
++#include <string_view>
++
++namespace ReadestTransportTrust {
++// Public CA roots from their issuers, not server leaf/key pins. Use only a
++// root appropriate to the destination and preserve SDK hostname validation.
++// GTS Root R4: https://pki.goog/repo/certs/gtsr4.pem
++// Amazon Root CA 1: https://www.amazontrust.com/repository/AmazonRootCA1.pem
++inline constexpr char googleRoot[] = R"PEM(-----BEGIN CERTIFICATE-----
++MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD
++VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG
++A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw
++WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz
++IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi
++AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi
++QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR
++HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW
++BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D
++9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8
++p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
++-----END CERTIFICATE-----
++)PEM";
++inline constexpr char amazonRoot[] = R"PEM(-----BEGIN CERTIFICATE-----
++MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF
++ADA5MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6
++b24gUm9vdCBDQSAxMB4XDTE1MDUyNjAwMDAwMFoXDTM4MDExNzAwMDAwMFowOTEL
++MAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJv
++b3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXj
++ca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM
++9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qw
++IFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6
++VOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L
++93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQm
++jgSubJrIqg0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC
++AYYwHQYDVR0OBBYEFIQYzIU07LwMlJQuCFmcx7IQTgoIMA0GCSqGSIb3DQEBCwUA
++A4IBAQCY8jdaQZChGsV2USggNiMOruYou6r4lK5IpDB/G/wkjUu0yKGX9rbxenDI
++U5PMCCjjmCXPI6T53iHTfIUJrU6adTrCC2qJeHZERxhlbI1Bjjt/msv0tadQ1wUs
++N+gDS63pYaACbvXy8MWy7Vu33PqUXHeeE6V/Uq2V8viTO96LXFvKWlJbYK8U90vv
++o/ufQJVtMVT8QtPHRh8jrdkPSHCa2XV4cdFyQzR1bldZwgJcJmApzyMZFo6IQ6XU
++5MsI+yMRQ+hDKXJioaldXgjUkK642M4UwtBV8ob2xJNDd2ZhwLnoQdeXeGADbkpy
++rqXRfboQnoZsG4q5WTP468SQvvG5
++-----END CERTIFICATE-----
++)PEM";
++
++inline constexpr std::string_view authHost = "vbsyxfusjjqdxkjqlysc.supabase.co";
++inline constexpr std::string_view apiHost = "web.readest.com";
++
++constexpr std::string_view httpsHost(std::string_view url) {
++  constexpr std::string_view scheme = "https://";
++  if (!url.starts_with(scheme)) return {};
++  url.remove_prefix(scheme.size());
++  const auto separator = url.find('/');
++  if (separator == std::string_view::npos || separator == 0) return {};
++  const auto host = url.substr(0, separator);
++  if (host.front() == '.' || host.back() == '.') return {};
++  for (const char c : host) {
++    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-')) return {};
++  }
++  return host;
++}
++
++constexpr const char* serviceRoot(std::string_view url, bool auth) {
++  return httpsHost(url) == (auth ? authHost : apiHost) ? googleRoot : nullptr;
++}
++
++constexpr const char* storageRoot(std::string_view url) {
++  const auto host = httpsHost(url);
++  if (host == apiHost || host.ends_with(".readest.com")) return googleRoot;
++  constexpr std::string_view provider = ".r2.cloudflarestorage.com";
++  if (host.ends_with(provider) && host.size() == 32 + provider.size()) {
++    for (char c : host.substr(0, 32)) {
++      if (!((c >= 'a' && c <= 'f') || (c >= '0' && c <= '9'))) return nullptr;
++    }
++    return googleRoot;
++  }
++  if (host.ends_with(".amazonaws.com")) {
++    auto endpoint = host.substr(0, host.size() - std::string_view(".amazonaws.com").size());
++    // Readest AWS defaults use path-style endpoints; virtual-hosted bucket
++    // names remain acceptable when the S3 service label is explicit.
++    for (;;) {
++      const auto dot = endpoint.find('.');
++      const auto label = endpoint.substr(0, dot);
++      if (label == "s3" || label.starts_with("s3-")) return amazonRoot;
++      if (dot == std::string_view::npos) break;
++      endpoint.remove_prefix(dot + 1);
++    }
++  }
++  return nullptr;
++}
++}  // namespace ReadestTransportTrust

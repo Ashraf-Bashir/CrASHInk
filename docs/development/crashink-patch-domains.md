@@ -43,6 +43,11 @@ reader's single-refresh text rendering and its low-cost, output-identical
 shortcut for eligible text-only pages. It follows the highlight and image
 patches because they also modify the reader's display pipeline.
 
+CrossInk v2.0.0 groups background clipping saves and in-reader Readest sync in
+`0017-background-clippings-and-readest.patch`. The two flows share clipping
+publication, input handoff, and storage/sleep guards. It follows the individual
+highlight, Readest, and refresh patches so the shared behavior is tested together.
+
 SDK patches are kept under the matching version's `sdk/` directory. They
 cover grayscale display and authenticated HTTPS, plus the v2.0.0-only
 `sdk/0003-one-pass-text-antialiasing.patch` for the matching driver refresh

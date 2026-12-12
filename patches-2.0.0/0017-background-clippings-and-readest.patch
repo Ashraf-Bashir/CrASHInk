@@ -1,0 +1,3226 @@
+diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
+index 3ef8d3d106a1e9a12f4c7981746834701bca8679..e9cd19665c0692190ba7ec15d203c4020c1639b3 100644
+--- a/lib/I18n/translations/english.yaml
++++ b/lib/I18n/translations/english.yaml
+@@ -617,6 +617,7 @@ STR_NO_CLIPPINGS: "No clippings yet"
+ STR_DELETE_CLIPPINGS: "Clear Clippings"
+ STR_CLIPPING_SAVED: "Clipping saved"
+ STR_CLIPPING_FAILED: "Could not save clipping"
++STR_HIGHLIGHT_SAVING: "Saving highlight..."
+ STR_CLIPPING_LIMIT_REACHED: "Clipping limit reached"
+ STR_BOOK_CACHE_DELETED: "Book Cache Deleted"
+ STR_DELETE_BOOK_STATS: "Delete Book's Reading Stats"
+@@ -1174,6 +1175,17 @@ STR_READEST_SYNC: "Readest Sync"
+ STR_READEST_SYNC_BOOK: "Sync Readest"
+ STR_READEST_AUTO_SYNC: "Readest Auto-Sync"
+ STR_READEST_SYNCING_BOOK: "Syncing Readest..."
++STR_READEST_BG_SECURE_UNAVAILABLE: "Secure background sync unavailable"
++STR_READEST_BG_WIFI: "No saved Wi-Fi. Open Sync Readest."
++STR_READEST_BG_BOOK: "Book match needed. Open Sync Readest."
++STR_READEST_BG_REMOTE: "Readest has a newer location. Open Sync Readest."
++STR_READEST_BG_PARTIAL: "Readest: some highlights skipped"
++STR_READEST_BG_STILL_READING: "Highlights synced; page kept."
++STR_READEST_BG_MEMORY: "Low memory. Open Sync Readest for options."
++STR_READEST_BG_RETRY: "Retry in background"
++STR_READEST_BG_REVIEW: "Review Readest location"
++STR_READEST_BG_INTERACTIVE: "Open full-screen sync"
++
+ STR_READEST_SYNCING_POSITION: "Syncing reading position..."
+ STR_READEST_DOWNLOADING_BOOK: "Downloading the text of Readest's copy..."
+ STR_READEST_REMOVED_FORMAT: "%d deleted highlights synced"
+diff --git a/src/ClippingStore.cpp b/src/ClippingStore.cpp
+index 5c57b4484fa259edda6930c81461b204d84929c1..65d9e7b2d94dffcb5b86c4a5053dc3c54035ba24 100644
+--- a/src/ClippingStore.cpp
++++ b/src/ClippingStore.cpp
+@@ -11,6 +11,7 @@
+
+ #include <algorithm>
+ #include <array>
++#include <cstdlib>
+ #include <cstring>
+ #include <functional>
+ #include <utility>
+@@ -136,7 +137,7 @@ bool ClippingStore::updateClippingText(const size_t index, const std::string& te
+   if (!verified && (sourceStart != UINT32_MAX || sourceEnd != UINT32_MAX)) return false;
+   if (index >= clippings.size() || text.empty() || text.size() > CLIPPING_TEXT_MAX ||
+       (color && *color > ClippingColor::Green)) return false;
+-  if (loadFailed_) return false;
++  if (loadFailed_ || conflictsWithBackgroundWrite()) return false;
+   const Clipping previous = clippings[index];
+   const bool previousDirty = dirty;
+   Clipping& clipping = clippings[index];
+@@ -168,7 +169,7 @@ bool ClippingStore::mergeClippingText(size_t& index, const std::string& text, co
+                                       std::optional<ClippingColor> color, uint32_t sourceStart, uint32_t sourceEnd) {
+   const bool verified = sourceStart < sourceEnd && sourceEnd != UINT32_MAX;
+   if (!verified && (sourceStart != UINT32_MAX || sourceEnd != UINT32_MAX)) return false;
+-  if (loadFailed_ || !remove || count != clippings.size() || index >= count || remove[index] || text.empty() ||
++  if (loadFailed_ || conflictsWithBackgroundWrite() || !remove || count != clippings.size() || index >= count || remove[index] || text.empty() ||
+       text.size() > CLIPPING_TEXT_MAX || (color && *color > ClippingColor::Green)) return false;
+   std::string combinedNote;
+   bool mergeNotes = false;
+@@ -231,6 +232,103 @@ bool ClippingStore::mergeClippingText(size_t& index, const std::string& text, co
+ }
+
+ ClippingStore ClippingStore::instance;
++ClippingStore* ClippingStore::backgroundWrite = nullptr;
++
++bool ClippingStore::conflictsWithBackgroundWrite() const {
++  return backgroundWrite && backgroundWrite != this && backgroundWrite->backgroundDestination == storeFilePath;
++}
++
++bool ClippingStore::beginBackgroundWrite(ClippingStore& snapshot) {
++  if (backgroundWrite || loadFailed_ || storeFilePath.empty()) return false;
++  auto& records = snapshot.clippings;
++  if (clippings.size() && !records.reserve(clippings.size())) return false;
++  for (const auto& clip : clippings) {
++    if (!records.push_back(clip)) return false;
++  }
++  snapshot.bookFilePath = bookFilePath;
++  snapshot.bookTitle = bookTitle;
++  snapshot.bookAuthor = bookAuthor;
++  snapshot.storeFilePath = storeFilePath;
++  snapshot.contentRevision_ = contentRevision_;
++  snapshot.dirty = dirty;
++  snapshot.fileVersion = fileVersion;
++  snapshot.noteFilePath = noteFilePath;
++  snapshot.companionAmbiguous = companionAmbiguous;
++  snapshot.prepareOnly = true;
++  snapshot.backgroundDestination = storeFilePath;
++  snapshot.backgroundDestinationVersion = fileVersion;
++  backgroundWrite = &snapshot;
++  return true;
++}
++
++bool ClippingStore::startBackgroundBatch() {
++  if (backgroundDestination.empty() || !prepareOnly || !backgroundBatchPath.empty()) return false;
++  backgroundBatchPath = backgroundDestination + ".readest-work";
++  cleanupBackgroundBatch();
++  // Preserve the path stored in all clipping records. Only the backing core
++  // and companion location move to private worker storage.
++  storeFilePath = backgroundBatchPath;
++  prepareOnly = false;
++  return writeToFile(nullptr, SIZE_MAX, &backgroundDestination);
++}
++
++bool ClippingStore::sealBackgroundBatch() {
++  if (backgroundBatchPath.empty() || storeFilePath != backgroundBatchPath) return false;
++  // The working copy is always native, even if the foreground source was
++  // legacy. The write reads this copy but never publishes a live directory
++  // entry here; the foreground task commits prepared.
++  storeFilePath = backgroundDestination;
++  prepareOnly = true;
++  const bool ready = writeToFile(nullptr, SIZE_MAX, &backgroundBatchPath);
++  fileVersion = backgroundDestinationVersion;
++  return ready;
++}
++
++void ClippingStore::cleanupBackgroundBatch() {
++  if (backgroundBatchPath.empty()) return;
++  const auto separator = backgroundBatchPath.rfind('/');
++  const std::string_view name(backgroundBatchPath.c_str() + separator + 1);
++  // Remove only this work-file family, including abandoned worker companions
++  // after power loss; canonical filenames end before the .readest-work suffix.
++  const std::string suffix = std::string(name) + ".";
++  for (const auto& entry : Storage.listFiles(CLIPPINGS_DIR)) {
++    const std::string_view file = entry.c_str();
++    if (file == name || file.starts_with(suffix)) {
++      const auto path = std::string(CLIPPINGS_DIR) + "/" + entry.c_str();
++      Storage.remove(path.c_str());
++    }
++  }
++}
++
++bool ClippingStore::commitBackgroundWrite(ClippingStore& snapshot) {
++  if (backgroundWrite != &snapshot) return false;
++  if (snapshot.prepared.core.empty()) {
++    // Successful no-op, e.g. selecting the saved color again.
++    backgroundWrite = nullptr;
++    return true;
++  }
++  if (!snapshot.publishWrite(snapshot.prepared)) {
++    discardBackgroundWrite(snapshot);
++    return false;
++  }
++  if (snapshot.storeFilePath == storeFilePath && snapshot.bookFilePath == bookFilePath) {
++    clippings.swap(snapshot.clippings);
++    noteFilePath = snapshot.noteFilePath;
++    companionAmbiguous = snapshot.companionAmbiguous;
++    fileVersion = snapshot.fileVersion;
++    dirty = false;
++    ++contentRevision_;
++  }
++  backgroundWrite = nullptr;
++  snapshot.markChanged();
++  return true;
++}
++
++void ClippingStore::discardBackgroundWrite(ClippingStore& snapshot) {
++  if (backgroundWrite != &snapshot) return;
++  snapshot.removeWriteDrafts(snapshot.prepared);
++  backgroundWrite = nullptr;
++}
+
+ bool ClippingStore::loadForBook(const std::string& filePath, const std::string& title, const std::string& author,
+                                 const std::string& bookType) {
+@@ -339,9 +437,9 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
+                                                     const uint16_t tableSelection, const uint32_t layoutSignature,
+                                                     size_t* addedIndex, const ClippingColor color,
+                                                     const uint32_t sourceStart, const uint32_t sourceEnd) {
+-  ++contentRevision_;
+-  if (loadFailed_ || (sourceStart != UINT32_MAX && sourceEnd != UINT32_MAX && sourceStart >= sourceEnd))
++  if (loadFailed_ || conflictsWithBackgroundWrite() || (sourceStart != UINT32_MAX && sourceEnd != UINT32_MAX && sourceStart >= sourceEnd))
+     return AddResult::SaveFailed;
++  ++contentRevision_;
+   if (clippings.size() >= CLIPPING_MAX_PER_BOOK) {
+     LOG_ERR("CLIP", "Clipping limit (%u) reached", CLIPPING_MAX_PER_BOOK);
+     return AddResult::LimitReached;
+@@ -452,7 +550,7 @@ bool ClippingStore::readChapterTitle(const size_t index, std::string& out, FsFil
+ }
+
+ bool ClippingStore::removeClippingAt(const size_t index) {
+-  if (loadFailed_) return false;
++  if (loadFailed_ || conflictsWithBackgroundWrite()) return false;
+   ++contentRevision_;
+   if (index >= clippings.size()) return false;
+   Clipping clipping = std::move(clippings[index]);
+@@ -467,7 +565,7 @@ bool ClippingStore::removeClippingAt(const size_t index) {
+ }
+
+ bool ClippingStore::removeClippings(const std::vector<bool>& remove) {
+-  if (loadFailed_) return false;
++  if (loadFailed_ || conflictsWithBackgroundWrite()) return false;
+   ++contentRevision_;
+   if (remove.size() != clippings.size()) return false;
+   ClippingRecords kept;
+@@ -493,7 +591,7 @@ const Clipping* ClippingStore::clippingAt(const size_t index) const {
+
+ bool ClippingStore::cacheResolvedLayoutRange(const size_t index, const uint16_t page, const uint16_t startWord,
+                                              const uint16_t endWord, const uint32_t layoutSignature) {
+-  if (index >= clippings.size()) return false;
++  if (index >= clippings.size() || conflictsWithBackgroundWrite()) return false;
+   if (!cacheClippingResolvedLayoutRange(clippings[index], page, startWord, endWord, layoutSignature)) {
+     return false;
+   }
+@@ -559,7 +657,7 @@ bool ClippingStore::readClippingText(const Clipping& clipping, std::string& out,
+ }
+
+ bool ClippingStore::setColor(const size_t index, const ClippingColor color) {
+-  if (loadFailed_ || index >= clippings.size() || color > ClippingColor::Green) return false;
++  if (loadFailed_ || conflictsWithBackgroundWrite() || index >= clippings.size() || color > ClippingColor::Green) return false;
+   const auto previous = clippings[index].color;
+   if (previous == color) return true;
+   const bool previousDirty = dirty;
+@@ -575,7 +673,7 @@ bool ClippingStore::setColor(const size_t index, const ClippingColor color) {
+ }
+
+ bool ClippingStore::saveToFile() {
+-  if (loadFailed_) return false;
++  if (loadFailed_ || conflictsWithBackgroundWrite()) return false;
+   if (!dirty) return true;
+   if (writeToFile()) {
+     dirty = false;
+@@ -585,7 +683,7 @@ bool ClippingStore::saveToFile() {
+ }
+
+ void ClippingStore::clearAll() {
+-  if (loadFailed_ || clippings.empty()) return;
++  if (loadFailed_ || conflictsWithBackgroundWrite() || clippings.empty()) return;
+   auto remove = makeUniqueNoThrow<uint8_t[]>(clippings.size());
+   if (!remove) { LOG_ERR("CLIP", "Cannot allocate clear-all transaction"); return; }
+   std::fill_n(remove.get(), clippings.size(), uint8_t{1});
+@@ -840,12 +938,13 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+                                 const std::string* sourcePathOverride, const char* replacementTitle, const uint8_t* remove,
+                                 const std::string* replacementNote) {
+   using clippingCompanion::Digest;
+-  if (loadFailed_) return false;
++  if (loadFailed_ || conflictsWithBackgroundWrite() || (prepareOnly && !prepared.core.empty())) return false;
+   Storage.mkdir("/.crashink"); Storage.mkdir(CLIPPINGS_DIR);
+-  const std::string tmpPath = storeFilePath + ".tmp", backupPath = storeFilePath + ".bak";
++  const std::string tmpPath = storeFilePath + (prepareOnly ? ".draft" : ".tmp"),
++                    backupPath = storeFilePath + ".bak";
+   const std::string& sourcePath = sourcePathOverride ? *sourcePathOverride : storeFilePath;
+   if (!Storage.exists(storeFilePath.c_str()) && Storage.exists(backupPath.c_str()) &&
+-      !Storage.rename(backupPath.c_str(), storeFilePath.c_str())) return false;
++      (prepareOnly || !Storage.rename(backupPath.c_str(), storeFilePath.c_str()))) return false;
+   FsFile source, f, notes;
+   const bool hasSource = Storage.exists(sourcePath.c_str());
+   if (hasSource && !Storage.openFileForRead("CLIP", sourcePath, source)) return false;
+@@ -860,17 +959,21 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+   auto offsets = count ? makeUniqueNoThrow<RewriteOffset[]>(count) : nullptr;
+   auto ranks = count ? makeUniqueNoThrow<uint16_t[]>(count) : nullptr;
+   if (count && (!offsets || !ranks)) { source.close(); return false; }
+-  std::string extraTemporary, publishedMetadata;
+-  bool metadataWasNew = false;
++  PreparedWrite files;
++  files.core = tmpPath;
+   const auto fail = [&]() {
+     f.close(); source.close(); notes.close();
+-    Storage.remove(tmpPath.c_str());
+-    if (!extraTemporary.empty()) Storage.remove(extraTemporary.c_str());
+-    if (metadataWasNew && !publishedMetadata.empty()) Storage.remove(publishedMetadata.c_str());
++    removeWriteDrafts(files);
+     LOG_ERR("CLIP", "Native clipping transaction failed: %s", storeFilePath.c_str());
+     return false;
+   };
+   f = Storage.open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
++#ifdef SIMULATOR
++  if (prepareOnly) {
++    if (const char* slowWrite = std::getenv("CROSSINK_SIM_SLOW_HIGHLIGHT_WRITE_MS"))
++      delay(std::min<unsigned long>(std::strtoul(slowWrite, nullptr, 10), 10000));
++  }
++#endif
+   if (!f || !serialization::tryWritePod(f, VERSION) || !serialization::tryWritePod(f, count) ||
+       !serialization::tryWriteString(f, bookTitle) || !serialization::tryWriteString(f, bookAuthor) ||
+       !serialization::tryWriteString(f, bookFilePath)) return fail();
+@@ -962,17 +1065,17 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+   if (!synced || !closed) return fail();
+   source.close();
+   if (!Storage.openFileForRead("CLIP", tmpPath, f)) return fail();
+-  Digest hash{}, previousHash{};
++  auto& hash = files.hash;
+   if (f.size() > UINT32_MAX || !clippingCompanion::digest(f, 0, f.size(), hash)) return fail();
+   for (size_t i = 0; i < count; ++i) {
+     auto& offset = offsets[i]; const auto& clip = clippings[offset.original];
+     if (!clippingCompanion::digest(f, offset.text, clip.textLength, offset.identity, &clip.timestamp, clip.spineIndex)) return fail();
+   }
+   f.close();
+-  const bool hadPointer = clippingCompanion::readPointer(storeFilePath, previousHash);
++  files.hadPointer = clippingCompanion::readPointer(storeFilePath, files.previousHash);
+   // Same core bytes (color/note-only changes) have one atomic companion commit;
+   // never report a later redundant core rename failure after changing metadata.
+-  bool sameCore = false;
++  auto& sameCore = files.sameCore;
+   if (hasSource && sourcePath == storeFilePath) {
+     if (!Storage.openFileForRead("CLIP", sourcePath, source)) return fail();
+     Digest old{}; if (!clippingCompanion::digest(source, 0, source.size(), old)) return fail();
+@@ -981,10 +1084,10 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+   if (count > 1) std::sort(offsets.get(), offsets.get() + count,
+             [](const RewriteOffset& a, const RewriteOffset& b) { return a.identity < b.identity; });
+   for (size_t i = 0; i < count; ++i) ranks[offsets[i].ordinal] = i;
+-  const auto metadata = clippingCompanion::path(storeFilePath, hash);
+-  extraTemporary = metadata + ".tmp";
+-  metadataWasNew = !Storage.exists(metadata.c_str());
+-  f = Storage.open(extraTemporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
++  files.companion = clippingCompanion::path(storeFilePath, hash);
++  files.companionDraft = files.companion + (prepareOnly ? ".draft" : ".tmp");
++  files.metadataWasNew = !Storage.exists(files.companion.c_str());
++  f = Storage.open(files.companionDraft.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
+   if (!f || !serialization::tryWritePod(f, clippingCompanion::Magic) ||
+       !serialization::tryWritePod(f, clippingCompanion::Version) || !serialization::tryWritePod(f, count) ||
+       f.write(hash.data(), hash.size()) != hash.size()) return fail();
+@@ -1011,37 +1114,66 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+   }
+   notes.close();
+   const bool extraSynced = f.sync(); const bool extraClosed = f.close();
+-  if (!extraSynced || !extraClosed || !clippingCompanion::seal(extraTemporary) || !clippingCompanion::publish(extraTemporary, metadata)) return fail();
+-  publishedMetadata = metadata;
+-  extraTemporary.clear();
+-  if (!sameCore) {
++  if (!extraSynced || !extraClosed || !clippingCompanion::seal(files.companionDraft)) return fail();
++  if (prepareOnly) {
++    // The background phase also flushes the tiny pointer; publication only
++    // switches directory entries while foreground readers keep valid offsets.
++    files.pointerDraft = storeFilePath + ".meta.draft";
++    f = Storage.open(files.pointerDraft.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
++    const bool pointerWritten = f && f.write(hash.data(), hash.size()) == hash.size() && f.sync();
++    if (!f.close() || !pointerWritten) return fail();
++  } else if (!publishWrite(files)) {
++    return fail();
++  }
++  for (size_t i = 0; i < count; ++i) {
++    const auto& offset = offsets[i]; auto& clip = clippings[offset.original];
++    clip.textOffset = offset.text; clip.syncKeyOffset = offset.key;
++    clip.syncKeyLength = offset.keyLength; clip.syncFlags = offset.flags;
++    clip.noteOffset = offset.note; clip.noteLength = offset.noteLength;
++  }
++  // Publication still needs the old format to preserve a pre-native backup.
++  if (!prepareOnly) fileVersion = NATIVE_VERSION;
++  noteFilePath = files.companion;
++  if (prepareOnly) prepared = std::move(files);
++  else if (backgroundBatchPath.empty()) markChanged();
++  return true;
++}
++
++void ClippingStore::removeWriteDrafts(const PreparedWrite& files) const {
++  if (!files.core.empty()) Storage.remove(files.core.c_str());
++  if (!files.companionDraft.empty()) Storage.remove(files.companionDraft.c_str());
++  if (!files.pointerDraft.empty()) Storage.remove(files.pointerDraft.c_str());
++}
++
++bool ClippingStore::publishWrite(const PreparedWrite& files) {
++  if (!clippingCompanion::publish(files.companionDraft, files.companion)) return false;
++  if (!files.sameCore) {
++    const auto backup = storeFilePath + ".bak";
+     const bool exists = Storage.exists(storeFilePath.c_str());
+-    if (exists && Storage.exists(backupPath.c_str()) && !Storage.remove(backupPath.c_str())) return fail();
+-    if (exists && !Storage.rename(storeFilePath.c_str(), backupPath.c_str())) return fail();
+-    if (!Storage.rename(tmpPath.c_str(), storeFilePath.c_str())) {
+-      if (exists) Storage.rename(backupPath.c_str(), storeFilePath.c_str());
+-      return fail();
++    const bool moved = !exists || ((!Storage.exists(backup.c_str()) || Storage.remove(backup.c_str())) &&
++                                   Storage.rename(storeFilePath.c_str(), backup.c_str()));
++    if (!moved || !Storage.rename(files.core.c_str(), storeFilePath.c_str())) {
++      if (moved && exists) Storage.rename(backup.c_str(), storeFilePath.c_str());
++      if (files.metadataWasNew) Storage.remove(files.companion.c_str());
++      return false;
+     }
+     if (exists) {
+       const auto legacyBackup = storeFilePath + ".pre-native.bak";
+       if (fileVersion && fileVersion != NATIVE_VERSION && !Storage.exists(legacyBackup.c_str()))
+-        Storage.rename(backupPath.c_str(), legacyBackup.c_str());
+-      else Storage.remove(backupPath.c_str());
++        Storage.rename(backup.c_str(), legacyBackup.c_str());
++      else Storage.remove(backup.c_str());
+     }
+-  } else Storage.remove(tmpPath.c_str());
+-  // The core is now committed. Pointer failure cannot undo it; the exact hash
++  } else Storage.remove(files.core.c_str());
++  // The core is now committed. Pointer failure cannot undo it: the exact hash
+   // companion is already durable and is found directly on the next load.
+-  const bool pointerSaved = clippingCompanion::writePointer(storeFilePath, hash);
++  const bool pointerSaved = files.pointerDraft.empty() ? clippingCompanion::writePointer(storeFilePath, files.hash)
++      : clippingCompanion::publish(files.pointerDraft, storeFilePath + ".meta");
+   if (!pointerSaved) LOG_ERR("CLIP", "Could not update companion pointer: %s", storeFilePath.c_str());
+-  if (pointerSaved && hadPointer && previousHash != hash && !companionAmbiguous && !Storage.exists((storeFilePath + ".rename.bak").c_str()))
+-    Storage.remove(clippingCompanion::path(storeFilePath, previousHash).c_str());
+-  for (size_t i = 0; i < count; ++i) {
+-    const auto& offset = offsets[i]; auto& clip = clippings[offset.original];
+-    clip.textOffset = offset.text; clip.syncKeyOffset = offset.key;
+-    clip.syncKeyLength = offset.keyLength; clip.syncFlags = offset.flags;
+-    clip.noteOffset = offset.note; clip.noteLength = offset.noteLength;
+-  }
+-  fileVersion = NATIVE_VERSION; noteFilePath = metadata; markChanged();
++  if (pointerSaved && files.hadPointer && files.previousHash != files.hash && !companionAmbiguous &&
++      !Storage.exists((storeFilePath + ".rename.bak").c_str()))
++    Storage.remove(clippingCompanion::path(storeFilePath, files.previousHash).c_str());
++  if (!pointerSaved && !files.pointerDraft.empty()) Storage.remove(files.pointerDraft.c_str());
++  fileVersion = NATIVE_VERSION;
+   return true;
+ }
+
+@@ -1076,6 +1208,10 @@ bool ClippingStore::getAllClippedBooks(std::vector<ClippedBookEntry>& out) {
+
+ void ClippingStore::deleteForFilePath(const std::string& filePath, const std::string& bookType) {
+   const std::string path = storeFilePathForBook(filePath, bookType);
++  if (backgroundWrite && backgroundWrite->storeFilePath == path) {
++    LOG_ERR("CLIP", "Cannot delete clippings while their save is in progress");
++    return;
++  }
+   if (Storage.exists(path.c_str())) {
+     Storage.remove(path.c_str());
+   }
+@@ -1108,6 +1244,8 @@ bool ClippingStore::beginRenameMigration(const std::string& oldFilePath, const s
+
+   migration.sourcePath = storeFilePathForBook(oldFilePath, bookType);
+   migration.destinationPath = storeFilePathForBook(newFilePath, bookType);
++  if (backgroundWrite && (backgroundWrite->storeFilePath == migration.sourcePath ||
++                          backgroundWrite->storeFilePath == migration.destinationPath)) return false;
+   migration.destinationBackupPath = migration.destinationPath + ".rename.bak";
+   if (!Storage.exists(migration.destinationPath.c_str()) && Storage.exists(migration.destinationBackupPath.c_str())) {
+     if (!Storage.rename(migration.destinationBackupPath.c_str(), migration.destinationPath.c_str())) {
+@@ -1205,7 +1343,7 @@ bool ClippingStore::rollbackRenameMigration(RenameMigration& migration) {
+ }
+
+ bool ClippingStore::cacheSourceRange(size_t index, uint32_t start, uint32_t end) {
+-  if (index >= clippings.size() || loadFailed_) return false;
++  if (index >= clippings.size() || loadFailed_ || conflictsWithBackgroundWrite()) return false;
+   auto& clip = clippings[index];
+   if (clippingIsReadestImport(clip) || clippingHasSourceRange(clip) || clippingSourceRangeBlocked(clip)) return false;
+   if (start == UINT32_MAX && end == 0) {
+@@ -1220,7 +1358,7 @@ bool ClippingStore::cacheSourceRange(size_t index, uint32_t start, uint32_t end)
+   return true;
+ }
+ bool ClippingStore::verifyReadestSourceRange(size_t index, uint32_t start, uint32_t end) {
+-  if (index >= clippings.size() || loadFailed_ || start >= end || end == UINT32_MAX) return false;
++  if (index >= clippings.size() || loadFailed_ || conflictsWithBackgroundWrite() || start >= end || end == UINT32_MAX) return false;
+   auto& clip = clippings[index];
+   if (!clippingIsReadestImport(clip)) return false;
+   if (clip.layoutSignature == CLIPPING_READEST_SOURCE_SIGNATURE && clip.sourceStart == start && clip.sourceEnd == end)
+diff --git a/src/ClippingStore.h b/src/ClippingStore.h
+index db073aa59d520b089575c653563ed6522c70ae72..b2f889bab8249ae09feb30949bd7caf42837ce19 100644
+--- a/src/ClippingStore.h
++++ b/src/ClippingStore.h
+@@ -2,6 +2,7 @@
+
+ #include <Memory.h>
+ #include <algorithm>
++#include <array>
+ #include <utility>
+
+ #include <cstddef>
+@@ -231,6 +232,19 @@ class ClippingStore {
+   // failed save nothing changes and false is returned.
+   bool removeClippings(const std::vector<bool>& remove);
+   bool saveToFile();
++  // Prepare a worker-owned transaction with its own records, without changing
++  // the currently loaded book. Start/finish/discard are on the UI task under
++  // RenderLock. The worker performs the existing mutations on the snapshot.
++  bool beginBackgroundWrite(ClippingStore& snapshot);
++  // Worker only: create a private writable copy, allowing more than one
++  // mutation without changing the opened book's live core or offsets.
++  bool startBackgroundBatch();
++  bool sealBackgroundBatch();
++  void cleanupBackgroundBatch();
++  static bool hasBackgroundWrite() { return backgroundWrite != nullptr; }
++
++  bool commitBackgroundWrite(ClippingStore& snapshot);
++  void discardBackgroundWrite(ClippingStore& snapshot);
+   void clearAll();
+
+   bool isLoadedFor(const std::string& path) const { return bookFilePath == path && !loadFailed_; }
+@@ -301,6 +315,20 @@ class ClippingStore {
+   mutable bool companionAmbiguous = false;
+   std::string acknowledgedNativeScope;
+   const char* pendingSyncKeys = nullptr;
++  struct PreparedWrite {
++    std::string core, companionDraft, companion, pointerDraft;
++    std::array<uint8_t, 32> hash{}, previousHash{};
++    bool sameCore = false, hadPointer = false, metadataWasNew = false;
++  };
++  static ClippingStore* backgroundWrite;
++  bool prepareOnly = false;
++  std::string backgroundDestination;
++  uint8_t backgroundDestinationVersion = 0;
++  std::string backgroundBatchPath;
++  bool conflictsWithBackgroundWrite() const;
++  bool publishWrite(const PreparedWrite& files);
++  void removeWriteDrafts(const PreparedWrite& files) const;
++  PreparedWrite prepared;
+
+   bool importStockForBook();
+   bool readCompanion(const std::string& path, HalFile& core, ClippingRecords& out) const;
+diff --git a/src/activities/Activity.cpp b/src/activities/Activity.cpp
+index ccae5ba2743000c9db5de713a452ce7f68370778..80ff49c4121057e0e0f11e2b21cf9b7315533092 100644
+--- a/src/activities/Activity.cpp
++++ b/src/activities/Activity.cpp
+@@ -6,6 +6,7 @@
+ #include "GlobalActions.h"
+ #include "KOReaderCredentialStore.h"
+ #include "reader/EpubReaderMenuModel.h"
++#include "activities/reader/ReadestSyncActivity.h"
+ #include "SilentRestart.h"
+
+ void Activity::onEnter() {
+@@ -25,7 +26,8 @@ void Activity::onGoHome(HomeMenuItem item) { activityManager.goHome(item); }
+
+ void Activity::onSelectBook(const std::string& path) {
+   // "Readest Auto-Sync" on opening a book: sync first, then the reader opens it.
+-  if (shouldReadestAutoSync(path)) {
++  if ((!ReadestSyncActivity::supportsBackground() || !ReadestSyncActivity::canStartAuthenticatedBackground()) &&
++      shouldReadestAutoSync(path)) {
+     silentRestartToReadestAutoSync(ReadestAutoSync::Open, path);
+     return;
+   }
+diff --git a/src/activities/ActivityManager.cpp b/src/activities/ActivityManager.cpp
+index 0c3aa004156a6a78b07b9ac6ef26b9159414e873..0009e2d9aeb08978167672b1caebb13d006a9d8f 100644
+--- a/src/activities/ActivityManager.cpp
++++ b/src/activities/ActivityManager.cpp
+@@ -1,3 +1,4 @@
++#include "activities/reader/ReadestSyncActivity.h"
+ #include "activities/util/ConfirmationActivity.h"
+ #include <WiFi.h>
+ #include "home/AppLauncherActivity.h"
+@@ -37,6 +38,7 @@
+ #include "RecentBooksStore.h"
+ #include "ReleaseNotes.h"
+ #include "SilentRestart.h"
++#include "clippings/HighlightWriteTask.h"
+ #include "boot_sleep/BootActivity.h"
+ #include "boot_sleep/SleepActivity.h"
+ #include "browser/OpdsBookBrowserActivity.h"
+@@ -634,6 +636,14 @@ bool ActivityManager::handleReadestStatusTap() {
+ }
+
+ void ActivityManager::loop() {
++  highlightWrite::poll();
++  // The reader can close before the worker has released its resources.
++  if (usbDrivePendingAfterReadest || !isReaderActivity())
++    ReadestSyncActivity::settleBackground();
++  if (usbDrivePendingAfterReadest && !ReadestSyncActivity::backgroundBusy()) {
++    usbDrivePendingAfterReadest = false;
++    goToUsbDrive();
++  }
+   if (handleReadestStatusTap()) return;
+   // Poll the radio state only; repaint once on a transition, never periodically.
+   const int wifiMode = static_cast<int>(WiFi.getMode());
+@@ -815,6 +825,11 @@ void ActivityManager::processPendingActivities() {
+   // A deferred full-stack replace waits until its requester has popped and every
+   // result handler has settled, then runs as an ordinary Replace.
+   while (pendingAction != PendingAction::None || (afterReturnActivity && afterReturnOwnerExited)) {
++    // Replace may immediately reboot into Readest or hand the SD card to USB.
++    // Wait cooperatively (the old activity still processes input), not with a
++    // blocking join under the renderer lock.
++    if (highlightWrite::busy() &&
++        (pendingAction == PendingAction::Replace || pendingAction == PendingAction::None)) return;
+     if (pendingAction == PendingAction::None) {
+       afterReturnOwnerExited = false;
+       TouchRegistry::getInstance().clear();
+@@ -1130,6 +1145,7 @@ void ActivityManager::notifyInputLockChanged(const bool locked) {
+ }
+
+ void ActivityManager::notifyUserInput() {
++  if (ReadestSyncActivity::backgroundBusy()) ReadestSyncActivity::noteBackgroundReaderInput();
+   if (currentActivity) currentActivity->onUserInput();
+   for (const auto& activity : stackActivities) activity->onChildUserInput();
+ }
+@@ -1244,6 +1260,13 @@ void ActivityManager::goToHotspotFileTransfer(const std::string& returnBookPath)
+ }
+
+ void ActivityManager::goToUsbDrive() {
++  // Raw USB takes the mounted SD away from all file users. Finish/cancel the
++  // workers cooperatively before handing the card to the host.
++  if (ReadestSyncActivity::backgroundBusy()) {
++    usbDrivePendingAfterReadest = true;
++    ReadestSyncActivity::cancelBackground();
++    return;
++  }
+   cancelBookOpen(true);
+   LibraryActivity::stopBackgroundScan();
+ #if CROSSINK_APP_CAP_USB_DRIVE
+@@ -1507,7 +1530,7 @@ void ActivityManager::goHome(HomeMenuItem initialMenuItem, const HalDisplay::Ref
+   auto home = makeUniqueNoThrow<AppLauncherActivity>(renderer, mappedInput);
+   if (!home) { LOG_ERR("ACT", "Cannot allocate app launcher"); return; }
+   replaceActivity(std::move(home));
+-  if (shouldReadestAutoSync(closingBook)) {
++  if (!ReadestSyncActivity::backgroundBusy() && shouldReadestAutoSync(closingBook)) {
+     loop();  // finish leaving the reader first so its position is saved
+     silentRestartToReadestAutoSync(ReadestAutoSync::Close, closingBook);
+   }
+@@ -1545,7 +1568,8 @@ void ActivityManager::popActivity() {
+ }
+
+ bool ActivityManager::preventAutoSleep() const {
+-  return isPreparingBook() || workflowy::shareInProgress() ||
++  return highlightWrite::busy() || isPreparingBook() || workflowy::shareInProgress() ||
++         ReadestSyncActivity::backgroundBusy() ||
+          (currentActivity && currentActivity->preventAutoSleep());
+ }
+
+diff --git a/src/activities/ActivityManager.h b/src/activities/ActivityManager.h
+index d9963f68db204e7ab989c818410f1020d8f480fd..c0ca0160e7cee0995c95b834f6336f137472d614 100644
+--- a/src/activities/ActivityManager.h
++++ b/src/activities/ActivityManager.h
+@@ -81,6 +81,7 @@ class ActivityManager {
+   std::unique_ptr<Activity> currentActivity;
+   std::unique_ptr<ReaderActivity> bookOpen;
+   std::unique_ptr<ReaderActivity> nextBookOpen;
++  bool usbDrivePendingAfterReadest = false;
+   bool discardBookOpen = false;
+   void pollBookOpen();
+   void cancelBookOpen(bool wait = false);
+diff --git a/src/activities/ActivityResult.h b/src/activities/ActivityResult.h
+index f78558c2988284794b8fc54e90bfdd2d6e0d1d28..5f2eda03ba955bc34b6e19c3bd71d66492e58547 100644
+--- a/src/activities/ActivityResult.h
++++ b/src/activities/ActivityResult.h
+@@ -159,6 +159,10 @@ struct HighlightPageAction {
+   int x = 0, y = 0;
+   int pageOffset = 0;
+   bool adjusted = false;
++#if FREEINK_DEVICE_X4PRO
++  uint32_t recolorTicket = 0;
++  uint8_t requestedColor = 0;
++#endif
+ };
+
+ using ResultVariant =
+diff --git a/src/activities/home/HomeActivity.cpp b/src/activities/home/HomeActivity.cpp
+index 03f0e4cbc5467bc79d159d129d855b3450310962..abafad30c443e72833b4c4f322ea5bb237c21ef4 100644
+--- a/src/activities/home/HomeActivity.cpp
++++ b/src/activities/home/HomeActivity.cpp
+@@ -36,6 +36,7 @@
+ #include "RecentBookProgress.h"
+ #include "RecentBooksStore.h"
+ #include "SavedItemsHomeActivity.h"
++#include "activities/reader/ReadestSyncActivity.h"
+ #include "SilentRestart.h"
+ #include "components/BookCoverCache.h"
+ #include "components/UITheme.h"
+@@ -2307,7 +2308,8 @@ void HomeActivity::onSelectBook(const std::string& path) {
+     Storage.remove(CAROUSEL_CACHE_TMP_PATH);
+   }
+   // "Readest Auto-Sync" on opening a book: sync first, then the reader opens it.
+-  if (shouldReadestAutoSync(path)) {
++  if ((!ReadestSyncActivity::supportsBackground() || !ReadestSyncActivity::canStartAuthenticatedBackground()) &&
++      shouldReadestAutoSync(path)) {
+     silentRestartToReadestAutoSync(ReadestAutoSync::Open, path);
+     return;
+   }
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 205599c02645682cc39eda31dd9cbb85e72a6450..5f34929a74630928ced343f33eb9f7ea76a07fd9 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -5,6 +5,7 @@
+ #include "FullChapterIndexing.h"
+ #include "clippings/ClippingSourceRange.h"
+ #include "clippings/HighlightMerge.h"
++#include "clippings/HighlightWriteTask.h"
+ #include "HighlightTouchPolicy.h"
+ #include "EpubReaderActivity.h"
+ #include "BookImageViewerActivity.h"
+@@ -86,6 +87,7 @@
+ #include "ReaderUtils.h"
+ #include "ReadingPace.h"
+ #include "ReadingSessionStats.h"
++#include "ReadestPositionPreviewActivity.h"
+ #include "ReadestSyncActivity.h"
+ #include "RecentBooksStore.h"
+ #include "SdCardFont.h"
+@@ -1187,10 +1189,10 @@ ToastRect computeToastRect(const GfxRenderer& renderer, const char* msg) {
+   return {toastX, toastY, toastW, toastH};
+ }
+
+-void drawToastBuffer(const GfxRenderer& renderer, const char* msg) {
++void drawToastBuffer(const GfxRenderer& renderer, const char* msg, const bool plainTextOnTheme = false) {
+   constexpr int toastPadX = 20;
+   constexpr int toastPadY = 12;
+-  const bool toastBackgroundBlack = ReaderUtils::readerForegroundBlack();
++  const bool toastBackgroundBlack = ReaderUtils::readerForegroundBlack() != plainTextOnTheme;
+   const ToastRect toast = computeToastRect(renderer, msg);
+   renderer.fillRect(toast.x, toast.y, toast.w, toast.h, toastBackgroundBlack);
+   renderer.drawRect(toast.x, toast.y, toast.w, toast.h, !toastBackgroundBlack);
+@@ -2821,6 +2823,139 @@ bool EpubReaderActivity::usesMenuButtonOrientation() const {
+                                           endOfBookMenuActive.load(std::memory_order_relaxed));
+ }
+
++namespace {
++using ReadestFeedback = ReadestSyncActivity::BackgroundFeedback;
++const char* readestToastMessage(const ReadestFeedback feedback) {
++  switch (feedback) {
++    case ReadestFeedback::Syncing: return tr(STR_READEST_SYNCING_BOOK);
++    case ReadestFeedback::Complete: return tr(STR_READEST_SYNC_DONE);
++    case ReadestFeedback::Partial: return tr(STR_READEST_BG_PARTIAL);
++    case ReadestFeedback::ConnectWifi: return tr(STR_READEST_BG_WIFI);
++    case ReadestFeedback::ChooseBook: return tr(STR_READEST_BG_BOOK);
++    case ReadestFeedback::RemotePosition: return tr(STR_READEST_BG_REMOTE);
++    case ReadestFeedback::PositionChanged: return tr(STR_READEST_BG_STILL_READING);
++    case ReadestFeedback::LowMemory: return tr(STR_READEST_BG_MEMORY);
++    case ReadestFeedback::Failed: return tr(STR_READEST_SYNC_FAILED);
++    case ReadestFeedback::SecureTransportUnavailable: return tr(STR_READEST_BG_SECURE_UNAVAILABLE);
++    default: return nullptr;
++  }
++}
++}
++
++void EpubReaderActivity::pollReadestBackground(const bool rawInput) {
++  if (!ReadestSyncActivity::supportsBackground() || !epub) return;
++  const auto display = [this](const ReadestFeedback feedback) {
++    readestFeedbackAt = millis();
++    readestFeedback.store(static_cast<uint8_t>(feedback), std::memory_order_relaxed);
++    requestUpdate();
++  };
++  const auto result = ReadestSyncActivity::pollBackground(epub->getPath(), &readestRemoteOffer);
++  if (result != ReadestFeedback::None) {
++    if (result != ReadestFeedback::RemotePosition) readestRemoteOffer = {};
++    readestInteractiveRetry = result == ReadestFeedback::ConnectWifi || result == ReadestFeedback::ChooseBook ||
++                              result == ReadestFeedback::RemotePosition || result == ReadestFeedback::LowMemory;
++    // Unavailable automatic housekeeping should not repeatedly interrupt the
++    // reader; a manual request always gives feedback.
++    if (!readestAutomaticRequest || result == ReadestFeedback::Complete || result == ReadestFeedback::RemotePosition)
++      display(result);
++    readestAutomaticRequest = false;
++  }
++  if (readestFeedback.load(std::memory_order_relaxed) && millis() - readestFeedbackAt >= 2600) {
++    display(ReadestFeedback::None);
++  }
++  if (!readestBackgroundRequested) return;
++  if (rawInput || ReadestSyncActivity::backgroundBusy() || ClippingStore::hasBackgroundWrite() ||
++      (readestAutomaticRequest && millis() - readestAutoRequestedAt < 2000)) return;
++  EpubReaderUtils::Progress progress;
++  bool haveProgress = false;
++  uint8_t shade = 0;
++  {
++    RenderLock lock(RenderLock::Mode::Try);
++    if (!lock.ownsLock() || !section || section->isBuilding() || section->pageCount == 0) return;
++    if (activeFootnotePreview) return;
++    if (!saveReadingProgress()) {
++      readestBackgroundRequested = false;
++      readestAutomaticRequest = false;
++      display(ReadestFeedback::Failed);
++      return;
++    }
++    haveProgress = EpubReaderUtils::loadProgress(*epub, progress, "RDS");
++    shade = SETTINGS.highlightColor;
++  }
++  const auto started = ReadestSyncActivity::startBackground(renderer, mappedInput, epub->getPath(), progress,
++                                                          haveProgress, shade);
++  if (started == ReadestFeedback::None) return;
++  readestBackgroundRequested = false;
++  if (started == ReadestFeedback::LowMemory) readestInteractiveRetry = true;
++  if (started == ReadestFeedback::Syncing || !readestAutomaticRequest) display(started);
++  if (started != ReadestFeedback::Syncing) readestAutomaticRequest = false;
++}
++
++void EpubReaderActivity::reviewReadestBackgroundPosition() {
++  if (!epub || !readestRemoteOffer.position.valid) return;
++  auto offer = std::move(readestRemoteOffer);
++  readestRemoteOffer = {};
++  ReadestPositionPreviewActivity::Position here;
++  {
++    RenderLock lock(*this);
++    const int toc = epub->getTocIndexForSpineIndex(currentSpineIndex);
++    here.chapter = toc >= 0 ? epub->getTocItem(toc).title : tr(STR_UNKNOWN_CHAPTER);
++    here.page = section ? section->currentPage : nextPageNumber;
++    here.pages = section ? section->estimatedTotalPages() : std::max(1, cachedChapterTotalPageCount);
++    here.percent = static_cast<int>(getCurrentBookProgressPercent() + 0.5f);
++  }
++  ReadestPositionPreviewActivity::Position there{
++      offer.chapter, offer.position.pageNumber, offer.position.totalPages, offer.percent, offer.approximate};
++  auto preview = makeUniqueNoThrow<ReadestPositionPreviewActivity>(renderer, mappedInput, std::move(here), std::move(there),
++                                                                   offer.opening);
++  if (!preview) {
++    readestRemoteOffer = std::move(offer);
++    readestInteractiveRetry = true;
++    return;
++  }
++  pauseReadingPaceTimer("readest_background_preview");
++  startActivityForResult(std::move(preview), [this, offer = std::move(offer)](const ActivityResult& result) {
++    resumeReadingPaceTimer("readest_background_preview_return");
++    if (!result.isCancelled) applyReadestBackgroundPosition(offer);
++    requestUpdate();
++  });
++}
++
++void EpubReaderActivity::applyReadestBackgroundPosition(const ReadestBackgroundPosition& offer) {
++  const auto& position = offer.position;
++  if (!epub || !position.valid || position.spineIndex < 0 || position.spineIndex >= epub->getSpineItemsCount()) return;
++  clearPendingManualPageTurns(/*requestRecoveryRedraw=*/false);
++  RenderLock lock(*this);
++  const int count = std::max(position.totalPages, position.pageNumber + 1);
++  const std::optional<uint32_t> offset = position.hasVisibleTextOffset ? std::optional(position.visibleTextOffset) : std::nullopt;
++  if (section && section->isBuilding()) section->releaseBuildFile();
++  if (!EpubReaderUtils::saveProgress(*epub, position.spineIndex, position.pageNumber, count, offset, offer.updatedAtMs)) {
++    pendingSyncSaveError = true;
++    return;
++  }
++  RecentBookProgress::saveCachedEpubPercent(*epub, position.spineIndex, position.pageNumber, count);
++  stopIndexAhead();
++  section.reset();
++  clearFootnotePreviewState();
++  pendingPercentJump = false;
++  pendingPageJump.reset();
++  pendingParagraphIndex = UINT16_MAX;
++  pendingClippingIndex = UINT16_MAX;
++  pendingAnchor.clear();
++  currentSpineIndex = position.spineIndex;
++  nextPageNumber = position.pageNumber;
++  cachedSpineIndex = currentSpineIndex;
++  cachedChapterPageNumber = position.pageNumber;
++  cachedChapterTotalPageCount = count;
++  cachedVisibleTextOffset = offset;
++  cachedPageParagraphIndex = UINT16_MAX;
++  cachedPageParagraphOffset = 0;
++  cachedPageParagraphSpan = 0;
++  pendingRelayoutReposition = offset.has_value();
++  resumeProgressTimestamp = offer.updatedAtMs;
++  armReadingPaceWarmup("readest_background_position");
++}
++
+ void EpubReaderActivity::onEnter() {
+   Activity::onEnter();
+   pageLoadRetryCount = 0;
+@@ -2996,11 +3131,18 @@ void EpubReaderActivity::onEnter() {
+   }
+
+   showOpeningFeedback();
++  if (ReadestSyncActivity::supportsBackground() && ReadestSyncActivity::canStartAuthenticatedBackground() &&
++      shouldReadestAutoSync(epub->getPath())) {
++    readestBackgroundRequested = true;
++    readestAutomaticRequest = true;
++    readestAutoRequestedAt = millis();
++  }
+   // Trigger first update
+   requestUpdate();
+ }
+
+ void EpubReaderActivity::onExit() {
++  ReadestSyncActivity::cancelBackground();
+   stopIndexAhead(); // ActivityManager already holds RenderLock during exit.
+   sdFontSystem.setContentSizeScales({512, 192});
+   clippingPreparePage.reset();
+@@ -3666,6 +3808,9 @@ void EpubReaderActivity::flushPendingSyncMark() {
+ }
+
+ void EpubReaderActivity::loop() {
++#if FREEINK_DEVICE_X4PRO
++  pollHighlightWrite();
++#endif
+   if (mappedInput.hasPendingActivity() || RenderLock::peek()) statsSaveDelay.defer(millis());
+   pluginEvents.pollWhenIdle(getCurrentBookPath());
+   flushPendingSyncMark();
+@@ -3689,6 +3834,7 @@ void EpubReaderActivity::loop() {
+     cancelSilentPrefetchForInput();
+   }
+
++  pollReadestBackground(rawReaderInput);
+   if (quickActionsPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
+   if (!epub) {
+     // Should never happen
+@@ -3720,7 +3866,11 @@ void EpubReaderActivity::loop() {
+     if (millis() - freshClippingTouch->savedAt >= 2000) freshClippingTouch.reset();
+     else if (rawReaderInput || touch.tapped) freshClippingTouch->tap.reset();
+   }
++#if FREEINK_DEVICE_X4PRO
++  const bool waitForHighlightTargets = (freshClippingTouch || writeHighlightTicket) && touch.tapped;
++#else
+   const bool waitForHighlightTargets = freshClippingTouch && touch.tapped;
++#endif
+ #else
+   constexpr bool waitForHighlightTargets = false;
+ #endif
+@@ -5131,8 +5281,38 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+                                [this](const ActivityResult&) { resumeReadingPaceTimer("readest_settings_return"); });
+         break;
+       }
+-      // The sync runs after a clean network reboot and comes back through
+-      // goToReader(), so the current position must be on disk first.
++      if (ReadestSyncActivity::supportsBackground() && ReadestSyncActivity::canStartAuthenticatedBackground() &&
++          !readestForegroundConfirmed) {
++        if (readestInteractiveRetry) {
++          const bool offer = readestRemoteOffer.position.valid;
++          std::vector<std::string> actions;
++          if (offer) actions.emplace_back(tr(STR_READEST_BG_REVIEW));
++          actions.emplace_back(tr(STR_READEST_BG_RETRY));
++          actions.emplace_back(tr(STR_READEST_BG_INTERACTIVE));
++          quickActionsPopup.show(tr(STR_READEST_SYNC_BOOK), actions, 0,
++            [this, offer](const int index) {
++              readestInteractiveRetry = false;
++              if (offer && index == 0) { reviewReadestBackgroundPosition(); return; }
++              readestForegroundConfirmed = index == (offer ? 2 : 1);
++              onReaderMenuConfirm(EpubReaderMenuAction::READEST_SYNC);
++            });
++          requestUpdate();
++          break;
++        }
++        readestAutomaticRequest = false;
++        if (ReadestSyncActivity::backgroundBusy()) {
++          readestFeedbackAt = millis();
++          readestFeedback.store(static_cast<uint8_t>(ReadestFeedback::Syncing), std::memory_order_relaxed);
++          requestUpdate();
++        } else {
++          readestBackgroundRequested = true;
++        }
++        break;
++      }
++      readestForegroundConfirmed = false;
++      // The explicit legacy sync runs after a clean network reboot and comes
++      // back through goToReader(), so the current position must be on disk.
++
+       const bool saved = saveReadingProgress();
+       if (!saved) {
+         LOG_ERR("RDS", "Aborting Readest sync because current progress could not be saved");
+@@ -5313,6 +5493,9 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+       break;
+     }
+     case EpubReaderMenuAction::VIEW_CLIPPINGS: {
++#if FREEINK_DEVICE_X4PRO
++      if (highlightWrite::pendingPreparation()) { showHighlightNotice(tr(STR_HIGHLIGHT_SAVING)); break; }
++#endif
+       pauseReadingPaceTimer("clipping_list");
+       startActivityForResult(std::make_unique<EpubReaderClippingListActivity>(renderer, mappedInput, epub.get()),
+                              [this, returnToReaderMenu](const ActivityResult& result) {
+@@ -5599,6 +5782,12 @@ void EpubReaderActivity::openAutoPageTurnIntervalPicker(const bool ignoreInitial
+
+ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dictionaryRequest,
+                                             const bool ignoreInitialBackRelease) {
++#if FREEINK_DEVICE_X4PRO
++  if (highlightWrite::busy()) {
++    showHighlightNotice(tr(STR_HIGHLIGHT_SAVING));
++    return;
++  }
++#endif
+   if (!section || !epub) {
+     requestUpdate();
+     return;
+@@ -5976,6 +6165,26 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+         metadata.layoutSignature = clippingLayoutSignature;
+         metadata.color = static_cast<ClippingColor>(SETTINGS.highlightColor);
+         metadata.sourceStart = clip.sourceStart; metadata.sourceEnd = clip.sourceEnd;
++#if FREEINK_DEVICE_X4PRO
++        highlightWrite::Request save;
++        save.metadata = metadata;
++        save.chapter = std::move(chapterTitle);
++        save.text = clip.text;
++        {
++          RenderLock lock(*this);
++          writeHighlightPage = clippingTouchPage();
++          writeHighlightMenuOpened = false;
++          writeHighlightTicket = highlightWrite::submit(std::move(save));
++          if (writeHighlightTicket) {
++            writeHighlightPreview.emplace(metadata);
++            // Retain the first genuine tap across the existing paint race:
++            // the target may be a preview rather than a canonical record.
++            if (mappedInput.hasTouch() && SETTINGS.touchReaderControls)
++              freshClippingTouch = FreshClippingTouch{writeHighlightPage, static_cast<uint32_t>(millis()), std::nullopt};
++          }
++        }
++        if (!writeHighlightTicket) clippingFeedback = tr(STR_CLIPPING_FAILED);
++#else
+         size_t clippingIndex = SIZE_MAX;
+         bool merged = false;
+         const auto addResult = HighlightMerge::add(epub, metadata, chapterTitle.c_str(), clip.text, clippingIndex, merged);
+@@ -6000,6 +6209,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+         clippingFeedback = addResult == ClippingStore::AddResult::LimitReached ? tr(STR_CLIPPING_LIMIT_REACHED)
+                            : saved                                             ? nullptr
+                                                                                : tr(STR_CLIPPING_FAILED);
++#endif
+       }
+     }
+     resumeReadingPaceTimer("clip_selection_return");
+@@ -6007,16 +6217,98 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+     MemoryBudget::logHeapShape("clip.after_font_release");
+     pendingHeapShapeReaderRedrawStages.fetch_or(HEAP_SHAPE_REDRAW_CLIP, std::memory_order_relaxed);
+     if (clippingFeedback) {
++#if FREEINK_DEVICE_X4PRO
++      showHighlightNotice(clippingFeedback);
++#else
+       {
+         RenderLock lock(*this);
+         drawToast(renderer, clippingFeedback);
+       }
+       delay(1000);
++#endif
+     }
+     requestUpdate();
+   });
+ }
+
++#if FREEINK_DEVICE_X4PRO
++void EpubReaderActivity::showHighlightNotice(const char* notice) {
++  std::optional<RenderLock> lock;
++  if (!RenderLock::heldByCurrentTask()) lock.emplace(*this);
++  writeHighlightNotice = notice;
++  writeHighlightNoticeDeadline = millis() + 1800;
++  requestUpdate();
++}
++
++void EpubReaderActivity::pollHighlightWrite() {
++  if (writeHighlightNotice && static_cast<int32_t>(millis() - writeHighlightNoticeDeadline) >= 0) {
++    RenderLock lock(*this, RenderLock::Mode::Try);
++    if (lock.ownsLock()) {
++      writeHighlightNotice = nullptr;
++      requestUpdate();
++    }
++  }
++  if (pendingHighlightColor) {
++    const auto ticket = pendingHighlightColor->ticket;
++    if (const auto recolor = highlightWrite::takeResult(ticket)) {
++      {
++        RenderLock lock(*this);
++        pendingHighlightColor.reset();
++      }
++      if (recolor->status != ClippingStore::AddResult::Added) showHighlightNotice(tr(STR_CLIPPING_FAILED));
++    }
++  }
++  if (!writeHighlightTicket) return;
++  const auto published = highlightWrite::publishedResult(writeHighlightTicket);
++  if (published && published->status == ClippingStore::AddResult::Added) {
++    RenderLock lock(*this, RenderLock::Mode::Try);
++    if (!lock.ownsLock()) return;
++    if (writeHighlightPreview) {
++      writeHighlightPreview.reset();
++      const auto page = clippingTouchPage();
++      const auto nextRevision = writeHighlightPage.revision + 1;
++      const bool sameFrame = !published->merged && page.revision == nextRevision &&
++         paintedClippingTouchPage.revision == writeHighlightPage.revision &&
++         page.spine == paintedClippingTouchPage.spine && page.page == paintedClippingTouchPage.page &&
++         page.layout == paintedClippingTouchPage.layout;
++      const auto end = currentPageClippingTouchTargets.begin() + currentPageClippingTouchTargetCount;
++      const bool reusedPreview = sameFrame && std::any_of(currentPageClippingTouchTargets.begin(), end,
++          [](const ClippingTouchTarget& target) { return target.clippingIndex == pendingClippingTouchIndex; });
++      if (reusedPreview) {
++        // A single sorted insertion shifts later durable indexes. The
++        // visible draft itself matches these exact committed endpoints and
++        // color, so publish hit targets without another e-ink refresh.
++        for (auto it = currentPageClippingTouchTargets.begin(); it != end; ++it) {
++          if (it->clippingIndex == pendingClippingTouchIndex) it->clippingIndex = published->index;
++          else if (it->clippingIndex >= published->index) ++it->clippingIndex;
++        }
++        paintedClippingTouchPage = page;
++      }
++      if (!writeHighlightMenuOpened && mappedInput.hasTouch() && SETTINGS.touchReaderControls &&
++          page.spine == writeHighlightPage.spine && page.page == writeHighlightPage.page &&
++          page.layout == writeHighlightPage.layout) {
++        freshClippingTouch = FreshClippingTouch{page, static_cast<uint32_t>(millis()), std::nullopt};
++      }
++      if (!reusedPreview) requestUpdate();
++    }
++  }
++  if (const auto result = highlightWrite::takeResult(writeHighlightTicket)) {
++    writeHighlightTicket = 0;
++    using Status = ClippingStore::AddResult;
++    if (result->status != Status::Added) {
++      {
++        RenderLock lock(*this);
++        writeHighlightPreview.reset();
++      }
++      freshClippingTouch.reset();
++      showHighlightNotice(result->status == Status::LimitReached ? tr(STR_CLIPPING_LIMIT_REACHED)
++                                                               : tr(STR_CLIPPING_FAILED));
++    }
++    writeHighlightMenuOpened = false;
++  }
++}
++#endif
++
+ void EpubReaderActivity::resetReadingPaceData() {
+   stableReadingPace = {};
+   lastBookTimeLeftSeconds = 0;
+@@ -7190,6 +7482,7 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn, const char* source) {
+       section.reset();
+     }
+   }
++  if (ReadestSyncActivity::backgroundBusy()) ReadestSyncActivity::noteBackgroundReaderInput();
+   lastPageTurnTime = millis();
+   requestUpdate();
+ }
+@@ -7239,6 +7532,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+   }
+
+   const auto showPendingSyncSaveError = [this]() {
++#if FREEINK_DEVICE_X4PRO
++    if (writeHighlightNotice) GUI.drawPopup(renderer, writeHighlightNotice);
++#endif
+     if (!pendingSyncSaveError) return;
+     pendingSyncSaveError = false;
+     GUI.drawPopup(renderer, tr(STR_SAVE_PROGRESS_FAILED));
+@@ -8615,6 +8911,8 @@ bool EpubReaderActivity::queueProgressSave(const int spineIndex, const int curre
+     return true;
+   }
+   const uint32_t positionKey = (static_cast<uint32_t>(spineIndex) << 16) | static_cast<uint16_t>(currentPage);
++  if (positionKey != progressSaveDebouncer.lastObservedPosition())
++    ReadestSyncActivity::noteBackgroundReaderInput();
+   if (!progressSaveDebouncer.observe(positionKey, static_cast<uint32_t>(pageCount)) && !forceSave) {
+     return true;
+   }
+@@ -8903,6 +9201,13 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+   // until that finishes, so its saved region contains only clean page pixels.
+   const bool deferFontDamagedToast = updatePanel && pageHasImages && !deferImageLoading;
+   const auto drawPageFeedback = [&](bool absolutePlane) {
++    if (!quickActionsPopup.isActive() && !pendingBookmarkFeedback && !pendingCompletedFeedback &&
++        !pendingTiltPageTurnFeedback && !pendingFontDamagedToast && !pendingSafeModeToast && !pendingRenderModeToast) {
++      if (const char* text = readestToastMessage(static_cast<ReadestFeedback>(readestFeedback.load(std::memory_order_relaxed)))) {
++        const auto message = renderer.truncatedText(UI_10_FONT_ID, text, renderer.getScreenWidth() - 44);
++        drawToastBuffer(renderer, message.c_str(), true);
++      }
++    }
+     const auto drawModeFeedback = [&](const char* message) {
+       if (absolutePlane)
+         drawToastBuffer(renderer, message);
+@@ -9219,6 +9524,10 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+   bool replay = false;
+   if (freshClippingTouch) {
+     const auto point = freshClippingTouch->tap;
++    // Finishing the first paint is not input. Keep the bounded fresh-target
++    // handoff armed until an actual tap consumes it, including a touch that
++    // lands while a subsequent short redraw owns the render lock.
++    if (!tapped && !point) return false;
+     freshClippingTouch.reset();
+     if (!tapped && point) {
+       touchX = point->x;
+@@ -9232,7 +9541,14 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+   int64_t bestDistance = std::numeric_limits<int64_t>::max();
+   for (size_t i = 0; i < currentPageClippingTouchTargetCount && i < currentPageClippingTouchTargets.size(); ++i) {
+     const auto& target = currentPageClippingTouchTargets[i];
+-    if (target.width <= 0 || target.height <= 0 || target.clippingIndex >= CLIPPINGS.clippingCount()) continue;
++    if (target.width <= 0 || target.height <= 0) continue;
++#if FREEINK_DEVICE_X4PRO
++    const bool pending = target.clippingIndex == pendingClippingTouchIndex && writeHighlightPreview &&
++                         current.revision == writeHighlightPage.revision;
++#else
++    constexpr bool pending = false;
++#endif
++    if (!pending && target.clippingIndex >= CLIPPINGS.clippingCount()) continue;
+
+     const int expandedWidth = std::max<int>(target.width, TOUCH_FOOTNOTE_TARGET_SIZE);
+     const int expandedHeight = std::max<int>(target.height, TOUCH_FOOTNOTE_TARGET_SIZE);
+@@ -9257,29 +9573,45 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+     }
+   }
+
+-  const auto clippingIndex = bestIndex < 0 ? SIZE_MAX : currentPageClippingTouchTargets[bestIndex].clippingIndex;
++  const auto target = bestIndex < 0 ? ClippingTouchTarget{} : currentPageClippingTouchTargets[bestIndex];
++  const auto clippingIndex = target.clippingIndex;
+   lock.unlock();
+   // Preserve the reader's usual priority when a tap was retained before link
+   // geometry was available.
+   if (replay && handleTouchFootnoteLink(touchX, touchY)) return true;
+   if (clippingIndex == SIZE_MAX) return false;
++#if FREEINK_DEVICE_X4PRO
++  if (clippingIndex == pendingClippingTouchIndex) {
++    // Open the existing toolbar without loading or searching an EPUB page.
++    // Its commands are rebound to the actual durable index after storage.
++    showOnPageHighlight(SIZE_MAX, target);
++    return true;
++  }
++#endif
+   showOnPageHighlight(clippingIndex);
+   return true;
+ }
+
+ #if CROSSINK_APP_CAP_TOUCH
+-void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
++void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex,
++                                               const std::optional<ClippingTouchTarget> provisionalTarget) {
++#if FREEINK_DEVICE_X4PRO
++  if (!provisionalTarget && highlightWrite::pendingPreparation()) {
++    showHighlightNotice(tr(STR_HIGHLIGHT_SAVING));
++    return;
++  }
++#endif
+   std::unique_ptr<Page> page;
+   ReaderViewportLayout layout{};
+   float hint = -1.0f;
+   {
+     RenderLock lock(*this);
+     if (!section || !epub) return;
+-    page = section->loadPageFromSectionFile();
++    if (!provisionalTarget) page = section->loadPageFromSectionFile();
+     layout = computeReaderViewportLayout(renderer, automaticPageTurnActive);
+     hint = section->pageCount > 1 ? static_cast<float>(section->currentPage) / (section->pageCount - 1) : -1.0f;
+   }
+-  if (!page) return;
++  if (!page && !provisionalTarget) return;
+   // One modal page and <=28 KiB geometry, owned only during adjustment. The
+   // object itself is small; allocation must remain fallible on C3 devices.
+   auto editor = makeUniqueNoThrow<OnPageHighlightActivity>(
+@@ -9293,9 +9625,30 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
+         return self->section->loadPage(target);
+       });
+   if (!editor) { LOG_ERR("CLIP", "Cannot allocate on-page highlight editor"); return; }
++#if FREEINK_DEVICE_X4PRO
++  if (provisionalTarget && writeHighlightPreview) {
++    editor->openProvisional({writeHighlightTicket,
++                              {provisionalTarget->x, provisionalTarget->y, provisionalTarget->width,
++                               provisionalTarget->height},
++                              static_cast<uint8_t>(writeHighlightPreview->color)});
++    writeHighlightMenuOpened = true;
++  }
++#endif
+   pauseReadingPaceTimer("highlight_handles");
+   startActivityForResult(std::move(editor), [this](const ActivityResult& result) {
+     if (const auto* action = std::get_if<HighlightPageAction>(&result.data)) {
++#if FREEINK_DEVICE_X4PRO
++      if (action->recolorTicket) {
++        {
++          RenderLock lock(*this);
++          pendingHighlightColor = PendingHighlightColor{action->recolorTicket, CLIPPINGS.contentRevision(),
++             action->clippingIndex, static_cast<ClippingColor>(action->requestedColor)};
++        }
++        resumeReadingPaceTimer("highlight_recolor");
++        requestUpdate();
++        return;
++      }
++#endif
+       if (action->adjusted) {
+         {
+           RenderLock lock(*this);
+@@ -9317,6 +9670,9 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
+ }
+
+ void EpubReaderActivity::showClippingEditor(const size_t clippingIndex) {
++#if FREEINK_DEVICE_X4PRO
++  if (highlightWrite::pendingPreparation()) { showHighlightNotice(tr(STR_HIGHLIGHT_SAVING)); return; }
++#endif
+   if (clippingIndex >= CLIPPINGS.clippingCount()) return;
+
+   const float hint = section && section->pageCount > 1
+@@ -9541,7 +9897,15 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
+ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int fontId, const int orientedMarginTop,
+                                                 const int orientedMarginLeft, HeapByteBuffer* grayProtection,
+                                                 HeapByteBuffer* smoothGreen) {
+-  if (!section || !CLIPPINGS.hasClippings() || renderer.getRenderMode() != GfxRenderer::BW) return false;
++  if (!section || renderer.getRenderMode() != GfxRenderer::BW) return false;
++#if FREEINK_DEVICE_X4PRO
++  const auto* pending = writeHighlightPreview && writeHighlightPage.revision == CLIPPINGS.contentRevision() &&
++                                writeHighlightPage.layout == section->layoutSignature() &&
++                                writeHighlightPage.spine == currentSpineIndex ? &*writeHighlightPreview : nullptr;
++#else
++  const Clipping* pending = nullptr;
++#endif
++  if (!CLIPPINGS.hasClippings() && !pending) return false;
+
+ #if CROSSINK_APP_CAP_TOUCH
+   currentPageClippingTouchTargets.fill({});
+@@ -9558,6 +9922,21 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+     prepared = &cache->claim(section->currentPage);
+   }
+   if (!prepared->ready) collectClippingPageMatches(page, *prepared, false);
++#if FREEINK_DEVICE_X4PRO
++  if (pending && section->pageCount > 0 && section->pageCount <= UINT16_MAX &&
++      section->currentPage >= 0 && prepared->count < prepared->matches.size()) {
++    ClippingPageMatch draft;
++    const bool found = clippingHasSourceRange(*pending) ? findClippingSourceRangeOnPage(page, *pending, draft)
++      : findClippingStoredRangeOnPage(page, *pending, section->currentPage, section->pageCount, draft);
++    if (found) {
++      // Preview never changes the regular match cache, offsets, or revision.
++      fallback = *prepared;
++      fallback.matches[fallback.count] = draft;
++      fallback.clippingIndices[fallback.count++] = pendingClippingTouchIndex;
++      prepared = &fallback;
++    }
++  }
++#endif
+   const auto& matches = prepared->matches;
+   const auto& matchClippingIndices = prepared->clippingIndices;
+   const uint16_t matchCount = prepared->count;
+@@ -9567,11 +9946,20 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+   bool needsLightInk = false;
+   bool hasGreen = false;
+   for (uint16_t i = 0; i < matchCount; ++i) {
+-    if (const auto* clip = CLIPPINGS.clippingAt(matchClippingIndices[i])) {
+-      colors[i] = clip->color;
+-      needsLightInk |= clip->color == ClippingColor::Solid || clip->color == ClippingColor::DarkGrey;
+-      hasGreen |= clip->color == ClippingColor::Green;
+-      denseClippingCleanupPending |= clip->color == ClippingColor::Solid || clip->color == ClippingColor::DarkGrey;
++    const Clipping* clip = CLIPPINGS.clippingAt(matchClippingIndices[i]);
++#if FREEINK_DEVICE_X4PRO
++    if (matchClippingIndices[i] == pendingClippingTouchIndex) clip = pending;
++#endif
++    if (clip) {
++      auto color = clip->color;
++#if FREEINK_DEVICE_X4PRO
++      if (pendingHighlightColor && pendingHighlightColor->revision == CLIPPINGS.contentRevision() &&
++          pendingHighlightColor->index == matchClippingIndices[i]) color = pendingHighlightColor->color;
++#endif
++      colors[i] = color;
++      needsLightInk |= color == ClippingColor::Solid || color == ClippingColor::DarkGrey;
++      hasGreen |= color == ClippingColor::Green;
++      denseClippingCleanupPending |= color == ClippingColor::Solid || color == ClippingColor::DarkGrey;
+     }
+   }
+   if (needsLightInk && grayProtection) {
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index 1e5f1d953ab8e12b9145317aba29641e8911137b..0c63e1a8b90bafb39ef72bdb9e2d97e68ed657d5 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -35,6 +35,7 @@
+ #include "PluginReaderEvents.h"
+ #include "ReaderButtonShortcuts.h"
+ #include "ReaderProgressSaveDebouncer.h"
++#include "ReadestBackgroundPosition.h"
+ #include "ReadingSessionJournal.h"
+ #include "ReadingSessionStats.h"
+ #include "StableReadingPace.h"
+@@ -395,6 +396,24 @@ class EpubReaderActivity final : public Activity {
+   // Main-loop-only; retains at most one tap during the existing post-save redraw.
+   std::optional<FreshClippingTouch> freshClippingTouch;
+   ClippingTouchPage clippingTouchPage() const;
++#if FREEINK_DEVICE_X4PRO
++  uint32_t writeHighlightTicket = 0;    // UI-task only
++  std::optional<Clipping> writeHighlightPreview;  // RenderLock, never a saved index
++  static constexpr size_t pendingClippingTouchIndex = SIZE_MAX - 1;
++  ClippingTouchPage writeHighlightPage{};
++  bool writeHighlightMenuOpened = false;
++  struct PendingHighlightColor {
++    uint32_t ticket, revision;
++    size_t index;
++    ClippingColor color;
++  };
++  std::optional<PendingHighlightColor> pendingHighlightColor;  // RenderLock
++  const char* writeHighlightNotice = nullptr;
++  uint32_t writeHighlightNoticeDeadline = 0;
++  void pollHighlightWrite();
++  void showHighlightNotice(const char* notice);
++#endif
++
+ #endif
+   using SavedPosition = EpubLinkReturnState::Position;
+   static constexpr int MAX_FOOTNOTE_DEPTH = EpubLinkReturnState::MAX_DEPTH;
+@@ -550,6 +569,19 @@ class EpubReaderActivity final : public Activity {
+   bool checkpointReadingStatsBeforeRestart();
+   bool saveProgressBeforeRestart();
+   bool saveReadingProgress();
++  bool readestBackgroundRequested = false;
++  bool readestAutomaticRequest = false;
++  bool readestInteractiveRetry = false;
++  bool readestForegroundConfirmed = false;
++  uint32_t readestAutoRequestedAt = 0;
++  std::atomic<uint8_t> readestFeedback{0};
++  uint32_t readestFeedbackAt = 0;
++  void pollReadestBackground(bool rawInput);
++  ReadestBackgroundPosition readestRemoteOffer;
++  void reviewReadestBackgroundPosition();
++  void applyReadestBackgroundPosition(const ReadestBackgroundPosition& offer);
++
++
+   bool saveLinkStack() const;
+   void loadLinkStack();
+   void cacheCurrentSectionPosition();
+@@ -609,7 +641,7 @@ class EpubReaderActivity final : public Activity {
+   bool handleTouchFootnoteLink(int touchX, int touchY);
+   bool handleTouchClippingTap(bool tapped, int touchX, int touchY);
+   void showClippingEditor(size_t clippingIndex);
+-  void showOnPageHighlight(size_t clippingIndex);
++  void showOnPageHighlight(size_t clippingIndex, std::optional<ClippingTouchTarget> provisionalTarget = std::nullopt);
+ #endif
+   void suppressPowerShortcutRelease();
+   bool consumeLongPowerButtonRelease();
+diff --git a/src/activities/reader/HighlightEditActivity.cpp b/src/activities/reader/HighlightEditActivity.cpp
+index 4255090ea1a2a04f77f0ecff30a074662f4b922a..83134fb34ca5a507a26d32dd2afb0eba75622d55 100644
+--- a/src/activities/reader/HighlightEditActivity.cpp
++++ b/src/activities/reader/HighlightEditActivity.cpp
+@@ -1,4 +1,5 @@
+ #include "clippings/HighlightMerge.h"
++#include "clippings/HighlightWriteTask.h"
+ #include "HighlightEditActivity.h"
+
+ #include <I18n.h>
+@@ -246,6 +247,18 @@ void HighlightEditActivity::accept() {
+   const bool colorChanged = draftColor != originalColor;
+   if (!changed && !colorChanged) return;
+   const std::optional<ClippingColor> color = colorChanged ? std::make_optional(draftColor) : std::nullopt;
++#if FREEINK_DEVICE_X4PRO
++  if (highlightWriteTicket) return;
++  highlightWrite::Request save;
++  save.kind = changed ? highlightWrite::Request::Kind::Edit : highlightWrite::Request::Kind::Color;
++  save.index = index;
++  save.location = location;
++  save.color = color;
++  if (changed) save.text = draft;
++  highlightWriteTicket = highlightWrite::submit(std::move(save));
++  saveFailed = !highlightWriteTicket;
++  requestUpdate();
++#else
+   const bool saved = changed ? HighlightMerge::save(book, spine, index, location, draft, color)
+                              : CLIPPINGS.setColor(index, draftColor);
+   if (saved) {
+@@ -255,6 +268,7 @@ void HighlightEditActivity::accept() {
+     failed = true;
+     requestUpdate();
+   }
++#endif
+ }
+
+ void HighlightEditActivity::openSavedClipping() {
+@@ -273,6 +287,32 @@ Rect HighlightEditActivity::shareRect() const {
+ }
+
+ void HighlightEditActivity::loop() {
++#if FREEINK_DEVICE_X4PRO
++  if (highlightWriteTicket) {
++    if (const auto result = highlightWrite::takeResult(highlightWriteTicket)) {
++      RenderLock lock(*this);
++      highlightWriteTicket = 0;
++      if (result->status == ClippingStore::AddResult::Added) finish();
++      else {
++        saveFailed = true;
++        requestUpdate();
++      }
++    } else {
++      // Inspect a long draft while its transaction runs; only further edits
++      // or a conflicting Save are disabled until its outcome is known.
++      const auto direction = mappedInput.wasSwipe();
++      if (direction == MappedInputManager::SwipeDir::Up || direction == MappedInputManager::SwipeDir::Down) {
++        RenderLock lock(*this, RenderLock::Mode::Try);
++        if (lock.ownsLock()) {
++          previewPage = std::clamp(previewPage + (direction == MappedInputManager::SwipeDir::Up ? 1 : -1),
++                                   0, previewPages - 1);
++          requestUpdate();
++        }
++      }
++    }
++    return;
++  }
++#endif
+   if (mappedInput.wasTapInRect(closeRect().x, closeRect().y, closeRect().width, closeRect().height) ||
+       mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+     cancel();
+@@ -392,6 +432,10 @@ void HighlightEditActivity::render(RenderLock&&) {
+   char page[24];
+   snprintf(page, sizeof(page), "%d/%d", previewPage + 1, previewPages);
+   renderer.drawText(SMALL_FONT_ID, safe.x + 12, controlsTop - 30,
++#if FREEINK_DEVICE_X4PRO
++                    highlightWriteTicket ? tr(STR_HIGHLIGHT_SAVING) :
++                    saveFailed ? tr(STR_CLIPPING_FAILED) :
++#endif
+                     failed ? tr(STR_HIGHLIGHT_EDIT_UNAVAILABLE) : page);
+   const char* labels[] = {tr(STR_DELETE), tr(STR_OPEN), tr(STR_SAVE), tr(STR_HIGHLIGHT_LIGHT_GREY),
+                           tr(STR_HIGHLIGHT_GREEN), tr(STR_HIGHLIGHT_DARK_GREY), tr(STR_HIGHLIGHT_BLACK)};
+diff --git a/src/activities/reader/HighlightEditActivity.h b/src/activities/reader/HighlightEditActivity.h
+index 051ad345cb344bf7bbcf3897da7910b102f65f55..1979d127c81ecd85695665255871d0f3199eea68 100644
+--- a/src/activities/reader/HighlightEditActivity.h
++++ b/src/activities/reader/HighlightEditActivity.h
+@@ -42,6 +42,10 @@ class HighlightEditActivity final : public Activity {
+   std::array<HighlightWordEdit::Action, 32> queuedActions{};
+   std::atomic<unsigned> actionRead{0}, actionWrite{0};
+   bool failed = false;
++#if FREEINK_DEVICE_X4PRO
++  uint32_t highlightWriteTicket = 0;
++  bool saveFailed = false;
++#endif
+   int previewPage = 0;
+   int previewPages = 1;
+   Rect buttonRect(int button) const;
+diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
+index 9db106193d61d67ef0115a32da93373f0e0dda2c..3126cfc1a3a4d8db09fbed80929f7a89481d6cbf 100644
+--- a/src/activities/reader/OnPageHighlightActivity.cpp
++++ b/src/activities/reader/OnPageHighlightActivity.cpp
+@@ -1,4 +1,5 @@
+ #include "clippings/HighlightMerge.h"
++#include "clippings/HighlightWriteTask.h"
+ #include "OnPageHighlightActivity.h"
+
+ #include <BidiUtils.h>
+@@ -100,6 +101,16 @@ OnPageHighlightActivity::OnPageHighlightActivity(GfxRenderer& renderer, MappedIn
+
+ void OnPageHighlightActivity::onEnter() {
+   Activity::onEnter();
++#if FREEINK_DEVICE_X4PRO
++  if (provisional) {
++    requestUpdate();
++    return;
++  }
++#endif
++  loadSavedRange();
++}
++
++void OnPageHighlightActivity::loadSavedRange() {
+   const auto* clip = CLIPPINGS.clippingAt(index);
+   std::string text;
+   if (clip) spine = clip->spineIndex;
+@@ -336,6 +347,15 @@ void OnPageHighlightActivity::saveRange() {
+   auto location = original;
+   location.start = range.start;
+   location.end = range.end;
++#if FREEINK_DEVICE_X4PRO
++  highlightWrite::Request save;
++  save.kind = highlightWrite::Request::Kind::AdjustOnPage;
++  save.index = index;
++  save.location = location;
++  highlightWriteTicket = highlightWrite::submit(std::move(save));
++  pendingRangeSave = highlightWriteTicket != 0;
++  saveFailed = failed = !pendingRangeSave;
++#else
+   std::string text;
+   // Only the release commits, so dragging performs no chapter reads or SD writes.
+   if (!ChapterXPathResolver::extractText(book, spine, location, text) || text.empty() ||
+@@ -347,9 +367,32 @@ void OnPageHighlightActivity::saveRange() {
+     range = saved = {location.start, location.end};
+     failed = false;
+   }
++#endif
+ }
+
+ void OnPageHighlightActivity::loop() {
++#if FREEINK_DEVICE_X4PRO
++  if (provisional && processProvisional()) return;
++  if (highlightWriteTicket) {
++    if (const auto result = highlightWrite::takeResult(highlightWriteTicket)) {
++      RenderLock lock(*this);
++      highlightWriteTicket = 0;
++      saveFailed = failed = result->status != ClippingStore::AddResult::Added;
++      if (failed) requestUpdate();
++      else {
++        if (pendingRangeSave) {
++          index = result->index;
++          range = saved = {result->location.start, result->location.end};
++          closeAfterAdjustment = true;
++          setResult(HighlightPageAction{false, static_cast<uint16_t>(index), 0, 0, pageOffset, true});
++        }
++        finish();
++      }
++      pendingRangeSave = false;
++    }
++    return;
++  }
++#endif
+   int x = 0, y = 0;
+   if (dragging.load()) {
+     if (mappedInput.isScreenTouchHeld(x, y)) {
+@@ -383,6 +426,12 @@ void OnPageHighlightActivity::loop() {
+     activeEdge = -1;
+     dragging.store(false);
+     releasePending = false;
++#if FREEINK_DEVICE_X4PRO
++    if (highlightWriteTicket) {
++      requestUpdate();
++      return;
++    }
++#endif
+     if (failed)
+       requestUpdate();
+     else {
+@@ -441,45 +490,105 @@ void OnPageHighlightActivity::loop() {
+       return;
+     }
+     if (const auto item = toolbar.indexAt(x, y)) {
+-      const auto action = HighlightToolbar::Actions[*item];
+-      switch (action) {
+-        case HighlightToolbar::Action::LightGrey:
+-        case HighlightToolbar::Action::DarkGrey:
+-        case HighlightToolbar::Action::Green:
+-        case HighlightToolbar::Action::Solid: {
+-          RenderLock lock(*this);
+-          if (CLIPPINGS.setColor(index, static_cast<ClippingColor>(action))) {
+-            finish();
+-          } else {
+-            failed = true;
+-            requestUpdate();
+-          }
+-          break;
+-        }
+-        case HighlightToolbar::Action::Share:
+-          workflowy::shareClippings(index);
+-          finish();
+-          break;
+-        case HighlightToolbar::Action::Edit:
+-          returnAction(true);
+-          break;
+-        case HighlightToolbar::Action::Delete: {
+-          RenderLock lock(*this);
+-          if (CLIPPINGS.removeClippingAt(index))
+-            finish();
+-          else {
+-            failed = true;
+-            requestUpdate();
+-          }
+-          break;
+-        }
+-      }
++      applyToolbarAction(HighlightToolbar::Actions[*item]);
+     } else if (!contains(firstHandle, x, y, 14) && !contains(lastHandle, x, y, 14))
+       finish();
+   } else
+     ignoreOpeningRelease = false;
+ }
+
++void OnPageHighlightActivity::applyToolbarAction(const HighlightToolbar::Action action) {
++  switch (action) {
++    case HighlightToolbar::Action::LightGrey:
++    case HighlightToolbar::Action::DarkGrey:
++    case HighlightToolbar::Action::Green:
++    case HighlightToolbar::Action::Solid: {
++      RenderLock lock(*this);
++#if FREEINK_DEVICE_X4PRO
++      highlightWrite::Request save;
++      save.kind = highlightWrite::Request::Kind::Color;
++      save.index = index;
++      save.color = static_cast<ClippingColor>(action);
++      const uint32_t ticket = highlightWrite::submit(std::move(save));
++      saveFailed = failed = !ticket;
++      if (ticket) {
++        setResult(HighlightPageAction{false, static_cast<uint16_t>(index), 0, 0, pageOffset, false, ticket,
++                                      static_cast<uint8_t>(action)});
++        finish();
++      } else {
++        requestUpdate();
++      }
++#else
++      if (CLIPPINGS.setColor(index, static_cast<ClippingColor>(action))) {
++        finish();
++      } else {
++        failed = true;
++        requestUpdate();
++      }
++#endif
++      break;
++    }
++    case HighlightToolbar::Action::Share:
++      workflowy::shareClippings(index);
++      finish();
++      break;
++    case HighlightToolbar::Action::Edit:
++      returnAction(true);
++      break;
++    case HighlightToolbar::Action::Delete: {
++      RenderLock lock(*this);
++      if (CLIPPINGS.removeClippingAt(index))
++        finish();
++      else {
++        failed = true;
++        requestUpdate();
++      }
++      break;
++    }
++  }
++}
++
++#if FREEINK_DEVICE_X4PRO
++bool OnPageHighlightActivity::processProvisional() {
++  const auto published = highlightWrite::publishedResult(provisional->ticket);
++  if (published && published->status != ClippingStore::AddResult::Added) {
++    // The parent owns failure messaging. Do not edit or delete a nonexistent
++    // record in response to a choice made against the temporary one.
++    finish();
++    return true;
++  }
++  int x = 0, y = 0;
++  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
++    finish();
++    return true;
++  }
++  if (mappedInput.wasScreenTapped(x, y)) {
++    if (const auto slot = toolbar.indexAt(x, y)) {
++      RenderLock lock(*this);
++      queuedProvisionalAction = HighlightToolbar::Actions[*slot];
++      requestUpdate();
++    } else {
++      finish();
++      return true;
++    }
++  }
++  if (!published || (queuedProvisionalAction && highlightWrite::busy())) return true;
++  index = published->index;
++  {
++    RenderLock lock(*this);
++    provisional.reset();
++    if (!queuedProvisionalAction && pageLoader && readerContext) page = pageLoader(readerContext, 0, hint);
++  }
++  if (const auto action = std::exchange(queuedProvisionalAction, std::nullopt)) {
++    applyToolbarAction(*action);
++  } else {
++    RenderLock lock(*this);
++    loadSavedRange();
++  }
++  return true;
++}
++#endif
++
+ void OnPageHighlightActivity::HandleSnapshot::capture(GfxRenderer& renderer, const Rect& handle, int stemY) {
+   rect = Rect{};
+   valid = true;
+@@ -499,12 +608,17 @@ void OnPageHighlightActivity::render(RenderLock&&) {
+   if (closeAfterAdjustment) return;
+   updateDrag();
+   paintedDragX.store(dragX.load()); paintedDragY.store(dragY.load());
++#if FREEINK_DEVICE_X4PRO
++  const auto* draft = provisional ? &*provisional : nullptr;
++#else
++  constexpr const void* draft = nullptr;
++#endif
+   const bool incremental = dragging.load() && dragFrameReady && firstSnapshot.valid && lastSnapshot.valid;
+   if (incremental && range.start == paintedRange.start && range.end == paintedRange.end) return;
+   if (incremental) {
+     lastSnapshot.restore(renderer);
+     firstSnapshot.restore(renderer);
+-  } else
++  } else if (!draft)
+     renderer.clearScreen();
+   if (page && !incremental) {
+     const GfxRenderer::TextWeightScope weight(renderer, SETTINGS.textWeightOffset());
+@@ -517,6 +631,9 @@ void OnPageHighlightActivity::render(RenderLock&&) {
+   firstHandle = Rect{};
+   lastHandle = Rect{};
+   Rect selection{};
++#if FREEINK_DEVICE_X4PRO
++  if (draft) selection = Rect{draft->bounds.x, draft->bounds.y, draft->bounds.width, draft->bounds.height};
++#endif
+   int firstStemY = 0, lastStemY = 0;
+   if (ready && wordCount) {
+     SelectionRibbon::paintDelta(
+@@ -598,11 +715,25 @@ void OnPageHighlightActivity::render(RenderLock&&) {
+       if (i >= toolbar.columns)
+         renderer.drawLine(button.x + 10, button.y, button.x + button.width - 10, button.y, 1, true);
+       const auto* selected = CLIPPINGS.clippingAt(index);
+-      toolbarIcon(renderer, button, HighlightToolbar::Actions[i], selected ? static_cast<int>(selected->color) : -1);
++      int selectionColor = selected ? static_cast<int>(selected->color) : -1;
++#if FREEINK_DEVICE_X4PRO
++      if (draft) {
++        selectionColor = draft->color;
++        if (queuedProvisionalAction && *queuedProvisionalAction <= HighlightToolbar::Action::Green)
++          selectionColor = static_cast<int>(*queuedProvisionalAction);
++      }
++#endif
++      toolbarIcon(renderer, button, HighlightToolbar::Actions[i], selectionColor);
+     }
+     // Counteract output inversion only for the floating controls.
+     renderer.preserveImagePolarity(card.x, card.y, width, height);
+   }
++#if FREEINK_DEVICE_X4PRO
++  if (draft || highlightWriteTicket || saveFailed)
++    renderer.drawText(SMALL_FONT_ID, 8, renderer.getScreenHeight() - 24,
++                      draft || highlightWriteTicket ? tr(STR_HIGHLIGHT_SAVING) : tr(STR_CLIPPING_FAILED));
++  else
++#endif
+   if (failed) renderer.drawText(SMALL_FONT_ID, 8, renderer.getScreenHeight() - 24, tr(STR_HIGHLIGHT_EDIT_UNAVAILABLE));
+   paintedRange = range;
+   dragFrameReady = dragging.load();
+diff --git a/src/activities/reader/OnPageHighlightActivity.h b/src/activities/reader/OnPageHighlightActivity.h
+index 80aa36849d20618fbef8f90f04b8e295df6a51f8..dfc1ce11739664c7d8629e5818b01ab6251ba20e 100644
+--- a/src/activities/reader/OnPageHighlightActivity.h
++++ b/src/activities/reader/OnPageHighlightActivity.h
+@@ -19,6 +19,14 @@ class OnPageHighlightActivity final : public Activity {
+   OnPageHighlightActivity(GfxRenderer& renderer, MappedInputManager& input, std::shared_ptr<Epub> book,
+                           std::unique_ptr<Page> page, size_t clippingIndex, int left, int top, float hint,
+                           void* readerContext = nullptr, PageLoader pageLoader = nullptr);
++#if FREEINK_DEVICE_X4PRO
++  struct ProvisionalClipping {
++    uint32_t ticket;
++    HighlightToolbar::Bounds bounds;
++    uint8_t color;
++  };
++  void openProvisional(const ProvisionalClipping& clipping) { provisional = clipping; }
++#endif
+   void onEnter() override;
+   void loop() override;
+   bool skipLoopDelay() override { return dragging.load(); }
+@@ -27,6 +35,9 @@ class OnPageHighlightActivity final : public Activity {
+   bool allowFrontlightPanelGesture() const override { return false; }
+
+  private:
++#if defined(SIMULATOR)
++  friend struct ClippingSelectionSmokeTest;
++#endif
+   struct Word {
+     Rect rect{};
+     uint32_t start = 0, end = 0;
+@@ -65,6 +76,13 @@ class OnPageHighlightActivity final : public Activity {
+   bool closeAfterAdjustment = false;
+   OnPageHighlightRange paintedRange{};
+   bool ready = false, failed = false;
++#if FREEINK_DEVICE_X4PRO
++  uint32_t highlightWriteTicket = 0;
++  bool pendingRangeSave = false, saveFailed = false;
++  std::optional<ProvisionalClipping> provisional;
++  std::optional<HighlightToolbar::Action> queuedProvisionalAction;
++  bool processProvisional();
++#endif
+   bool mapLines = false;
+   uint32_t originalChapterLength = 0;
+   int activeEdge = -1;
+@@ -73,6 +91,8 @@ class OnPageHighlightActivity final : public Activity {
+   std::atomic<int> dragX{0}, dragY{0};
+   std::atomic<int> paintedDragX{0}, paintedDragY{0};
+   bool releasePending = false, ignoreOpeningRelease = true;
++  void loadSavedRange();
++  void applyToolbarAction(HighlightToolbar::Action action);
+   void updateDrag();
+   void saveRange();
+   bool buildWords();
+diff --git a/src/activities/reader/ReadestBackgroundPosition.h b/src/activities/reader/ReadestBackgroundPosition.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6eb9cf8af5934026196f85ee51cb383773598904
+--- /dev/null
++++ b/src/activities/reader/ReadestBackgroundPosition.h
+@@ -0,0 +1,15 @@
++#pragma once
++
++#include <ProgressMapper.h>
++
++#include <cstdint>
++#include <string>
++
++struct ReadestBackgroundPosition {
++  CrossPointPosition position{.valid = false};
++  int64_t updatedAtMs = 0;
++  int percent = 0;
++  bool approximate = false;
++  std::string chapter;
++  std::string opening;
++};
+diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
+index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07bc052628b 100644
+--- a/src/activities/reader/ReadestSyncActivity.cpp
++++ b/src/activities/reader/ReadestSyncActivity.cpp
+@@ -10,6 +10,7 @@
+ #include <MD5Builder.h>
+ #include <Memory.h>
+ #include <WiFi.h>
++#include <freertos/task.h>
+
+ #include <algorithm>
+ #include <cstdio>
+@@ -63,6 +64,7 @@ constexpr unsigned long AUTO_RETURN_DELAY_MS = 2000;
+ constexpr unsigned long AUTO_SYNC_WIFI_TIMEOUT_MS = 8000;
+ // Text taken at a reading position to find the same spot in the other copy.
+ constexpr size_t POSITION_SNIPPET_CHARS = 64;
++std::atomic<bool> backgroundActive{false};
+
+ void wifiOff() {
+   WiFi.disconnect(false);
+@@ -193,6 +195,184 @@ uint8_t ReadestSyncActivity::decodeBootOrientation(const uint32_t payload) {
+                                                                    : CrossPointSettings::ORIENTATION_COUNT;
+ }
+
++std::unique_ptr<ReadestSyncActivity> ReadestSyncActivity::backgroundJob;
++std::atomic<uint32_t> ReadestSyncActivity::readerInputRevision{0};
++
++bool ReadestSyncActivity::canStartAuthenticatedBackground() {
++  // The simulator only runs mocked sync; never attempt live account traffic.
++#ifdef SIMULATOR
++  return false;
++#else
++  return ReadestClient::hasVerifiedTlsTrust();
++#endif
++}
++
++ReadestSyncActivity::BackgroundFeedback ReadestSyncActivity::startBackground(
++    GfxRenderer& renderer, MappedInputManager& input, const std::string& path,
++    const EpubReaderUtils::Progress& progress, const bool haveProgress, const uint8_t defaultHighlightColor) {
++  const bool hasAccount = READEST_STORE.hasCredentials();
++  if (!supportsBackground() || !hasAccount || path.empty()) return BackgroundFeedback::Failed;
++  if (!canStartAuthenticatedBackground()) return BackgroundFeedback::SecureTransportUnavailable;
++  if (backgroundJob) return BackgroundFeedback::Syncing;
++  // Unlike the legacy reboot, don't evict the reading font or wait on display
++  // updates to make space. The transport also independently checks heap.
++  if (ESP.getFreeHeap() < 52000 || ESP.getMaxAllocHeap() < 22000) return BackgroundFeedback::LowMemory;
++  auto job = makeUniqueNoThrow<ReadestSyncActivity>(renderer, input, path, CrossPointSettings::ORIENTATION_COUNT);
++  if (!job) return BackgroundFeedback::LowMemory;
++  if (!job->client.requireVerifiedTls()) return BackgroundFeedback::SecureTransportUnavailable;
++  job->client.setCancellationFlag(&job->backgroundCancelled);
++  job->backgroundClippings = makeUniqueNoThrow<ClippingStore>();
++  if (!job->backgroundClippings) return BackgroundFeedback::LowMemory;
++  job->backgroundMode = true;
++  job->backgroundProgress = progress;
++  job->haveBackgroundProgress = haveProgress;
++  job->backgroundDefaultColor = defaultHighlightColor;
++  job->backgroundInputRevision = readerInputRevision.load(std::memory_order_relaxed);
++  job->backgroundRunning.store(true, std::memory_order_relaxed);
++  // Make ownership global before the worker starts; no callback retains a
++  // reader Activity pointer, and the task releases ownership only via poll.
++  backgroundJob = std::move(job);
++  if (xTaskCreate(backgroundTaskEntry, "ReadestSync", 12288, backgroundJob.get(),
++                  tskIDLE_PRIORITY, nullptr) != pdPASS) {
++    backgroundJob.reset();
++    return BackgroundFeedback::LowMemory;
++  }
++  backgroundActive.store(true, std::memory_order_relaxed);
++  return BackgroundFeedback::Syncing;
++}
++
++void ReadestSyncActivity::noteBackgroundReaderInput() {
++  readerInputRevision.fetch_add(1, std::memory_order_relaxed);
++}
++
++bool ReadestSyncActivity::readerChangedDuringBackground() const {
++  return backgroundMode && (backgroundCancelled.load(std::memory_order_relaxed) ||
++      backgroundInputRevision != readerInputRevision.load(std::memory_order_relaxed));
++}
++
++bool ReadestSyncActivity::backgroundBusy() { return backgroundActive.load(std::memory_order_relaxed); }
++
++void ReadestSyncActivity::cancelBackground() {
++  if (backgroundJob) backgroundJob->backgroundCancelled.store(true, std::memory_order_relaxed);
++}
++
++void ReadestSyncActivity::settleBackground() { pollBackground(std::string{}); }
++
++ReadestSyncActivity::BackgroundFeedback ReadestSyncActivity::pollBackground(
++    const std::string& currentPath, ReadestBackgroundPosition* offer) {
++  if (!backgroundJob) return BackgroundFeedback::None;
++  auto& job = *backgroundJob;
++  const bool running = job.backgroundRunning.load(std::memory_order_acquire);
++  auto clippingStage = job.backgroundClipGrant.load(std::memory_order_acquire);
++  if (clippingStage == ClipGrant::Sealed) {
++    // Publish before the worker makes its position request. New local edits
++    // need not wait through the network round trip to Readest for progress.
++    bool clipsCommitted = false;
++    {
++      RenderLock lock(RenderLock::Mode::Try);
++      if (!lock.ownsLock()) return BackgroundFeedback::None;
++      clipsCommitted = CLIPPINGS.commitBackgroundWrite(*job.backgroundClippings);
++    }
++    const bool linksPublished = clipsCommitted && ReadestLinks::publishStaged(job.localHash);
++    if (!linksPublished) ReadestLinks::discardStaged(job.localHash);
++    clippingStage = linksPublished ? ClipGrant::Published : ClipGrant::Failed;
++    job.backgroundClipGrant.store(clippingStage, std::memory_order_release);
++  }
++  if (running) {
++    if (currentPath == job.epubPath && !job.backgroundCancelled.load(std::memory_order_relaxed) &&
++        clippingStage == ClipGrant::Requested) {
++      RenderLock lock(RenderLock::Mode::Try);
++      if (lock.ownsLock() && CLIPPINGS.isLoadedFor(currentPath) && CLIPPINGS.beginBackgroundWrite(*job.backgroundClippings))
++        job.backgroundClipGrant.store(ClipGrant::Granted, std::memory_order_release);
++    }
++    return BackgroundFeedback::None;
++  }
++  if (clippingStage == ClipGrant::Granted) {
++    RenderLock lock(RenderLock::Mode::Try);
++    if (!lock.ownsLock()) return BackgroundFeedback::None;
++    CLIPPINGS.discardBackgroundWrite(*job.backgroundClippings);
++  }
++  if (clippingStage == ClipGrant::Failed) job.backgroundFeedback = BackgroundFeedback::Failed;
++  const bool show = currentPath == job.epubPath && !job.backgroundCancelled.load(std::memory_order_relaxed);
++  if (job.backgroundFeedback == BackgroundFeedback::RemotePosition && job.readerChangedDuringBackground())
++    job.backgroundFeedback = BackgroundFeedback::PositionChanged;
++  if (show && offer && job.backgroundFeedback == BackgroundFeedback::RemotePosition)
++    *offer = std::move(job.backgroundOffer);
++  const auto feedback = show ? job.backgroundFeedback : BackgroundFeedback::None;
++  backgroundJob.reset();
++  backgroundActive.store(false, std::memory_order_relaxed);
++  return feedback;
++}
++
++bool ReadestSyncActivity::startBackgroundBatch() {
++  backgroundClipGrant.store(ClipGrant::Requested, std::memory_order_release);
++  const auto started = millis();
++  while (backgroundClipGrant.load(std::memory_order_acquire) != ClipGrant::Granted) {
++    if (backgroundCancelled.load(std::memory_order_relaxed) || millis() - started > 6000) return false;
++    delay(25);
++  }
++  return !backgroundCancelled.load(std::memory_order_relaxed) && backgroundClippings->startBackgroundBatch();
++}
++
++bool ReadestSyncActivity::awaitBackgroundPublication() {
++  backgroundClippings->cleanupBackgroundBatch();
++  backgroundClipGrant.store(ClipGrant::Sealed, std::memory_order_release);
++  const auto started = millis();
++  while (true) {
++    switch (backgroundClipGrant.load(std::memory_order_acquire)) {
++      case ClipGrant::Published: return true;
++      case ClipGrant::Failed: return false;
++      default: break;
++    }
++    if (backgroundCancelled.load(std::memory_order_relaxed) || millis() - started > 6000) return false;
++    delay(25);
++  }
++}
++
++void ReadestSyncActivity::backgroundTaskEntry(void* context) {
++  auto& job = *static_cast<ReadestSyncActivity*>(context);
++  job.runBackground();
++  job.backgroundClippings->cleanupBackgroundBatch();
++  // Only the private work cache is ephemeral. Do not retain duplicate per-book
++  // metadata forever or remove anything underneath the active EPUB.
++  const auto backgroundCache = job.epub ? job.epub->getCachePath() : std::string{};
++  job.readestEpub.reset();
++  job.epub.reset();
++  if (!backgroundCache.empty()) Storage.removeDir(backgroundCache.c_str());
++  if (job.wifiActivated) wifiOff();
++  // pollBackground can free job immediately after observing this store.
++  job.backgroundRunning.store(false, std::memory_order_release);
++  vTaskDelete(nullptr);
++}
++
++void ReadestSyncActivity::runBackground() {
++  // Keep the current connection if one is already up; when disconnected only
++  // use the last known network. Never open a network picker behind the reader.
++  if (!hasActiveStationWifiConnection()) {
++    if (WiFi.getMode() != WIFI_OFF) {
++      // A foreground connection/host owns this radio. Never reconfigure it
++      // or turn it off just because background reading sync was requested.
++      backgroundFeedback = BackgroundFeedback::ConnectWifi;
++      return;
++    }
++    const auto credential = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
++    if (!credential) { backgroundFeedback = BackgroundFeedback::ConnectWifi; return; }
++    WiFi.persistent(false);
++    if (!WiFi.mode(WIFI_STA)) { backgroundFeedback = BackgroundFeedback::ConnectWifi; return; }
++    wifiActivated = true;
++    WiFi.begin(credential->ssid.c_str(), credential->password.empty() ? nullptr : credential->password.c_str());
++    const unsigned long start = millis();
++    while (!backgroundCancelled.load(std::memory_order_relaxed) && !hasActiveStationWifiConnection() &&
++           millis() - start < AUTO_SYNC_WIFI_TIMEOUT_MS) delay(100);
++    if (!hasActiveStationWifiConnection()) { backgroundFeedback = BackgroundFeedback::ConnectWifi; return; }
++  }
++  if (!backgroundCancelled.load(std::memory_order_relaxed)) runSync();
++}
++
++ClippingStore& ReadestSyncActivity::syncClippings() {
++  return backgroundMode ? *backgroundClippings : CLIPPINGS;
++}
++
+ void ReadestSyncActivity::onEnter() {
+   Activity::onEnter();
+
+@@ -283,6 +463,7 @@ void ReadestSyncActivity::onWifiSelectionComplete(const bool success) {
+ }
+
+ void ReadestSyncActivity::setStatus(const char* message) {
++  if (backgroundMode) return;
+   if (sleepMode) {
+     abortIfPowerPressed();
+     return;
+@@ -297,6 +478,12 @@ void ReadestSyncActivity::setStatus(const char* message) {
+ }
+
+ void ReadestSyncActivity::fail(std::string detail) {
++  if (backgroundMode) {
++    LOG_ERR("RDS", "Background sync: %s", detail.c_str());
++    state = FAILED;
++    backgroundFeedback = BackgroundFeedback::Failed;
++    return;
++  }
+   if (sleepMode) {
+     LOG_ERR("RDS", "Auto-sync failed: %s", detail.c_str());
+     state = FAILED;
+@@ -312,10 +499,22 @@ void ReadestSyncActivity::fail(std::string detail) {
+ }
+
+ void ReadestSyncActivity::runSync() {
+-  epub = std::make_shared<Epub>(epubPath, "/.crosspoint");
++  // A metadata cache can repair a torn file even in read mode. Isolate any
++  // such repair/build from the active reader's layout and progress namespace.
++  constexpr char backgroundCache[] = "/.crashink/.readest/active-reader-cache";
++  if (backgroundMode) {
++    Storage.mkdir("/.crashink");
++    Storage.mkdir("/.crashink/.readest");
++    Storage.mkdir(backgroundCache);
++    auto detached = makeUniqueNoThrow<Epub>(epubPath, backgroundCache);
++    if (!detached) { fail(tr(STR_READEST_ERR_MEMORY)); return; }
++    epub = std::move(detached);
++  } else {
++    epub = std::make_shared<Epub>(epubPath, "/.crosspoint");
++  }
+   epub->setupCacheDir();
+   // Metadata only: spine/TOC lookups and chapter streaming need no CSS or layout.
+-  if (!epub->load(false, true, Epub::XLocationLoadMode::Immediate, true)) {
++  if (!epub->load(backgroundMode, true, Epub::XLocationLoadMode::Immediate, true)) {
+     LOG_ERR("RDS", "Failed to load epub %s", epubPath.c_str());
+     epub.reset();
+     fail(tr(STR_READEST_OPEN_BOOK_FAILED));
+@@ -357,6 +556,7 @@ void ReadestSyncActivity::runSync() {
+     state = FAILED;
+     return;
+   }
++  if (backgroundMode) { backgroundFeedback = BackgroundFeedback::ChooseBook; return; }
+   showChooser();
+ }
+
+@@ -435,15 +635,18 @@ void ReadestSyncActivity::removeLegacyReadestCopies() {
+ }
+
+ void ReadestSyncActivity::syncWithBook(const ReadestBook& book) {
+-  if (!CLIPPINGS.loadForBook(epubPath, epub->getTitle(), epub->getAuthor(), "epub")) {
++  if (!backgroundMode && !CLIPPINGS.loadForBook(epubPath, epub->getTitle(), epub->getAuthor(), "epub")) {
+     fail(tr(STR_READEST_OPEN_BOOK_FAILED));
+     return;
+   }
+-  removeLegacyReadestCopies();
++  if (!backgroundMode) removeLegacyReadestCopies();
++  if (backgroundMode && backgroundCancelled.load(std::memory_order_relaxed)) return;
+   openReadestCopy(book);
+
+   HighlightCounts counts;
+   if (!syncHighlights(book, counts)) return;
++  if (backgroundMode && (counts.skipped || readestCopyMissing)) backgroundFeedback = BackgroundFeedback::Partial;
++  if (backgroundMode && backgroundCancelled.load(std::memory_order_relaxed)) return;
+   setStatus(tr(STR_READEST_SYNCING_POSITION));
+
+   LOG_INF("RDS", "Sync done: pulled=%d pushed=%d removedHere=%d removedThere=%d skipped=%d", counts.pulled,
+@@ -459,6 +662,11 @@ void ReadestSyncActivity::syncWithBook(const ReadestBook& book) {
+ }
+
+ void ReadestSyncActivity::finishPositionSync(std::string position) {
++  if (backgroundMode) {
++    if (positionSyncFailed) backgroundFeedback = BackgroundFeedback::Failed;
++    else if (backgroundFeedback == BackgroundFeedback::None) backgroundFeedback = BackgroundFeedback::Complete;
++    return;
++  }
+   std::string detail = syncSummary;
+   if (!position.empty()) detail += "\n" + position;
+   if (readestCopyMissing) detail += "\n" + std::string(tr(STR_READEST_COPY_MISSING));
+@@ -482,7 +690,7 @@ void ReadestSyncActivity::finishPositionSync(std::string position) {
+ }
+
+ bool ReadestSyncActivity::locatePulledText(const ReadestNote& note, PulledText& out) {
+-  out.color = readest::highlightShade(note.color, SETTINGS.highlightColor);
++  out.color = readest::highlightShade(note.color, backgroundMode ? backgroundDefaultColor : SETTINGS.highlightColor);
+   // Find Readest's text in the device copy, starting at the same relative
+   // spot of the book as in Readest's copy and widening to the whole book.
+   float hint = -1.0f;
+@@ -512,7 +720,7 @@ bool ReadestSyncActivity::addPulledClipping(const PulledText& pulled) {
+   const std::string chapterTitle = tocIndex >= 0 ? epub->getTocItem(tocIndex).title : "";
+
+   const auto addResult =
+-      CLIPPINGS.addClipping(static_cast<uint16_t>(pulled.spine), page, page, VIRTUAL_PAGE_COUNT, 0, 0,
++      syncClippings().addClipping(static_cast<uint16_t>(pulled.spine), page, page, VIRTUAL_PAGE_COUNT, 0, 0,
+                             countWords(pulled.text), chapterTitle.c_str(), UINT16_MAX, pulled.text, UINT16_MAX,
+                             pulled.source.valid() ? CLIPPING_READEST_SOURCE_SIGNATURE : 0, nullptr,
+                             static_cast<ClippingColor>(pulled.color), pulled.source.first, pulled.source.end);
+@@ -533,6 +741,13 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+     return false;
+   }
+
++  // Wait for a live snapshot only after the network lookup, download and
++  // notes fetch. Existing on-device saves remain available during that wait.
++  if (backgroundMode && !startBackgroundBatch()) {
++    fail(tr(STR_READEST_SAVE_FAILED));
++    return false;
++  }
++
+   std::vector<ReadestLinks::Link> links;
+   int linksVersion = ReadestLinks::KEY_VERSION;
+   const bool hadLinks = ReadestLinks::load(localHash, links, linksVersion);
+@@ -545,17 +760,17 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+     bool remove = false;
+     bool silent = false;  // removal is a repair, not a user deletion
+   };
+-  std::vector<LocalClip> local(CLIPPINGS.clippingCount());
++  std::vector<LocalClip> local(syncClippings().clippingCount());
+   {
+     std::string text;
+     for (size_t i = 0; i < local.size(); ++i) {
+       text.clear();
+-      if (!CLIPPINGS.readClippingText(i, text)) {
++      if (!syncClippings().readClippingText(i, text)) {
+         fail(tr(STR_READEST_READ_CLIPPINGS_FAILED));
+         return false;  // A failed read is not an intentional local deletion.
+       }
+       local[i].keyHash = keyHashFor(text);
+-      const Clipping* clipping = CLIPPINGS.clippingAt(i);
++      const Clipping* clipping = syncClippings().clippingAt(i);
+       local[i].pulledStyle = clipping && clippingIsReadestImport(*clipping);
+     }
+   }
+@@ -631,14 +846,14 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+       continue;
+     }
+     local[static_cast<size_t>(li)].claimed = true;
+-    const auto* clip = CLIPPINGS.clippingAt(static_cast<size_t>(li));
++    const auto* clip = syncClippings().clippingAt(static_cast<size_t>(li));
+     const auto shade = static_cast<uint8_t>(clip->color);
+     if ((link.color <= 4 && shade != link.color) || (remote[r].color == HIGHLIGHT_COLOR || readest::isLegacyOrange(remote[r].color))) {
+       toRecolor.emplace_back(r, shade); // local edit or legacy grey migration
+       link.color = shade;
+     } else {
+       link.color = readest::highlightShade(remote[r].color, shade);
+-      if (link.color != shade && !CLIPPINGS.setColor(static_cast<size_t>(li), static_cast<ClippingColor>(link.color))) {
++      if (link.color != shade && !syncClippings().setColor(static_cast<size_t>(li), static_cast<ClippingColor>(link.color))) {
+         fail(tr(STR_READEST_SAVE_FAILED)); return false;
+       }
+     }
+@@ -657,7 +872,7 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+         // Upgrade in place: keep the annotation, note, shade, timestamp and
+         // remote identity; only a verified range in this exact spine is saved.
+         if (fresh.source.valid() && fresh.spine == clip->spineIndex && fresh.keyHash == link.localHash)
+-          CLIPPINGS.verifyReadestSourceRange(li, fresh.source.first, fresh.source.end);
++          syncClippings().verifyReadestSourceRange(li, fresh.source.first, fresh.source.end);
+       }
+     }
+     nextLinks.push_back(link);
+@@ -675,8 +890,8 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+         continue;  // the device clipping stays unclaimed and is pushed again
+       }
+       local[static_cast<size_t>(li)].claimed = true;
+-      const auto shade = readest::highlightShade(remote[r].color, static_cast<uint8_t>(CLIPPINGS.clippingAt(li)->color));
+-      if (!CLIPPINGS.setColor(li, static_cast<ClippingColor>(shade))) { fail(tr(STR_READEST_SAVE_FAILED)); return false; }
++      const auto shade = readest::highlightShade(remote[r].color, static_cast<uint8_t>(syncClippings().clippingAt(li)->color));
++      if (!syncClippings().setColor(li, static_cast<ClippingColor>(shade))) { fail(tr(STR_READEST_SAVE_FAILED)); return false; }
+       nextLinks.push_back({remote[r].id, remoteKeys[r], remoteKeys[r], shade});
+       continue;
+     }
+@@ -700,7 +915,7 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+     const int li = claimLocal(pulledText.keyHash);
+     if (li >= 0) {
+       local[static_cast<size_t>(li)].claimed = true;
+-      if (!CLIPPINGS.setColor(li, static_cast<ClippingColor>(pulledText.color))) { fail(tr(STR_READEST_SAVE_FAILED)); return false; }
++      if (!syncClippings().setColor(li, static_cast<ClippingColor>(pulledText.color))) { fail(tr(STR_READEST_SAVE_FAILED)); return false; }
+       nextLinks.push_back({remote[r].id, remoteKeys[r], pulledText.keyHash, pulledText.color});
+       continue;
+     }
+@@ -717,6 +932,7 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+   JsonArray notes = batch.to<JsonArray>();
+   size_t batchCount = 0;
+   const auto flush = [&]() -> bool {
++    if (backgroundMode && backgroundCancelled.load(std::memory_order_relaxed)) return false;
+     if (batchCount == 0) return true;
+     std::string json;
+     serializeJson(batch, json);
+@@ -735,9 +951,9 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+   text.reserve(CLIPPING_TEXT_RESERVE);
+   for (size_t i = 0; i < local.size(); ++i) {
+     if (local[i].claimed || local[i].remove || local[i].keyHash.empty()) continue;
+-    const Clipping* clipping = CLIPPINGS.clippingAt(i);
++    const Clipping* clipping = syncClippings().clippingAt(i);
+     text.clear();
+-    if (!clipping || !CLIPPINGS.readClippingText(i, text)) continue;
++    if (!clipping || !syncClippings().readClippingText(i, text)) continue;
+
+     // Where the clipping sits in the device copy picks the starting chapter
+     // and breaks ties between repeated passages; the match itself is text.
+@@ -848,12 +1064,12 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+     removing++;
+     if (!local[i].silent) removingVisible++;
+   }
+-  if (removing > 0 && local.size() == CLIPPINGS.clippingCount() && CLIPPINGS.removeClippings(removeFlags)) {
++  if (removing > 0 && local.size() == syncClippings().clippingCount() && syncClippings().removeClippings(removeFlags)) {
+     counts.removedHere += removingVisible;
+   } else if (removing > 0) {
+     for (size_t i = local.size(); i-- > 0;) {
+       if (!local[i].remove) continue;
+-      if (CLIPPINGS.removeClippingAt(i)) {
++      if (syncClippings().removeClippingAt(i)) {
+         if (!local[i].silent) counts.removedHere++;
+       } else {
+         LOG_ERR("RDS", "Failed to remove clipping %u", static_cast<unsigned>(i));
+@@ -893,11 +1109,26 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+       link.color = 255;
+       for (const auto& previous : links) if (previous.id == link.id) { link.color = previous.color; break; }
+     }
+-  if (!CLIPPINGS.saveToFile()) {
++  if (!syncClippings().saveToFile()) {
+     fail(tr(STR_READEST_SAVE_FAILED));
+     return false;
+   }
+-  ReadestLinks::save(localHash, nextLinks);
++  if (backgroundMode) {
++    if (!backgroundClippings->sealBackgroundBatch()) {
++      fail(tr(STR_READEST_SAVE_FAILED));
++      return false;
++    }
++    if (!ReadestLinks::stage(localHash, nextLinks)) {
++      fail(tr(STR_READEST_SAVE_FAILED));
++      return false;
++    }
++    if (!awaitBackgroundPublication()) {
++      fail(tr(STR_READEST_SAVE_FAILED));
++      return false;
++    }
++  } else {
++    ReadestLinks::save(localHash, nextLinks);
++  }
+   return true;
+ }
+
+@@ -908,7 +1139,9 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book) {
+     return std::string(tr(STR_READEST_POS_UNAVAILABLE)) + (detail.empty() ? "" : "\n" + detail);
+   };
+   EpubReaderUtils::Progress progress;
+-  const bool haveLocalPosition = EpubReaderUtils::loadProgress(*epub, progress, "RDS");
++  const bool haveLocalPosition = backgroundMode ? haveBackgroundProgress
++                                               : EpubReaderUtils::loadProgress(*epub, progress, "RDS");
++  if (backgroundMode) progress = backgroundProgress;
+   if (!haveLocalPosition) {
+     progress = {};
+     LOG_ERR("RDS", "Local position unavailable; attempting remote restore");
+@@ -1030,6 +1263,19 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book) {
+   if (action == ReadestPositionPolicy::Action::None && !conflictingTie) return tr(STR_READEST_POS_IN_SYNC);
+   if (action == ReadestPositionPolicy::Action::Download || action == ReadestPositionPolicy::Action::Unavailable ||
+       conflictingTie) {
++    if (backgroundMode) {
++      // Only a user-initiated position review may move the opened reader.
++      if (readerChangedDuringBackground()) {
++        backgroundFeedback = BackgroundFeedback::PositionChanged;
++      } else {
++        const int toc = epub->getTocIndexForSpineIndex(remotePos.spineIndex);
++        const float percent = remote.fraction >= 0 ? remote.fraction : remotePct;
++        backgroundOffer = {remotePos, remote.updatedAtMs, percentOf(percent), approximate || !readableAnchor,
++                           toc >= 0 ? epub->getTocItem(toc).title : tr(STR_UNKNOWN_CHAPTER), std::move(remoteOpening)};
++        backgroundFeedback = BackgroundFeedback::RemotePosition;
++      }
++      return tr(STR_READEST_POSITION_KEPT);
++    }
+     const bool uncertain = (haveLocalPosition && progress.updatedAtMs <= 0 && remote.found) ||
+         ReadestPositionPolicy::needsPositionDecision(
+         action, conflictingTie, remotePos.hasVisibleTextOffset && readableAnchor,
+@@ -1105,6 +1351,10 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book) {
+     }
+     if (!nativeLocation.empty() && ChapterXPathResolver::findXPathForCfi(readestEpub, nativeLocation) != readestXPath)
+       nativeLocation.clear(); // Never send a native anchor that disagrees with its XP.
++    if (backgroundMode && (progress.updatedAtMs <= 0 || readerChangedDuringBackground())) {
++      backgroundFeedback = BackgroundFeedback::PositionChanged;
++      return tr(STR_READEST_POSITION_KEPT);
++    }
+     const int64_t uploadTime = progress.updatedAtMs > 0 ? progress.updatedAtMs : halClock.utcNowMs();
+     const auto pushed = client.pushProgress(book, readestXPath, localKo.percentage, uploadTime, nativeLocation);
+     if (pushed != ReadestClient::OK) {
+diff --git a/src/activities/reader/ReadestSyncActivity.h b/src/activities/reader/ReadestSyncActivity.h
+index cda5b9df5dce0c00357b62a100c126911d99a45b..8d8b7dfef6c9b5c486cad6faa625e5d725262a96 100644
+--- a/src/activities/reader/ReadestSyncActivity.h
++++ b/src/activities/reader/ReadestSyncActivity.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include <Epub.h>
+
++#include <atomic>
+ #include <cstdint>
+ #include <memory>
+ #include <string>
+@@ -9,6 +10,10 @@
+
+ #include "ChapterXPathResolver.h"
+ #include "CrossPointSettings.h"
++#include "ClippingStore.h"
++#include "EpubReaderUtils.h"
++#include "readest/ReadestBookMap.h"
++#include "ReadestBackgroundPosition.h"
+ #include "ProgressMapper.h"
+ #include "activities/Activity.h"
+ #include "activities/ScreenTransitionRefresh.h"
+@@ -57,6 +62,26 @@ class ReadestSyncActivity final : public Activity {
+   ReadestSyncActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, SleepSyncTag, uint32_t autoSyncWhen)
+       : Activity("ReadestSync", renderer, mappedInput), sleepMode(true), autoSyncWhen(autoSyncWhen) {}
+
++  enum class BackgroundFeedback : uint8_t {
++    None, Syncing, Complete, Partial, ConnectWifi, ChooseBook, RemotePosition, PositionChanged, Failed, LowMemory, SecureTransportUnavailable,
++  };
++  static constexpr bool supportsBackground() {
++#if FREEINK_DEVICE_X4PRO || defined(SIMULATOR_DEVICE_X4_PRO)
++    return true;
++#else
++    return false;
++#endif
++  }
++  static bool canStartAuthenticatedBackground();
++  static BackgroundFeedback startBackground(GfxRenderer& renderer, MappedInputManager& input,
++                                            const std::string& path, const EpubReaderUtils::Progress& progress,
++                                            bool haveProgress, uint8_t defaultHighlightColor);
++  static BackgroundFeedback pollBackground(const std::string& currentPath, ReadestBackgroundPosition* offer = nullptr);
++  static void noteBackgroundReaderInput();
++  static bool backgroundBusy();
++  static void cancelBackground();
++  static void settleBackground();
++
+   static uint32_t encodeBootPayload(uint8_t orientation);
+   static uint8_t decodeBootOrientation(uint32_t payload);
+
+@@ -102,6 +127,26 @@ class ReadestSyncActivity final : public Activity {
+   void finishAutoSync(bool skipped);
+   bool powerPressedToSkip();
+   bool powerReleasedOnce = false;
++  static std::unique_ptr<ReadestSyncActivity> backgroundJob;
++  static std::atomic<uint32_t> readerInputRevision;
++  static void backgroundTaskEntry(void* context);
++  ClippingStore& syncClippings();
++  bool backgroundMode = false;
++  std::atomic<bool> backgroundRunning{false};
++  std::atomic<bool> backgroundCancelled{false};
++  BackgroundFeedback backgroundFeedback = BackgroundFeedback::None;
++  std::unique_ptr<ClippingStore> backgroundClippings;
++  enum class ClipGrant : uint8_t { Idle, Requested, Granted, Sealed, Published, Failed };
++  std::atomic<ClipGrant> backgroundClipGrant{ClipGrant::Idle};
++  bool startBackgroundBatch();
++  bool awaitBackgroundPublication();
++  EpubReaderUtils::Progress backgroundProgress;
++  bool haveBackgroundProgress = false;
++  uint8_t backgroundDefaultColor = 0;
++  uint32_t backgroundInputRevision = 0;
++  ReadestBackgroundPosition backgroundOffer;
++  bool readerChangedDuringBackground() const;
++  void runBackground();
+   bool connectQuietly();
+   void onWifiSelectionComplete(bool success);
+   void setStatus(const char* message);
+diff --git a/src/activities/settings/ReadestSettingsActivity.cpp b/src/activities/settings/ReadestSettingsActivity.cpp
+index ad858be6bbc2c48be8c37b602d87ca8844ae9fa3..c440815963a1cdbac5eb2f2f3c0f6fcdf296aad4 100644
+--- a/src/activities/settings/ReadestSettingsActivity.cpp
++++ b/src/activities/settings/ReadestSettingsActivity.cpp
+@@ -11,6 +11,7 @@
+ #include "CrossPointSettings.h"
+ #include "MappedInputManager.h"
+ #include "SilentRestart.h"
++#include "activities/reader/ReadestSyncActivity.h"
+ #include "activities/util/KeyboardEntryActivity.h"
+ #include "components/TouchHeaderBackButton.h"
+ #include "components/UITheme.h"
+@@ -152,6 +153,10 @@ void ReadestSettingsActivity::loop() {
+ }
+
+ void ReadestSettingsActivity::handleSelection() {
++  // A refresh rotates the account's token. Do not edit/sign out/clear the
++  // matching cache beneath a network task using the old account.
++  if (ReadestSyncActivity::backgroundBusy()) return;
++
+   if (selectedIndex == ROW_ACCOUNT) {
+     askEmail();
+   } else if (selectedIndex == ROW_CONNECT) {
+@@ -201,7 +206,8 @@ void ReadestSettingsActivity::buildListScreen(UiApp::ScreenType& screen) {
+   std::vector<std::string> values(MENU_ITEMS);
+   const std::string& email = READEST_STORE.getEmail();
+   values[ROW_ACCOUNT] = email.empty() ? tr(STR_NOT_SET) : email;
+-  values[ROW_CONNECT] = READEST_STORE.isConnected() ? tr(STR_READEST_CONNECTED) : tr(STR_READEST_NOT_CONNECTED);
++  values[ROW_CONNECT] = ReadestSyncActivity::backgroundBusy() ? tr(STR_READEST_SYNCING_BOOK)
++      : READEST_STORE.isConnected() ? tr(STR_READEST_CONNECTED) : tr(STR_READEST_NOT_CONNECTED);
+
+   std::vector<fui::ListItem> items;
+   items.reserve(MENU_ITEMS);
+diff --git a/src/clippings/HighlightMerge.cpp b/src/clippings/HighlightMerge.cpp
+index b7fd3db66d06d76506812c93948c2a9819c8d096..89999372050650825849bb1fcbdcfe2c71d9e88d 100644
+--- a/src/clippings/HighlightMerge.cpp
++++ b/src/clippings/HighlightMerge.cpp
+@@ -36,12 +36,12 @@ struct Plan {
+   bool merged = false;
+ };
+ bool plan(const std::shared_ptr<Epub>& book, uint16_t spine, uint16_t table, size_t index,
+-          const XPathTextLocation& location, Plan& result) {
++          const XPathTextLocation& location, Plan& result, ClippingStore& store) {
+   result.combined = location;
+   // The initiating occurrence and each absorbed record were validated
+   // against their concrete source ranges. The resulting union is located.
+   result.combined.ambiguous = false;
+-  const auto& records = CLIPPINGS.getClippings();
++  const auto& records = store.getClippings();
+   size_t candidates = 0;
+   for (size_t i = 0; i < records.size(); ++i)
+     if (i != index && records[i].spineIndex == spine && records[i].tableSelection == table &&
+@@ -65,7 +65,7 @@ bool plan(const std::shared_ptr<Epub>& book, uint16_t spine, uint16_t table, siz
+         !clippingHasSourceRange(clipping)) continue;
+     auto& candidate = ranges[used++];
+     candidate.index = i;
+-    if (!CLIPPINGS.readClippingText(i, other)) return false;
++    if (!store.readClippingText(i, other)) return false;
+     XPathTextLocation found;
+     const float hint = clipping.pageCount ? static_cast<float>(clipping.startPage) / clipping.pageCount : -1.0f;
+     if (ChapterXPathResolver::locateText(book, spine, other, hint, found) && found.total == location.total &&
+@@ -83,7 +83,7 @@ bool plan(const std::shared_ptr<Epub>& book, uint16_t spine, uint16_t table, siz
+       if (remove[candidate.index] || candidate.start == UINT32_MAX || candidate.start > combined.end ||
+           candidate.end < combined.start)
+         continue;
+-      if (!CLIPPINGS.readClippingText(candidate.index, other)) return false;
++      if (!store.readClippingText(candidate.index, other)) return false;
+       if (!sharesWord(other, candidate.start, std::max(candidate.start, combined.start),
+                       std::min(candidate.end, combined.end)))
+         continue;
+@@ -98,19 +98,19 @@ bool plan(const std::shared_ptr<Epub>& book, uint16_t spine, uint16_t table, siz
+   return true;
+ }
+ bool commit(const std::shared_ptr<Epub>& book, uint16_t spine, size_t& index, Plan& plan,
+-            std::optional<ClippingColor> color = std::nullopt) {
++            std::optional<ClippingColor> color, ClippingStore& store) {
+   std::string joined;
+   XPathSourceRange source;
+   if (!ChapterXPathResolver::extractText(book, spine, plan.combined, joined, &source) || joined.empty() ||
+       joined.size() > CLIPPING_TEXT_MAX || !source.valid())
+     return false;
+-  return CLIPPINGS.mergeClippingText(index, joined, plan.remove.get(), CLIPPINGS.clippingCount(), color,
++  return store.mergeClippingText(index, joined, plan.remove.get(), store.clippingCount(), color,
+                                      source.first, source.end);
+ }
+ }  // namespace
+ bool save(const std::shared_ptr<Epub>& book, uint16_t spine, size_t& index, XPathTextLocation& location,
+-          const std::string& text, std::optional<ClippingColor> color) {
+-  const auto* active = CLIPPINGS.clippingAt(index);
++          const std::string& text, std::optional<ClippingColor> color, ClippingStore& store) {
++  const auto* active = store.clippingAt(index);
+   if (!active || active->spineIndex != spine || location.loose || location.start > location.end || text.empty())
+     return false;
+   // The editor holds one strict visible location and adjusts its edges.
+@@ -122,24 +122,24 @@ bool save(const std::shared_ptr<Epub>& book, uint16_t spine, size_t& index, XPat
+       ChapterXPathResolver::extractText(book, spine, location, scratch, &edited) && edited.valid() &&
+       scratch == text &&
+       (!activeAnchored || (edited.end > active->sourceStart && edited.first < active->sourceEnd));
+-  if (!verified) return !activeAnchored && CLIPPINGS.updateClippingText(index, text, color);
+-  if (!activeAnchored) return CLIPPINGS.updateClippingText(index, text, color, edited.first, edited.end);
++  if (!verified) return !activeAnchored && store.updateClippingText(index, text, color);
++  if (!activeAnchored) return store.updateClippingText(index, text, color, edited.first, edited.end);
+   Plan result;
+-  if (!plan(book, spine, active->tableSelection, index, location, result)) return false;
+-  if (!result.merged) return CLIPPINGS.updateClippingText(index, text, color, edited.first, edited.end);
+-  if (!commit(book, spine, index, result, color)) return false;
++  if (!plan(book, spine, active->tableSelection, index, location, result, store)) return false;
++  if (!result.merged) return store.updateClippingText(index, text, color, edited.first, edited.end);
++  if (!commit(book, spine, index, result, color, store)) return false;
+   location = result.combined;
+   return true;
+ }
+ ClippingStore::AddResult add(const std::shared_ptr<Epub>& book, const Clipping& metadata, const char* chapterTitle,
+-                             const std::string& text, size_t& index, bool& merged) {
++                             const std::string& text, size_t& index, bool& merged, ClippingStore& store) {
+   using Result = ClippingStore::AddResult;
+   merged = false;
+   XPathTextLocation location;
+   const float hint = metadata.pageCount ? static_cast<float>(metadata.startPage) / metadata.pageCount : -1.0f;
+   // A failed/loose source mapping must never absorb an existing quote. Keep
+   // the established new-clipping path available for otherwise valid selections.
+-  const auto& records = CLIPPINGS.getClippings();
++  const auto& records = store.getClippings();
+   const bool hasCandidates = std::any_of(records.begin(), records.end(), [&](const Clipping& clipping) {
+     return clipping.spineIndex == metadata.spineIndex && clipping.tableSelection == metadata.tableSelection &&
+            clippingHasSourceRange(clipping) && clipping.sourceStart < metadata.sourceEnd &&
+@@ -150,20 +150,20 @@ ClippingStore::AddResult add(const std::shared_ptr<Epub>& book, const Clipping&
+       ChapterXPathResolver::locateText(book, metadata.spineIndex, text, hint, location) &&
+       verifySource(book, metadata, location, scratch)) {
+     Plan result;
+-    if (!plan(book, metadata.spineIndex, metadata.tableSelection, SIZE_MAX, location, result))
++    if (!plan(book, metadata.spineIndex, metadata.tableSelection, SIZE_MAX, location, result, store))
+       return Result::SaveFailed;
+     if (result.merged) {
+-      const size_t count = CLIPPINGS.clippingCount();
++      const size_t count = store.clippingCount();
+       for (index = 0; index < count && !result.remove[index]; ++index) {
+       }
+       if (index == count) return Result::SaveFailed;
+       result.remove[index] = 0;
+-      if (!commit(book, metadata.spineIndex, index, result)) return Result::SaveFailed;
++      if (!commit(book, metadata.spineIndex, index, result, std::nullopt, store)) return Result::SaveFailed;
+       merged = true;
+       return Result::Added;
+     }
+   }
+-  return CLIPPINGS.addClipping(metadata.spineIndex, metadata.startPage, metadata.endPage, metadata.pageCount,
++  return store.addClipping(metadata.spineIndex, metadata.startPage, metadata.endPage, metadata.pageCount,
+                                metadata.startWordIndex, metadata.endWordIndex, metadata.wordCount, chapterTitle,
+                                metadata.paragraphIndex, text, metadata.tableSelection, metadata.layoutSignature, &index,
+                                metadata.color, metadata.sourceStart, metadata.sourceEnd);
+diff --git a/src/clippings/HighlightMerge.h b/src/clippings/HighlightMerge.h
+index caabbd7530a3b8f7f29598b28e4c7f2a5deacb04..cd12c0898207667e0ebfc22ce636893cf6cbf98f 100644
+--- a/src/clippings/HighlightMerge.h
++++ b/src/clippings/HighlightMerge.h
+@@ -11,9 +11,11 @@ namespace HighlightMerge {
+ // Commit only: no chapter reads, allocations or writes during dragging/button
+ // presses. Cancel and reversed draft edits retain the original saved records.
+ bool save(const std::shared_ptr<Epub>& book, uint16_t spine, size_t& index, XPathTextLocation& location,
+-          const std::string& text, std::optional<ClippingColor> color = std::nullopt);
++          const std::string& text, std::optional<ClippingColor> color = std::nullopt,
++          ClippingStore& store = CLIPPINGS);
+ // New highlights use the same plan before any store write. An overlap edits
+ // an existing survivor atomically instead of appending a duplicate first.
+ ClippingStore::AddResult add(const std::shared_ptr<Epub>& book, const Clipping& metadata, const char* chapterTitle,
+-                             const std::string& text, size_t& index, bool& merged);
++                             const std::string& text, size_t& index, bool& merged,
++                             ClippingStore& store = CLIPPINGS);
+ }  // namespace HighlightMerge
+diff --git a/src/clippings/HighlightWriteTask.cpp b/src/clippings/HighlightWriteTask.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..63842d4486a52f89522c9b20dde43d1718b3ff9d
+--- /dev/null
++++ b/src/clippings/HighlightWriteTask.cpp
+@@ -0,0 +1,143 @@
++#include "HighlightWriteTask.h"
++
++#if FREEINK_DEVICE_X4PRO
++#include <Arduino.h>
++#include <Epub.h>
++#include <Logging.h>
++#include <MemoryBudget.h>
++
++#include <algorithm>
++#include <atomic>
++#include <array>
++
++#include "HighlightMerge.h"
++#include "ClippingSourceRange.h"
++#include "activities/RenderLock.h"
++
++namespace highlightWrite {
++namespace {
++
++using Kind = Request::Kind;
++using Status = ClippingStore::AddResult;
++
++struct Job {
++  Request request;
++  Result result;
++  ClippingStore snapshot;
++  std::atomic<bool> ready{false};
++};
++
++// The UI task owns job and completion; worker phases only access Job via
++// their argument and publish readiness with release/acquire ordering.
++std::unique_ptr<Job> job;
++// A provisional toolbar may enqueue its own recolor while the parent
++// reader is suspended, so preserve both outcomes until their owners resume.
++std::array<std::optional<Result>, 4> completions{};
++size_t nextCompletion = 0;
++uint32_t nextTicket = 0;
++
++bool hasOverlapCandidates(const ClippingRecords& records, const Clipping& metadata) {
++  return clippingHasSourceRange(metadata) && std::any_of(records.begin(), records.end(), [&](const Clipping& clip) {
++    return clip.spineIndex == metadata.spineIndex && clip.tableSelection == metadata.tableSelection &&
++           clippingHasSourceRange(clip) && clip.sourceStart < metadata.sourceEnd && metadata.sourceStart < clip.sourceEnd;
++  });
++}
++
++void prepare(void* argument) {
++  auto& state = *static_cast<Job*>(argument);
++  auto& request = state.request;
++  auto& store = state.snapshot;
++  auto& result = state.result;
++  result.index = request.index;
++  result.location = request.location;
++  if (request.kind == Kind::Color) {
++    if (request.color && store.setColor(request.index, *request.color)) result.status = Status::Added;
++  } else {
++    std::shared_ptr<Epub> book;
++    // Do not share the interactive EPUB: its ZIP directory, DRM reader, and
++    // metadata caches are mutable even in const operations. The worker opens
++    // existing metadata read-only and does not rebuild or clear caches.
++    if (request.kind != Kind::Add || hasOverlapCandidates(store.getClippings(), request.metadata)) {
++      auto source = makeUniqueNoThrow<Epub>(store.getBookFilePath(), "/.crosspoint");
++      if (source && source->load(false, true, Epub::XLocationLoadMode::Skip)) book = std::move(source);
++    }
++    if (request.kind == Kind::Add) {
++      // If another quote might overlap, inability to open the book is an
++      // error, not permission to change how overlap handling is performed.
++      if (book || !hasOverlapCandidates(store.getClippings(), request.metadata)) {
++        result.status = HighlightMerge::add(book, request.metadata, request.chapter.c_str(), request.text,
++                                            result.index, result.merged, store);
++      }
++    } else if (book) {
++      const auto* clip = store.clippingAt(request.index);
++      const bool textReady = clip && (request.kind != Kind::AdjustOnPage ||
++          ChapterXPathResolver::extractText(book, clip->spineIndex, result.location, request.text));
++      if (textReady && HighlightMerge::save(book, clip->spineIndex, result.index, result.location,
++                                           request.text, request.color, store)) result.status = Status::Added;
++    }
++  }
++  state.ready.store(true, std::memory_order_release);
++  vTaskDelete(nullptr);
++}
++
++}  // namespace
++
++uint32_t submit(Request request) {
++  if (job) return 0;
++  // Reserve room for the priority-zero worker without taking memory from the
++  // render task's next refresh. Failure leaves the previous record intact.
++  constexpr unsigned WorkerStack = 12 * 1024;
++  if (MemoryBudget::snapshot().maxAllocHeap < WorkerStack + 8192) return 0;
++  auto candidate = makeUniqueNoThrow<Job>();
++  if (!candidate) return 0;
++  candidate->request = std::move(request);
++  {
++    std::optional<RenderLock> lock;
++    if (!RenderLock::heldByCurrentTask()) lock.emplace();
++    if (!CLIPPINGS.beginBackgroundWrite(candidate->snapshot)) return 0;
++  }
++  if (++nextTicket == 0) ++nextTicket;
++  candidate->result.ticket = nextTicket;
++  job = std::move(candidate);
++  if (xTaskCreate(prepare, "highlight-write", WorkerStack, job.get(), tskIDLE_PRIORITY, nullptr) != pdPASS) {
++    std::optional<RenderLock> lock;
++    if (!RenderLock::heldByCurrentTask()) lock.emplace();
++    CLIPPINGS.discardBackgroundWrite(job->snapshot);
++    job.reset();
++    return 0;
++  }
++  return nextTicket;
++}
++
++bool busy() { return job != nullptr; }
++bool pendingPreparation() { return busy(); }
++
++std::optional<Result> publishedResult(const uint32_t ticket) {
++  for (const auto& result : completions)
++    if (result && result->ticket == ticket) return result;
++  return std::nullopt;
++}
++
++void poll() {
++  if (!job || !job->ready.load(std::memory_order_acquire)) return;
++  {
++    RenderLock lock(RenderLock::Mode::Try);
++    if (!lock.ownsLock()) return;
++    if (job->result.status != Status::Added) {
++      CLIPPINGS.discardBackgroundWrite(job->snapshot);
++    } else if (!CLIPPINGS.commitBackgroundWrite(job->snapshot)) {
++      job->result.status = Status::SaveFailed;
++    }
++  }
++  completions[nextCompletion++ % completions.size()] = job->result;
++  job.reset();
++}
++
++std::optional<Result> takeResult(const uint32_t ticket) {
++  for (auto& result : completions)
++    if (result && result->ticket == ticket) return std::exchange(result, std::nullopt);
++  return std::nullopt;
++}
++
++}  // namespace highlightWrite
++#endif
+diff --git a/src/clippings/HighlightWriteTask.h b/src/clippings/HighlightWriteTask.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fd5804dda573f9c1532b854c88c892365c15d52
+--- /dev/null
++++ b/src/clippings/HighlightWriteTask.h
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include <optional>
++
++#include "ChapterXPathResolver.h"
++#include "ClippingStore.h"
++
++namespace highlightWrite {
++
++#if FREEINK_DEVICE_X4PRO
++struct Request {
++  enum class Kind { Add, Color, Edit, AdjustOnPage };
++  Kind kind = Kind::Add;
++  Clipping metadata{};
++  size_t index = SIZE_MAX;
++  XPathTextLocation location{};
++  std::optional<ClippingColor> color;
++  std::string text, chapter;
++};
++
++struct Result {
++  uint32_t ticket = 0;
++  ClippingStore::AddResult status = ClippingStore::AddResult::SaveFailed;
++  size_t index = SIZE_MAX;
++  XPathTextLocation location{};
++  bool merged = false;
++};
++
++// One task at a time: no subsequent index-based mutation may address a
++// clipping that is about to be merged away. Submission never waits for I/O.
++uint32_t submit(Request request);
++bool busy();
++bool pendingPreparation();
++void poll();
++std::optional<Result> publishedResult(uint32_t ticket);
++std::optional<Result> takeResult(uint32_t ticket);
++#else
++inline bool busy() { return false; }
++inline bool pendingPreparation() { return false; }
++inline void poll() {}
++#endif
++
++}  // namespace highlightWrite
+diff --git a/src/main.cpp b/src/main.cpp
+index 69c1bc227a1afdcb2ed2ae62f81bce104a8718aa..28d98067c840c89be6df7c85919b37c71e39a7b6 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1,3 +1,4 @@
++#include "clippings/HighlightWriteTask.h"
+ #include "network/ShareTlsMemory.h"
+ #include <Arduino.h>
+ #include <BoardConfig.h>
+@@ -401,10 +402,13 @@ using BootResume = SleepWakePolicy::Resume;
+ // device back up against the user's sleep gesture. Cleared only if a failed
+ // storage shutdown cancels sleep before peripheral power is cut.
+ static bool deepSleepInProgress = false;
++static std::optional<bool> sleepAfterHighlightWrite;
+
+ // True in the silent network boot that syncs Readest between pressing sleep and
+ // the actual deep sleep. A power press there must not overwrite the resume state.
+ static bool readestSleepSyncBoot = false;
++static bool readestPendingSleep = false;
++static bool readestPendingSleepTimeout = false;
+ // Payload flag of the Readest auto-sync boot (low byte = ReadestAutoSync).
+ constexpr uint32_t READEST_AUTO_SYNC_KEEP_SLEEP_FRAME = 1U << 8;
+
+@@ -433,7 +437,7 @@ static bool syncStorageBeforeTransition() {
+ }
+
+ static bool restartWithSilentToken(const uint32_t target, const uint32_t payload, const bool restoreUsbSerial = false) {
+-  if (deepSleepInProgress) return false;
++  if (deepSleepInProgress || highlightWrite::busy()) return false;
+   std::optional<RenderLock> lock;
+   if (!RenderLock::heldByCurrentTask()) lock.emplace();
+   if (target == static_cast<uint32_t>(NetworkBootTarget::KOREADER_SYNC)) renderer.clearScreen();
+@@ -1289,6 +1293,18 @@ static bool holdSleepWhileUsbPowered(bool monochrome = false) {
+ #endif
+
+ void enterDeepSleep(bool fromTimeout) {
++  // Let an active Readest request finish or cancel before removing the
++  // reader's network and storage. The UI keeps processing input meanwhile.
++  if (ReadestSyncActivity::backgroundBusy()) {
++    ReadestSyncActivity::cancelBackground();
++    readestPendingSleep = true;
++    readestPendingSleepTimeout = fromTimeout;
++    return;
++  }
++  if (highlightWrite::busy()) {
++    if (!fromTimeout) sleepAfterHighlightWrite = fromTimeout;
++    return;
++  }
+ #ifndef SIMULATOR
+   gpio.stopButtonCapture();
+ #endif
+@@ -1743,7 +1759,8 @@ void setup() {
+   ButtonNavigator::setMappedInputManager(mappedInputManager);
+   // "Readest Auto-Sync" on wake-up: a book that was open when the device went to
+   // sleep is synced before it is shown again (the sleep screen stays meanwhile).
+-  if (isSleepWake && !isSilentReboot && !recoveryFirmwareMode && APP_STATE.lastSleepFromReader &&
++  if ((!ReadestSyncActivity::supportsBackground() || !ReadestSyncActivity::canStartAuthenticatedBackground()) &&
++      isSleepWake && !isSilentReboot && !recoveryFirmwareMode && APP_STATE.lastSleepFromReader &&
+       shouldReadestAutoSync(APP_STATE.openEpubPath)) {
+     silentRestartToReadestAutoSync(ReadestAutoSync::Wake, APP_STATE.openEpubPath);
+   }
+@@ -2091,6 +2108,12 @@ static bool autoSleepDeadlineReached(const unsigned long now, const unsigned lon
+ void loop() {
+   static unsigned long maxLoopDuration = 0;
+   const unsigned long loopStartTime = millis();
++  highlightWrite::poll();
++  if (sleepAfterHighlightWrite && !highlightWrite::busy()) {
++    const bool fromTimeout = *std::exchange(sleepAfterHighlightWrite, std::nullopt);
++    enterDeepSleep(fromTimeout);
++    return;
++  }
+   static unsigned long lastMemPrint = 0;
+
+ #ifndef SIMULATOR
+@@ -2221,6 +2244,18 @@ void loop() {
+   if (userInputReceived) {
+     activityManager.notifyUserInput();
+   }
++  if (readestPendingSleep) {
++    if (userInputReceived) {
++      readestPendingSleep = false;  // User resumed interacting rather than waiting for sleep.
++    } else {
++      ReadestSyncActivity::settleBackground();
++      if (!ReadestSyncActivity::backgroundBusy()) {
++        readestPendingSleep = false;
++        enterDeepSleep(readestPendingSleepTimeout);
++        return;
++      }
++    }
++  }
+
+   // Let wake continue as soon as its hold has been verified. The release can
+   // arrive after setup, so consume that one input frame rather than making it
+diff --git a/src/readest/ReadestBookMap.cpp b/src/readest/ReadestBookMap.cpp
+index 3a46addbc32ed682343c2977597e6c476ce2fee0..416651d61d51bc697bd9fdac1e17b5ef51969718 100644
+--- a/src/readest/ReadestBookMap.cpp
++++ b/src/readest/ReadestBookMap.cpp
+@@ -1,6 +1,7 @@
+ #include "ReadestBookMap.h"
+
+ #include <ArduinoJson.h>
++#include <AtomicFile.h>
+ #include <Epub.h>
+ #include <HalStorage.h>
+ #include <Logging.h>
+@@ -154,8 +155,7 @@ bool load(const std::string& localHash, std::vector<Link>& out, int& version) {
+   return true;
+ }
+
+-bool save(const std::string& localHash, const std::vector<Link>& links) {
+-  if (localHash.empty()) return false;
++static bool writeLinks(const std::string& path, const std::vector<Link>& links) {
+   JsonDocument doc;
+   doc["v"] = KEY_VERSION;
+   JsonObject ids = doc["ids"].to<JsonObject>();
+@@ -165,10 +165,34 @@ bool save(const std::string& localHash, const std::vector<Link>& links) {
+     entry["l"] = link.localHash;
+     entry["c"] = link.color;
+   }
+-  if (!PersistableStoreBase::writeDocToFile(linksPath(localHash).c_str(), doc)) {
++  if (!PersistableStoreBase::writeDocToFile(path.c_str(), doc)) {
+     LOG_ERR("RDS", "Failed to save Readest highlight links");
+     return false;
+   }
+   return true;
+ }
++bool save(const std::string& localHash, const std::vector<Link>& links) {
++  return !localHash.empty() && writeLinks(linksPath(localHash), links);
++}
++bool stage(const std::string& localHash, const std::vector<Link>& links) {
++  return !localHash.empty() && writeLinks(linksPath(localHash) + ".draft", links);
++}
++bool publishStaged(const std::string& localHash) {
++  if (localHash.empty()) return false;
++  const auto path = linksPath(localHash);
++  const auto staged = path + ".draft";
++  const auto backup = path + ".bak";
++  static const atomic_file::Operations ops{
++      nullptr,
++      [](void*, const char* file) { return Storage.exists(file); },
++      [](void*, const char* file) { return Storage.remove(file); },
++      [](void*, const char* from, const char* to) { return Storage.rename(from, to); },
++  };
++  return Storage.exists(staged.c_str()) &&
++         atomic_file::recover(ops, path.c_str(), backup.c_str()) &&
++         atomic_file::publish(ops, path.c_str(), staged.c_str(), backup.c_str());
++}
++void discardStaged(const std::string& localHash) {
++  if (!localHash.empty()) Storage.remove((linksPath(localHash) + ".draft").c_str());
++}
+ }  // namespace ReadestLinks
+diff --git a/src/readest/ReadestBookMap.h b/src/readest/ReadestBookMap.h
+index a2ee89c4d4aeea893fb28e41f9cc4ede46f8b3db..94901eff12d6ee7c88cc7936b374036c8dd07a99 100644
+--- a/src/readest/ReadestBookMap.h
++++ b/src/readest/ReadestBookMap.h
+@@ -59,4 +59,7 @@ constexpr int KEY_VERSION = 4; // v4 also tracks color-only changes
+ // `version` receives the fingerprint version the links were saved with.
+ bool load(const std::string& localHash, std::vector<Link>& out, int& version);
+ bool save(const std::string& localHash, const std::vector<Link>& links);
++bool stage(const std::string& localHash, const std::vector<Link>& links);
++bool publishStaged(const std::string& localHash);
++void discardStaged(const std::string& localHash);
+ }  // namespace ReadestLinks
+diff --git a/src/readest/ReadestStore.cpp b/src/readest/ReadestStore.cpp
+index c44719f02ee289620dd91cf0fba28e58e2ee390b..f3785f2c33c6e6cdd17b19a906f7838d1403e663 100644
+--- a/src/readest/ReadestStore.cpp
++++ b/src/readest/ReadestStore.cpp
+@@ -4,7 +4,9 @@
+ #include <ObfuscationUtils.h>
+
+ void ReadestStore::toJson(JsonDocument& doc) const {
+-  // Fields directly: getters lazy-load and saveToFile() already holds the store mutex.
++  // Snapshot state under a short lock. PersistableStore serializes disk
++  // separately so render-time readers never wait for the SD write itself.
++  std::lock_guard lock(stateMutex);
+   doc["email"] = email;
+   doc["password_obf"] = obfuscation::obfuscateToBase64(password);
+   doc["userId"] = userId;
+@@ -13,6 +15,7 @@ void ReadestStore::toJson(JsonDocument& doc) const {
+ }
+
+ bool ReadestStore::fromJson(JsonVariantConst doc) {
++  std::lock_guard lock(stateMutex);
+   email = doc["email"] | "";
+   password = obfuscation::deobfuscateFromBase64(doc["password_obf"] | "");
+   userId = doc["userId"] | "";
+@@ -27,6 +30,7 @@ bool ReadestStore::fromJson(JsonVariantConst doc) {
+
+ void ReadestStore::setCredentials(const std::string& newEmail, const std::string& newPassword) {
+   ensureLoaded();
++  std::lock_guard lock(stateMutex);
+   if (newEmail != email || newPassword != password) {
+     connected = false;
+     userId.clear();
+@@ -38,11 +42,13 @@ void ReadestStore::setCredentials(const std::string& newEmail, const std::string
+
+ bool ReadestStore::hasCredentials() const {
+   ensureLoaded();
++  std::lock_guard lock(stateMutex);
+   return !email.empty() && !password.empty();
+ }
+
+ void ReadestStore::setSession(const std::string& newUserId, const std::string& newRefreshToken) {
+   ensureLoaded();
++  std::lock_guard lock(stateMutex);
+   userId = newUserId;
+   refreshToken = newRefreshToken;
+   connected = true;
+@@ -50,6 +56,7 @@ void ReadestStore::setSession(const std::string& newUserId, const std::string& n
+
+ void ReadestStore::clearSession() {
+   ensureLoaded();
++  std::lock_guard lock(stateMutex);
+   userId.clear();
+   refreshToken.clear();
+   connected = false;
+@@ -57,7 +64,10 @@ void ReadestStore::clearSession() {
+
+ void ReadestStore::clear() {
+   ensureLoaded();
++  std::lock_guard lock(stateMutex);
+   email.clear();
+   password.clear();
+-  clearSession();
++  userId.clear();
++  refreshToken.clear();
++  connected = false;
+ }
+diff --git a/src/readest/ReadestStore.h b/src/readest/ReadestStore.h
+index 494028a1a5f067b4265d1136e6c200a13739207b..64cc1be81ab618c22bf057c50f51652aa7091369 100644
+--- a/src/readest/ReadestStore.h
++++ b/src/readest/ReadestStore.h
+@@ -20,6 +20,8 @@ class ReadestStore : public PersistableStore<ReadestStore> {
+   std::string userId;
+   std::string refreshToken;
+   bool connected = false;
++  mutable std::mutex stateMutex;
++
+
+   ReadestStore() = default;
+   ~ReadestStore() = default;
+@@ -33,29 +35,34 @@ class ReadestStore : public PersistableStore<ReadestStore> {
+
+   void setCredentials(const std::string& newEmail, const std::string& newPassword);
+   bool hasCredentials() const;
+-  const std::string& getEmail() const {
++  std::string getEmail() const {
+     ensureLoaded();
++    std::lock_guard lock(stateMutex);
+     return email;
+   }
+-  const std::string& getPassword() const {
++  std::string getPassword() const {
+     ensureLoaded();
++    std::lock_guard lock(stateMutex);
+     return password;
+   }
+
+   // Session state from the last successful sign-in or token refresh.
+   void setSession(const std::string& newUserId, const std::string& newRefreshToken);
+   void clearSession();
+-  const std::string& getUserId() const {
++  std::string getUserId() const {
+     ensureLoaded();
++    std::lock_guard lock(stateMutex);
+     return userId;
+   }
+-  const std::string& getRefreshToken() const {
++  std::string getRefreshToken() const {
+     ensureLoaded();
++    std::lock_guard lock(stateMutex);
+     return refreshToken;
+   }
+   bool isConnected() const {
+     ensureLoaded();
+-    return connected && hasCredentials();
++    std::lock_guard lock(stateMutex);
++    return connected && !email.empty() && !password.empty();
+   }
+
+   // Forget everything (Disconnect).
+diff --git a/test/clipping_store_safety/ExtractStoreSafety.py b/test/clipping_store_safety/ExtractStoreSafety.py
+index e7044b2860e5d9edce3a399357dbb567b0764bbc..0d92938f35c259719980c61c92ca2adbec664343 100644
+--- a/test/clipping_store_safety/ExtractStoreSafety.py
++++ b/test/clipping_store_safety/ExtractStoreSafety.py
+@@ -7,8 +7,10 @@ def function(signature):
+     return source[start:end]
+ constants = source[source.index('constexpr uint8_t LEGACY_VERSION'):source.index('struct ClippingFileHeader')]
+ methods = [
++ 'bool ClippingStore::conflictsWithBackgroundWrite() const',
+  'bool ClippingStore::loadForBook(', 'void ClippingStore::persistOccurrenceOrder()', 'bool ClippingStore::readFromFile() {',
+  'bool ClippingStore::readFromFile(const std::string& path,', 'bool ClippingStore::saveToFile()', 'bool ClippingStore::setColor(',
+  'bool ClippingStore::updateClippingText(', 'ClippingStore::AddResult ClippingStore::addClipping(',
+  'bool ClippingStore::removeClippingAt(', 'bool ClippingStore::removeClippings(', 'void ClippingStore::clearAll()']
+-Path(sys.argv[2]).write_text(constants + '\n'.join(function(method) for method in methods))
++Path(sys.argv[2]).write_text(constants + 'ClippingStore* ClippingStore::backgroundWrite = nullptr;\n' +
++                             '\n'.join(function(method) for method in methods))
+diff --git a/test/highlight_word_edit/ClippingMergeStoreTest.cpp b/test/highlight_word_edit/ClippingMergeStoreTest.cpp
+index 42c20f0f158d3386ec38e09b7f18a427a5e0ba51..56466f82e879b6620b5ecccc57c3dc638bbee91b 100644
+--- a/test/highlight_word_edit/ClippingMergeStoreTest.cpp
++++ b/test/highlight_word_edit/ClippingMergeStoreTest.cpp
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
++#include <cstdlib>
+ #include <string>
+ #include <vector>
+ #define private public
+@@ -58,6 +59,7 @@ bool writeLegacyClippingRecord(FsFile& f, const Clipping& clipping, const char*
+              CLIPPING_CHAPTER_TITLE_MAX;
+ }
+
++static void delay(unsigned long) {}  // The simulator-only storage pause is unused in host tests.
+ #include "ClippingMergeStore.inc"
+ #include "StockV7Reader.inc"
+ namespace {
+@@ -473,3 +475,68 @@ TEST(ClippingNativeFormat, BookRenameMovesNotesAndRollbackPreservesBothHistories
+   ASSERT_TRUE(moved.readFromFile(moved.storeFilePath,moved.clippings,&moved.fileVersion));
+   ASSERT_TRUE(moved.readClippingNote(1,note)); EXPECT_EQ(note,"Keep through rename");
+ }
++
++TEST(BackgroundClippingStore, PreparationKeepsCanonicalBytesAndCompanionReadable) {
++  auto store = seed(); ASSERT_TRUE(store.setClippingNote(1, "Keep note"));
++  const auto core = fake::files["/clips.bin"]->bytes;
++  const auto meta = fake::files[store.noteFilePath]->bytes;
++  const auto revision = store.contentRevision();
++  ClippingStore worker, other;
++  ASSERT_TRUE(store.beginBackgroundWrite(worker));
++  EXPECT_FALSE(store.beginBackgroundWrite(other));
++  ASSERT_TRUE(worker.setColor(1, ClippingColor::Green));
++  EXPECT_FALSE(store.removeClippingAt(1));
++  EXPECT_EQ(store.contentRevision(), revision);
++  EXPECT_EQ(store.clippingAt(1)->color, ClippingColor::LightGrey);
++  EXPECT_EQ(fake::files["/clips.bin"]->bytes, core);
++  EXPECT_EQ(fake::files[store.noteFilePath]->bytes, meta);
++  EXPECT_EQ(textAt(store, 1), "second quote");
++  ASSERT_TRUE(store.commitBackgroundWrite(worker));
++  EXPECT_EQ(store.contentRevision(), revision + 1);
++  EXPECT_EQ(fake::files["/clips.bin"]->bytes, core);
++  EXPECT_EQ(store.clippingAt(1)->color, ClippingColor::Green);
++  std::string note; ASSERT_TRUE(store.readClippingNote(1, note)); EXPECT_EQ(note, "Keep note");
++  EXPECT_FALSE(Storage.exists("/clips.bin.draft"));
++  EXPECT_FALSE(Storage.exists("/clips.bin.meta.draft"));
++}
++
++TEST(BackgroundClippingStore, FailedPreparationOrPublicationPreservesPreviousQuote) {
++  for (const bool failPublish : {false, true}) {
++    auto store = seed(); ASSERT_TRUE(store.setClippingNote(1, "Keep note"));
++    const auto core = fake::files["/clips.bin"]->bytes;
++    const auto revision = store.contentRevision();
++    ClippingStore worker;
++    ASSERT_TRUE(store.beginBackgroundWrite(worker));
++    if (failPublish) {
++      ASSERT_TRUE(worker.updateClippingText(1, "Changed", ClippingColor::Green));
++      // Fail a directory entry operation once; the backup can still be restored.
++      fake::failRename = 1;
++      EXPECT_FALSE(store.commitBackgroundWrite(worker));
++    } else {
++      fake::failWritePath = "/clips.bin.draft";
++      EXPECT_FALSE(worker.updateClippingText(1, "Changed", ClippingColor::Green));
++      store.discardBackgroundWrite(worker);
++    }
++    EXPECT_EQ(store.contentRevision(), revision);
++    EXPECT_EQ(fake::files["/clips.bin"]->bytes, core);
++    EXPECT_EQ(textAt(store, 1), "second quote");
++    EXPECT_EQ(store.clippingAt(1)->color, ClippingColor::LightGrey);
++    std::string note; ASSERT_TRUE(store.readClippingNote(1, note)); EXPECT_EQ(note, "Keep note");
++    EXPECT_FALSE(Storage.exists("/clips.bin.draft"));
++  }
++}
++
++TEST(BackgroundClippingStore, CommitTargetsOriginalBookEvenIfForegroundBookChanged) {
++  auto store = seed(); ASSERT_TRUE(store.setClippingNote(1, "Original book"));
++  ClippingStore worker;
++  ASSERT_TRUE(store.beginBackgroundWrite(worker));
++  ASSERT_TRUE(worker.updateClippingText(1, "New original-book range"));
++  store.bookFilePath = "/other.epub";
++  store.storeFilePath = "/other.bin";
++  const auto revision = store.contentRevision();
++  ASSERT_TRUE(store.commitBackgroundWrite(worker));
++  EXPECT_EQ(store.contentRevision(), revision);
++  EXPECT_EQ(store.getBookFilePath(), "/other.epub");
++  EXPECT_FALSE(Storage.exists("/other.bin"));
++  EXPECT_EQ(textAt(worker, 1), "New original-book range");
++}
+diff --git a/test/highlight_word_edit/ExtractMergeStore.py b/test/highlight_word_edit/ExtractMergeStore.py
+index 98803eb3d2d4cccac23a962416abfb9038d556c6..122485ae695a720e10fbe482c24c1e14d0b3d4d2 100644
+--- a/test/highlight_word_edit/ExtractMergeStore.py
++++ b/test/highlight_word_edit/ExtractMergeStore.py
+@@ -6,7 +6,10 @@ def block(signature):
+  while depth:
+   depth+=(source[b]=='{')-(source[b]=='}');b+=1
+  return source[a:b]
+-Path(sys.argv[2]).write_text('\n\n'.join(block(s) for s in [
++Path(sys.argv[2]).write_text('ClippingStore* ClippingStore::backgroundWrite = nullptr;\n\n' + '\n\n'.join(block(s) for s in [
++ 'bool ClippingStore::conflictsWithBackgroundWrite(', 'bool ClippingStore::beginBackgroundWrite(',
++ 'bool ClippingStore::commitBackgroundWrite(', 'void ClippingStore::discardBackgroundWrite(',
++ 'void ClippingStore::removeWriteDrafts(', 'bool ClippingStore::publishWrite(', 'bool ClippingStore::setColor(',
+  'bool readClippingHeaderString(', 'bool ClippingStore::beginRenameMigration(', 'bool ClippingStore::commitRenameMigration(', 'bool ClippingStore::rollbackRenameMigration(', 'bool ClippingStore::importStockForBook()', 'bool ClippingStore::readCompanion(', 'bool ClippingStore::readFromFile(const std::string& path,', 'bool ClippingStore::cacheSourceRange(', 'bool ClippingStore::saveToFile()', 'bool copyBytes(', 'uint32_t ClippingStore::titleOffset(',
+  'bool ClippingStore::readChapterTitle(const size_t index, std::string& out) const', 'bool ClippingStore::readChapterTitle(const size_t index, std::string& out, FsFile& reader)', 'bool ClippingStore::openTextReader(', 'const Clipping* ClippingStore::clippingAt(',
+  'bool ClippingStore::removeClippingAt(', 'bool ClippingStore::removeClippings(', 'void ClippingStore::clearAll()', 'bool ClippingStore::readClippingText(const size_t index,', 'bool ClippingStore::readClippingText(const Clipping& clipping, std::string& out) const', 'bool ClippingStore::readClippingText(const Clipping& clipping, std::string& out, FsFile& reader)', 'bool ClippingStore::readClippingNote(', 'bool ClippingStore::setClippingNote(',
+diff --git a/test/highlight_word_edit/ExtractReaderCreation.py b/test/highlight_word_edit/ExtractReaderCreation.py
+index 26ce362623d497eac3293be7b6980580c23cf0b0..c47d8213f58289653a2a568ba0e6eb6449cc35d8 100644
+--- a/test/highlight_word_edit/ExtractReaderCreation.py
++++ b/test/highlight_word_edit/ExtractReaderCreation.py
+@@ -3,4 +3,10 @@ import sys
+ source=Path(sys.argv[1]).read_text()
+ a=source.index('        Clipping metadata;')
+ b=source.index('        const bool saved =',a)
+-Path(sys.argv[2]).write_text(source[a:b])
++body=source[a:b]
++# This host-only stub exercises the synchronous non-X4 Pro compatibility
++# branch. The X4 Pro asynchronous path is covered by the real simulator.
++if '#if FREEINK_DEVICE_X4PRO' in body:
++ head, branches = body.split('#if FREEINK_DEVICE_X4PRO', 1)
++ body = head + branches.split('#else', 1)[1]
++Path(sys.argv[2]).write_text(body)
+diff --git a/test/highlight_word_edit/merge_stubs/ClippingStore.h b/test/highlight_word_edit/merge_stubs/ClippingStore.h
+index 441cf7bf6330778a5993fdb3fcdd88c5c30f1037..aec74682788c7494bd324f3bf32cbbb11238d6a9 100644
+--- a/test/highlight_word_edit/merge_stubs/ClippingStore.h
++++ b/test/highlight_word_edit/merge_stubs/ClippingStore.h
+@@ -5,9 +5,6 @@
+ #include <string>
+ #include <vector>
+ inline constexpr size_t CLIPPING_TEXT_MAX = 60 * 1024, CLIPPING_TEXT_RESERVE = 4096;
+-struct ClippingStore {
+-  enum class AddResult { Added, LimitReached, SaveFailed };
+-};
+ enum class ClippingColor : uint8_t { LightGrey, DarkGrey, Solid, Green };
+ struct Clipping {
+   ClippingColor color = ClippingColor::LightGrey;
+@@ -20,7 +17,8 @@ struct Clipping {
+ inline bool clippingHasSourceRange(const Clipping& clip) {
+   return clip.sourceStart < clip.sourceEnd && clip.sourceEnd != UINT32_MAX;
+ }
+-struct MergeStore {
++struct ClippingStore {
++  enum class AddResult { Added, LimitReached, SaveFailed };
+   std::vector<Clipping> records;
+   bool failRead = false, failSave = false;
+   unsigned writes = 0, merges = 0, adds = 0, deletes = 0;
+@@ -94,4 +92,5 @@ struct MergeStore {
+     return true;
+   }
+ };
+-extern MergeStore CLIPPINGS;
++using MergeStore = ClippingStore;
++extern ClippingStore CLIPPINGS;
+diff --git a/test/readest_highlight_safety/ExtractSync.py b/test/readest_highlight_safety/ExtractSync.py
+index b89737bc4a3cf81f2a0cd6a4eff18f3220fb4feb..dfaa6bd1f6a5a64ceda9bb9cc9f571ed02f1b7b4 100644
+--- a/test/readest_highlight_safety/ExtractSync.py
++++ b/test/readest_highlight_safety/ExtractSync.py
+@@ -3,7 +3,7 @@ import sys
+ source = Path(sys.argv[1]).read_text()
+ start = source.index('bool ReadestSyncActivity::syncHighlights(')
+ end = source.index('  // 2. Readest highlights not seen before.',start)
+-Path(sys.argv[2]).write_text(source[start:end] + '''
++Path(sys.argv[2]).write_text(source[start:end].replace('syncClippings()', 'CLIPPINGS') + '''
+   removed.clear(); claimed.clear();
+   for (const auto& clip : local) { removed.push_back(clip.remove); claimed.push_back(clip.claimed); }
+   keptLinks = nextLinks;
+diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
+index 639fa740ca2bbe341bf1bf3c3cb02517379ca30b..bf2f28de21c9fc9c3fdcc26b97f8793b83b446ba 100644
+--- a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
++++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
+@@ -69,6 +69,8 @@ class ReadestClient {
+ };
+ std::string keyHashFor(const std::string& text) { return text; }
+ class ReadestSyncActivity {
++  bool backgroundMode = false;
++  bool startBackgroundBatch() { return false; }
+  public:
+   ReadestClient client;
+   std::string localHash = "book";

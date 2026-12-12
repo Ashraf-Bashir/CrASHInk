@@ -3,13 +3,13 @@
 Pinned upstream: `2cdd6117568c8877c3180d5fac8d5b20e55d1ac7` (`v2.0.0`).
 Pinned SDK: `f7fa9b6871192ea27d8aa37a03beaa749462c3ab`.
 
-Apply all 17 firmware patches in filename order, then the three patches inside
+Apply all 18 firmware patches in filename order, then the three patches inside
 the FreeInk SDK checkout. Never mix these with `patches-1.6.1`. See the
 [domain map](../docs/development/crashink-patch-domains.md).
 
 Fonts and EPUB layout share `0004-reader-typography-and-epub-styling.patch`.
 
-The final firmware and SDK patches each group the one-pass text refresh and
+The one-pass firmware and SDK patches each group the one-pass text refresh and
 its drawing optimization. They remain separate because the build applies them
 to different checkouts.
 
@@ -36,8 +36,13 @@ check after installation.
   [storage and recovery details](../docs/crashink-clipping-storage.md).
   Source anchors are captured for new selections; old passages migrate only
   after their positions are verified. Ambiguous repeated text remains on the
-  fallback matcher. Edits invalidate old anchors and partial UTF-8 selections
-  retain their byte boundaries.
+  fallback matcher. Verified edits keep their source anchors, and partial
+  UTF-8 selections retain their byte boundaries.
+- X4 Pro prepares highlight saves and recolors in the background. A fresh
+  highlight can open its toolbar before the write commits; failed writes keep
+  the previous saved data. Readest can sync while the reader stays open using
+  verified HTTPS. A newer remote position is offered without interrupting
+  reading, and a delayed response cannot replace a page reached after sync began.
 - Highlight dragging follows word/line gaps and tolerates a missing contact frame
   for 50 ms before committing. Reader idle scans/prewarming pause during touch.
 - Chapter headings and navigation labels stay bold; full/partial chapter layouts
