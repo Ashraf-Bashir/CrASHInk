@@ -638,7 +638,7 @@ index 03f0e4cbc5467bc79d159d129d855b3450310962..abafad30c443e72833b4c4f322ea5bb2
      return;
    }
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d88b68eb79 100644
+index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167c6ca0176 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
 @@ -5,6 +5,7 @@
@@ -1081,33 +1081,7 @@ index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d8
    if (!progressSaveDebouncer.observe(positionKey, static_cast<uint32_t>(pageCount)) && !forceSave) {
      return true;
    }
-@@ -8818,11 +9113,12 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
-   // only for reversed highlights in PSRAM. Reuse it for all gray passes.
-   HeapByteBuffer highlightGrayProtection;
-   HeapByteBuffer smoothGreen;
--  // The text overlay uses the X4 Pro's existing combined B/W + gray transfer.
--  // Leave pages with images, explicit refreshes or inverted panels on B/W.
--  bool captureSmoothGreen = updatePanel && !pageHasImages && !renderer.isDisplayInverted() && foregroundBlack &&
--                            !deferQueuedTurnRendering && !activeFootnotePreview && pagesUntilFullRefresh >= 0 &&
--                            renderer.supportsSingleToneTextOverlay();
-+  // The thin-glyph text-AA waveform can leave previous dark ink below broad
-+  // gray regions. Green needs the existing full-target quality waveform.
-+  const bool supportsAbsoluteGreen = updatePanel && !pageHasImages && foregroundBlack &&
-+                                     !deferQueuedTurnRendering && !activeFootnotePreview &&
-+                                     renderer.supportsCombinedGrayscale();
-+  bool captureSmoothGreen = supportsAbsoluteGreen;
-   const auto finalizeBufferComposition = [&]() {
-     if (drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft,
-                                (needsTextGrayscale || captureSmoothGreen) && updatePanel ? &highlightGrayProtection : nullptr,
-@@ -8879,7 +9175,6 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
-       imageReplayOk = page->renderImages(renderer, fontId, orientedMarginLeft, orientedMarginTop) && imageReplayOk;
-     }
-     finalizeBufferComposition();
--    renderer.overlayGrayscaleHighlights(smoothGreen.get());
-     renderer.protectGrayscaleHighlights(highlightGrayProtection.get());
-   };
-   if (pageHasImages && !regionalImageMsb) {
-@@ -8903,6 +9198,13 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8895,6 +9190,13 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    // until that finishes, so its saved region contains only clean page pixels.
    const bool deferFontDamagedToast = updatePanel && pageHasImages && !deferImageLoading;
    const auto drawPageFeedback = [&](bool absolutePlane) {
@@ -1121,56 +1095,7 @@ index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d8
      const auto drawModeFeedback = [&](const char* message) {
        if (absolutePlane)
          drawToastBuffer(renderer, message);
-@@ -8953,6 +9255,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
-   if (!updatePanel) {
-     return true;
-   }
-+  const bool clearPreviousAbsoluteGreen = std::exchange(lastPaintHadAbsoluteGreen, false);
-   const auto displayMonochromePage = [&]() {
-     renderer.setRenderMode(GfxRenderer::BW);
-     // An optimizer Gray hit may never have extracted the original. Let ZIP
-@@ -9035,20 +9338,30 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
-     return true;
-   }
-   if (smoothGreen) {
--    // Submit gray with the first text refresh even with font AA off. Its mask
--    // is identical in both passes, so the one-plane shortcut remains valid
--    // when the rest of the text also satisfies its constraints.
--    const bool singleMask = !highlightGrayProtection && (!needsTextGrayscale || !SETTINGS.twoToneTextAA);
--    if (ReaderUtils::displayDeferredGrayscale(renderer, pagesUntilFullRefresh, deferredGrayscalePlanes, [&]() {
--          composeGrayscaleBuffer();
--          return true;
--        }, singleMask, SETTINGS.getRefreshFrequency())) return true;
--    // Nothing reached the panel. Recompose with a continuous B/W underline
--    // instead of dropping the mark or falling back to the old dot pattern.
-+    // Reuse a full PSRAM plane from the AA pool (both absolute uploads take
-+    // a copy before we reuse it). An existing 80-row strip is not sufficient.
-+    if (ReaderUtils::allocateDeferredGrayscalePlanes(renderer, deferredGrayscalePlanes, /*singleMask=*/true)) {
-+      const GfxRenderer::TextWeightScope weightScope(renderer, SETTINGS.textWeightOffset());
-+      if (EpubGrayscale::runAbsoluteClippingPass(renderer, *page, fontId, orientedMarginLeft, orientedMarginTop,
-+                                                smoothGreen.get(), highlightGrayProtection.get(),
-+                                                needsTextGrayscale, deferredGrayscalePlanes.msb.get(),
-+                                                deferredGrayscalePlanes.bytes)) {
-+        lastPaintHadAbsoluteGreen = true;
-+        pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
-+        return true;
-+      }
-+    }
-+    // Without a safe full-gray path, keep the mark as a dot-free underline.
-     captureSmoothGreen = false;
-     smoothGreen.reset();
-     return displayMonochromePage();
-   }
-+  if (clearPreviousAbsoluteGreen) {
-+    // The full-gray driver leaves its panel in absolute mode. One clean B/W
-+    // frame exits it; asking for AA immediately would make the driver paint
-+    // a B/W base and then AA on some X4 Pro variants. Resume AA next page.
-+    return displayMonochromePage();
-+  }
-   const bool needsAnyGrayscale = needsTextGrayscale || needsImageGrayscale;
-   const bool allowSingleTextMask = needsTextGrayscale && !SETTINGS.twoToneTextAA &&
-                                    !activeFootnotePreview && !highlightGrayProtection;
-@@ -9219,6 +9532,10 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9196,6 +9498,10 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
    bool replay = false;
    if (freshClippingTouch) {
      const auto point = freshClippingTouch->tap;
@@ -1181,7 +1106,7 @@ index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d8
      freshClippingTouch.reset();
      if (!tapped && point) {
        touchX = point->x;
-@@ -9232,7 +9549,14 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9209,7 +9515,14 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
    int64_t bestDistance = std::numeric_limits<int64_t>::max();
    for (size_t i = 0; i < currentPageClippingTouchTargetCount && i < currentPageClippingTouchTargets.size(); ++i) {
      const auto& target = currentPageClippingTouchTargets[i];
@@ -1197,7 +1122,7 @@ index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d8
 
      const int expandedWidth = std::max<int>(target.width, TOUCH_FOOTNOTE_TARGET_SIZE);
      const int expandedHeight = std::max<int>(target.height, TOUCH_FOOTNOTE_TARGET_SIZE);
-@@ -9257,29 +9581,42 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9234,29 +9547,42 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
      }
    }
 
@@ -1244,7 +1169,7 @@ index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d8
    // One modal page and <=28 KiB geometry, owned only during adjustment. The
    // object itself is small; allocation must remain fallible on C3 devices.
    auto editor = makeUniqueNoThrow<OnPageHighlightActivity>(
-@@ -9293,9 +9630,30 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
+@@ -9270,9 +9596,30 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
          return self->section->loadPage(target);
        });
    if (!editor) { LOG_ERR("CLIP", "Cannot allocate on-page highlight editor"); return; }
@@ -1275,7 +1200,7 @@ index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d8
        if (action->adjusted) {
          {
            RenderLock lock(*this);
-@@ -9317,6 +9675,9 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
+@@ -9294,6 +9641,9 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
  }
 
  void EpubReaderActivity::showClippingEditor(const size_t clippingIndex) {
@@ -1285,10 +1210,10 @@ index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d8
    if (clippingIndex >= CLIPPINGS.clippingCount()) return;
 
    const float hint = section && section->pageCount > 1
-@@ -9541,7 +9902,15 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
+@@ -9517,7 +9867,15 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
+
  bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int fontId, const int orientedMarginTop,
-                                                 const int orientedMarginLeft, HeapByteBuffer* grayProtection,
-                                                 HeapByteBuffer* smoothGreen) {
+                                                 const int orientedMarginLeft, HeapByteBuffer* grayProtection) {
 -  if (!section || !CLIPPINGS.hasClippings() || renderer.getRenderMode() != GfxRenderer::BW) return false;
 +  if (!section || renderer.getRenderMode() != GfxRenderer::BW) return false;
 +#if FREEINK_DEVICE_X4PRO
@@ -1302,7 +1227,7 @@ index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d8
 
  #if CROSSINK_APP_CAP_TOUCH
    currentPageClippingTouchTargets.fill({});
-@@ -9558,6 +9927,21 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -9534,6 +9892,21 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
      prepared = &cache->claim(section->currentPage);
    }
    if (!prepared->ready) collectClippingPageMatches(page, *prepared, false);
@@ -1324,15 +1249,14 @@ index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d8
    const auto& matches = prepared->matches;
    const auto& matchClippingIndices = prepared->clippingIndices;
    const uint16_t matchCount = prepared->count;
-@@ -9567,11 +9951,20 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -9542,10 +9915,19 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+   std::array<ClippingColor, CLIPPING_MAX_PAGE_MATCHES> colors{};
    bool needsLightInk = false;
-   bool hasGreen = false;
    for (uint16_t i = 0; i < matchCount; ++i) {
 -    if (const auto* clip = CLIPPINGS.clippingAt(matchClippingIndices[i])) {
 -      colors[i] = clip->color;
 -      needsLightInk |= clip->color == ClippingColor::Solid || clip->color == ClippingColor::DarkGrey;
--      hasGreen |= clip->color == ClippingColor::Green;
--      denseClippingCleanupPending |= clip->color == ClippingColor::Solid || clip->color == ClippingColor::DarkGrey;
+-      denseClippingCleanupPending |= clip->color != ClippingColor::LightGrey;
 +    const Clipping* clip = CLIPPINGS.clippingAt(matchClippingIndices[i]);
 +#if FREEINK_DEVICE_X4PRO
 +    if (matchClippingIndices[i] == pendingClippingTouchIndex) clip = pending;
@@ -1345,13 +1269,12 @@ index 205599c02645682cc39eda31dd9cbb85e72a6450..c4fa595927965d288d77adc49309a5d8
 +#endif
 +      colors[i] = color;
 +      needsLightInk |= color == ClippingColor::Solid || color == ClippingColor::DarkGrey;
-+      hasGreen |= color == ClippingColor::Green;
 +      denseClippingCleanupPending |= color == ClippingColor::Solid || color == ClippingColor::DarkGrey;
      }
    }
    if (needsLightInk && grayProtection) {
 diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
-index 1e5f1d953ab8e12b9145317aba29641e8911137b..fa14e2a934d842662c6de06469f41388faabc88f 100644
+index 14d192d1acd709e280ff5a78f264f7e26cd28717..fd793897194f55bda3da3294fed8c9ae93f10997 100644
 --- a/src/activities/reader/EpubReaderActivity.h
 +++ b/src/activities/reader/EpubReaderActivity.h
 @@ -35,6 +35,7 @@
@@ -1362,15 +1285,7 @@ index 1e5f1d953ab8e12b9145317aba29641e8911137b..fa14e2a934d842662c6de06469f41388
  #include "ReadingSessionJournal.h"
  #include "ReadingSessionStats.h"
  #include "StableReadingPace.h"
-@@ -166,6 +167,7 @@ class EpubReaderActivity final : public Activity {
-   bool activeFootnotePreview = false;
-   int pagesUntilFullRefresh = 0;
-   bool denseClippingCleanupPending = false;
-+  bool lastPaintHadAbsoluteGreen = false;
-   // A Sync Progress return can leave non-reader UI on the panel. This is a
-   // one-shot clean base for its first image page; normal image-page cleanup
-   // uses pagesUntilFullRefresh independently.
-@@ -395,6 +397,24 @@ class EpubReaderActivity final : public Activity {
+@@ -395,6 +396,24 @@ class EpubReaderActivity final : public Activity {
    // Main-loop-only; retains at most one tap during the existing post-save redraw.
    std::optional<FreshClippingTouch> freshClippingTouch;
    ClippingTouchPage clippingTouchPage() const;
@@ -1395,7 +1310,17 @@ index 1e5f1d953ab8e12b9145317aba29641e8911137b..fa14e2a934d842662c6de06469f41388
  #endif
    using SavedPosition = EpubLinkReturnState::Position;
    static constexpr int MAX_FOOTNOTE_DEPTH = EpubLinkReturnState::MAX_DEPTH;
-@@ -550,6 +570,19 @@ class EpubReaderActivity final : public Activity {
+@@ -491,7 +510,8 @@ class EpubReaderActivity final : public Activity {
+                       int orientedMarginBottom, int orientedMarginLeft, bool updatePanel);
+   bool ensureGrayscaleStripScratch();
+   void releaseGrayscaleStripScratch(bool force = false);
+-  bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft, HeapByteBuffer* grayProtection = nullptr);
++  bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft,
++                              HeapByteBuffer* grayProtection = nullptr);
+   void renderStatusBar() const;
+   void refreshChapterGroupEstimate(uint16_t viewportWidth, uint16_t viewportHeight);
+   bool resolveChapterGroupPageProgress(int& currentPage, int& pageCount, float& chapterProgress,
+@@ -549,6 +569,19 @@ class EpubReaderActivity final : public Activity {
    bool checkpointReadingStatsBeforeRestart();
    bool saveProgressBeforeRestart();
    bool saveReadingProgress();
@@ -1415,7 +1340,7 @@ index 1e5f1d953ab8e12b9145317aba29641e8911137b..fa14e2a934d842662c6de06469f41388
    bool saveLinkStack() const;
    void loadLinkStack();
    void cacheCurrentSectionPosition();
-@@ -609,7 +642,7 @@ class EpubReaderActivity final : public Activity {
+@@ -608,7 +641,7 @@ class EpubReaderActivity final : public Activity {
    bool handleTouchFootnoteLink(int touchX, int touchY);
    bool handleTouchClippingTap(bool tapped, int touchX, int touchY);
    void showClippingEditor(size_t clippingIndex);
@@ -3291,125 +3216,3 @@ index 639fa740ca2bbe341bf1bf3c3cb02517379ca30b..bf2f28de21c9fc9c3fdcc26b97f8793b
   public:
    ReadestClient client;
    std::string localHash = "book";
-diff --git a/src/activities/reader/EpubGrayscale.cpp b/src/activities/reader/EpubGrayscale.cpp
-index 8ede5f418364e73591b1a07147eb7fc58f362d9b..2655d1d618db52375d10dbac3a4ac54f3b4a9c8c 100644
---- a/src/activities/reader/EpubGrayscale.cpp
-+++ b/src/activities/reader/EpubGrayscale.cpp
-@@ -106,6 +106,40 @@ bool runCombinedImagePass(GfxRenderer& renderer, const Page& page, const int fon
- }
-
-
-+bool runAbsoluteClippingPass(GfxRenderer& renderer, const Page& page, const int fontId, const int marginLeft,
-+                             const int marginTop, const uint8_t* greenMask, const uint8_t* protectionMask,
-+                             const bool needsTextGrayscale, uint8_t* scratch, const size_t scratchSize) {
-+  const size_t bytes = renderer.getBufferSize();
-+  if (!scratch || scratch == renderer.getFrameBuffer() || scratchSize < bytes || !renderer.beginCombinedGrayscale())
-+    return false;
-+
-+  // Absolute (LSB, MSB): black 00, light gray 01, white 11. Only white
-+  // paper in a green ribbon is shaded. Keep the existing yellow pixels and
-+  // leave the B/W foreground and background of reversed clips untouched.
-+  for (const auto mode : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
-+    std::memcpy(scratch, renderer.getFrameBuffer(), bytes);
-+    if (greenMask && mode == GfxRenderer::GRAYSCALE_LSB) {
-+      for (size_t i = 0; i < bytes; ++i) {
-+        const uint8_t protect = protectionMask ? protectionMask[i] : 0;
-+        scratch[i] &= static_cast<uint8_t>(~(greenMask[i] & ~protect));
-+      }
-+    }
-+    renderer.setRenderMode(mode);
-+    renderer.beginStripTarget(scratch, 0, renderer.getDisplayHeight());
-+    if (needsTextGrayscale) page.renderText(renderer, fontId, marginLeft, marginTop, /*black=*/true);
-+    renderer.protectGrayscaleHighlights(protectionMask);
-+    renderer.endStripTarget();
-+    if (mode == GfxRenderer::GRAYSCALE_LSB)
-+      renderer.copyGrayscaleLsbBuffers(scratch);
-+    else
-+      renderer.copyGrayscaleMsbBuffers(scratch);
-+  }
-+  renderer.displayGrayBuffer();
-+  renderer.setRenderMode(GfxRenderer::BW);
-+  renderer.cleanupGrayscaleWithFrameBuffer();
-+  return true;
-+}
-+
- bool runTiledGrayscalePass(GfxRenderer& renderer, const Page& page, const int fontId, const int marginLeft,
-                            const int marginTop, const bool foregroundBlack, const bool needsTextGrayscale,
-                            const bool needsImageGrayscale, uint8_t* scratch, const size_t scratchSize,
-diff --git a/src/activities/reader/EpubGrayscale.h b/src/activities/reader/EpubGrayscale.h
-index 8c7d44b61abe9f59e200d72fc0a4009685c84c9d..164c4db01a63d83282b7f2192c1ac0d5483226bf 100644
---- a/src/activities/reader/EpubGrayscale.h
-+++ b/src/activities/reader/EpubGrayscale.h
-@@ -15,6 +15,12 @@ namespace EpubGrayscale {
- bool runCombinedImagePass(GfxRenderer& renderer, const Page& page, int fontId, int marginLeft, int marginTop,
-                           uint8_t* plane);
-
-+// Full-target grayscale for broad clipping ink and the first subsequent page.
-+// A single scratch plane is reused before the final (only) presentation.
-+bool runAbsoluteClippingPass(GfxRenderer& renderer, const Page& page, int fontId, int marginLeft, int marginTop,
-+                             const uint8_t* greenMask, const uint8_t* protectionMask, bool needsTextGrayscale,
-+                             uint8_t* scratch, size_t scratchSize);
-+
- constexpr int GRAYSCALE_STRIP_ROWS = 80;
-
- // Reader-owned, reusable scratch. Prefer one complete mask in PSRAM, but keep
-diff --git a/test/epub_grayscale/EpubGrayscaleTest.cpp b/test/epub_grayscale/EpubGrayscaleTest.cpp
-index c3fb18a8eb5d339e7e4d6580322ee4ee125725ba..dfab642b19932fc0a4b4a0d2bce21381bd576ce6 100644
---- a/test/epub_grayscale/EpubGrayscaleTest.cpp
-+++ b/test/epub_grayscale/EpubGrayscaleTest.cpp
-@@ -97,6 +97,39 @@ class EpubGrayscaleTest : public testing::Test {
-   }
- };
-
-+TEST_F(EpubGrayscaleTest, BroadGreenUsesUniformAbsoluteLightGrayAndKeepsBlackAndProtectedInk) {
-+  GfxRenderer r(16, 2);
-+  r.combinedSupported = true;
-+  r.bw = {0xff, 0x5b, 0xf0, 0x33};  // White, glyphs, reversed ink, existing yellow dots.
-+  const auto current = r.bw;
-+  const std::array<uint8_t, 4> green{0xff, 0xf0, 0xff, 0};
-+  const std::array<uint8_t, 4> protect{0, 0, 0x30, 0};
-+  std::array<uint8_t, 4> scratch{};
-+  Page page;
-+  ASSERT_TRUE(EpubGrayscale::runAbsoluteClippingPass(r, page, 0, 0, 0, green.data(), protect.data(), false,
-+                                                     scratch.data(), scratch.size()));
-+  EXPECT_EQ(r.events, (std::vector<std::string>{"combined", "lsb", "msb", "gray", "cleanup"}));
-+  EXPECT_EQ(r.lsb, (std::vector<uint8_t>{0, 0x0b, 0x30, 0x33}));
-+  EXPECT_EQ(r.msb, current);
-+  EXPECT_EQ(r.bw, current);
-+  EXPECT_EQ(r.getRenderMode(), GfxRenderer::BW);
-+}
-+
-+TEST_F(EpubGrayscaleTest, UnsafeGreenPlaneDoesNotSendPartialOrIntermediateFrame) {
-+  GfxRenderer r(16, 2);
-+  std::array<uint8_t, 4> scratch{};
-+  const std::array<uint8_t, 4> green{0xff, 0xff, 0xff, 0xff};
-+  Page page;
-+  EXPECT_FALSE(EpubGrayscale::runAbsoluteClippingPass(r, page, 0, 0, 0, green.data(), nullptr, false,
-+                                                      scratch.data(), scratch.size()));
-+  r.combinedSupported = true;
-+  EXPECT_FALSE(EpubGrayscale::runAbsoluteClippingPass(r, page, 0, 0, 0, green.data(), nullptr, false,
-+                                                      scratch.data(), scratch.size() - 1));
-+  EXPECT_FALSE(EpubGrayscale::runAbsoluteClippingPass(r, page, 0, 0, 0, green.data(), nullptr, false,
-+                                                      r.getFrameBuffer(), r.getBufferSize()));
-+  EXPECT_TRUE(r.events.empty());
-+}
-+
- TEST_F(EpubGrayscaleTest, CachedPixelsMatchReferenceAcrossRotationsModesOffsetsAndStrides) {
-   for (bool psram : {false, true})
-     for (int width : {792, 800})
-diff --git a/test/epub_grayscale/stubs/GfxRenderer.h b/test/epub_grayscale/stubs/GfxRenderer.h
-index 8ba1f4b982617c1b60bdec02991d9fba51a53407..799f0bf13c4a218097ea15b9c1d4152f9a64341b 100644
---- a/test/epub_grayscale/stubs/GfxRenderer.h
-+++ b/test/epub_grayscale/stubs/GfxRenderer.h
-@@ -125,6 +125,11 @@ class GfxRenderer {
-     events.push_back(low ? "lsb" : "msb");
-     memcpy((low ? lsb : msb).data() + size_t(y) * stride, p, size_t(count) * stride);
-   }
-+  void protectGrayscaleHighlights(const uint8_t* mask) {
-+    if (!mask) return;
-+    assert(active && absolute && origin == 0 && rows == height);
-+    for (size_t i = 0; i < bw.size(); ++i) target[i] = (target[i] & ~mask[i]) | (bw[i] & mask[i]);
-+  }
-   void displayGrayBuffer() {
-     assert(!active);
-     events.push_back("gray");
