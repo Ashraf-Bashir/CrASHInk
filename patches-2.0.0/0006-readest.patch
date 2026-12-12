@@ -151,7 +151,7 @@ index fd30b2a..9332022 100644
  STR_CLIPPINGS_LOAD_FAILED: "Could not load highlights. Reopen the book to retry."
 
 diff --git a/lib/KOReaderSync/ChapterXPathResolver.cpp b/lib/KOReaderSync/ChapterXPathResolver.cpp
-index 8b3e6ad..7760cf2 100644
+index 8b3e6ad6e19ab75acabc683d739bd43e7b45416a..dc76a6110b9866b4992f15d1bc81971064598494 100644
 --- a/lib/KOReaderSync/ChapterXPathResolver.cpp
 +++ b/lib/KOReaderSync/ChapterXPathResolver.cpp
 @@ -1,19 +1,26 @@
@@ -181,7 +181,7 @@ index 8b3e6ad..7760cf2 100644
  namespace {
  std::string stripPrefix(const XML_Char* name) {
    if (!name) {
-@@ -718,3 +725,1373 @@ std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::share
+@@ -718,3 +725,1414 @@ std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::share
    }
    return xpath;
  }
@@ -497,30 +497,71 @@ index 8b3e6ad..7760cf2 100644
 +    }
 +    return false;
 +  }
++  static bool localSteps(std::string_view s, size_t& at, Target& point) {
++    while (at < s.size() && s[at] == '/') {
++      ++at;
++      uint32_t step = 0;
++      if (point.count == Limit || !number(s, at, step) || step == 0 || step > 131072 || !assertion(s, at)) return false;
++      point.steps[point.count++] = step;
++      if (step & 1) break;
++    }
++    return true;
++  }
++  static bool localPoint(std::string_view s, Target& point) {
++    size_t at = 0;
++    if (!localSteps(s, at, point) || !point.count) return false;
++    if (point.steps[point.count - 1] & 1) {
++      if (at >= s.size() || s[at++] != ':' || !number(s, at, point.offset) || !assertion(s, at)) return false;
++    }
++    // Side bias does not change the character anchor. Do not guess at other extensions.
++    if (s.substr(at, 4) == ";s=a" || s.substr(at, 4) == ";s=b") at += 4;
++    return at == s.size();
++  }
 +  bool parse(std::string_view s) {
-+    if (s.size() > 4096 || s.substr(0, 8) != "epubcfi(" || s.back() != ')') return false;
-+    size_t at = 8; uint32_t step = 0;
++    if (s.size() < 9 || s.size() > 4096 || s.substr(0, 8) != "epubcfi(" || s.back() != ')') return false;
++    s = s.substr(8, s.size() - 9);
 +    // The package path is /6/<even itemref>. Assertions may contain escaped '!'.
-+    if (s.substr(at, 3) != "/6/") return false;
-+    at += 3;
++    if (s.substr(0, 3) != "/6/") return false;
++    size_t at = 3;
++    uint32_t step = 0;
 +    if (!number(s, at, step) || step < 2 || step > 131072 || (step & 1) || !assertion(s, at)) return false;
 +    target.spine = static_cast<int>(step / 2 - 1);
 +    if (at >= s.size() || s[at++] != '!') return false;
-+    while (at < s.size() && s[at] == '/') {
-+      ++at;
-+      if (target.count == Limit || !number(s, at, step) || step == 0 || step > 131072 || !assertion(s, at)) return false;
-+      target.steps[target.count++] = step;
-+      if (step & 1) break;
++    s.remove_prefix(at);
++
++    // Foliate/Readest stores the visible page as a CFI range. Its first
++    // endpoint is the reading position. Recognize commas only outside assertions.
++    size_t firstComma = std::string_view::npos;
++    size_t secondComma = std::string_view::npos;
++    for (size_t i = 0; i < s.size();) {
++      if (s[i] == '[') {
++        if (!assertion(s, i)) return false;
++        continue;
++      }
++      if (s[i] == ',') {
++        if (firstComma == std::string_view::npos) firstComma = i;
++        else if (secondComma == std::string_view::npos) secondComma = i;
++        else return false;
++      }
++      ++i;
 +    }
-+    if (!target.count) return false;
-+    const bool text = target.steps[target.count - 1] & 1;
-+    if (text) {
-+      if (at >= s.size() || s[at++] != ':' || !number(s, at, target.offset) || !assertion(s, at)) return false;
++    if (firstComma == std::string_view::npos) return localPoint(s, target);
++    if (secondComma == std::string_view::npos || secondComma == firstComma + 1 || secondComma + 1 == s.size())
++      return false;
++
++    const auto common = s.substr(0, firstComma);
++    const auto from = s.substr(firstComma + 1, secondComma - firstComma - 1);
++    const auto to = s.substr(secondComma + 1);
++    at = 0;
++    if (!localSteps(common, at, target) || at != common.size() ||
++        (target.count && (target.steps[target.count - 1] & 1)) || from.front() != '/' || to.front() != '/')
++      return false;
++    Target end = target;
++    if (!localPoint(from, target) || !localPoint(to, end)) return false;
++    for (size_t i = 0; i < std::min(target.count, end.count); ++i) {
++      if (target.steps[i] != end.steps[i]) return target.steps[i] < end.steps[i];
 +    }
-+    // Side bias does not change the character anchor. Other extensions are
-+    // deliberately rejected rather than silently accepting a different point.
-+    if (s.substr(at, 4) == ";s=a" || s.substr(at, 4) == ";s=b") at += 4;
-+    return at + 1 == s.size() && s[at] == ')';
++    return target.count != end.count ? target.count < end.count : target.offset <= end.offset;
 +  }
 +
 + protected:
@@ -8258,10 +8299,10 @@ index 0000000..6d3ad31
 +}
 diff --git a/docs/readest-position-sync.md b/docs/readest-position-sync.md
 new file mode 100644
-index 0000000..09f6dda
+index 0000000000000000000000000000000000000000..4a2c4838641c7cabcf82769378b51fec68f1ebb1
 --- /dev/null
 +++ b/docs/readest-position-sync.md
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,45 @@
 +# Readest position sync
 +
 +Sync Readest is available in the shared control pickers, including Home long press.
@@ -8273,6 +8314,7 @@ index 0000000..09f6dda
 +- Exact-file native EPUB CFI locations are resolved by streaming the chapter. UTF-16
 +  text offsets (including emoji), XML entities and inline elements are converted
 +  to the reader's stable Unicode-codepoint offsets, independent of pagination.
++  For a visible-page CFI range, the reader resumes at the first endpoint.
 +- Uploads include matching native CFI and XPointer anchors when both can be verified.
 +  A mismatched native anchor is omitted rather than sending two different positions.
 +- Different-file/optimized editions use the existing source map or source-copy text
@@ -8321,10 +8363,10 @@ index 5f17c96..a4b585f 100644
      std::string href;
 diff --git a/test/readest_text_confidence/ReadestCfiPositionTest.cpp b/test/readest_text_confidence/ReadestCfiPositionTest.cpp
 new file mode 100644
-index 0000000..68f578e
+index 0000000000000000000000000000000000000000..541ce2a9f0e010e3416a6eb9ce24afec166cfc13
 --- /dev/null
 +++ b/test/readest_text_confidence/ReadestCfiPositionTest.cpp
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,47 @@
 +#include "ChapterXPathResolver.h"
 +#include <cassert>
 +#include <string>
@@ -8346,10 +8388,25 @@ index 0000000..68f578e
 +  assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/4!/4/4/1:1)")=="/body/DocFragment[2]/body/p[2]/text()[2].0");
 +  assert(ChapterXPathResolver::findCfiForVisibleTextOffset(book,1,12)=="epubcfi(/6/4!/4/4/1:1)");
 +  assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/2[escaped^]id]!/4/2/1:9;s=b)")==xpath);
++  // Foliate sends the current visible range, not necessarily a collapsed point.
++  uint32_t firstCharacter = UINT32_MAX;
++  int rangeSpine = -1;
++  assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/2[chapter]!/4/2,/1:9,/1:19)",
++      &firstCharacter,&rangeSpine)==xpath);
++  assert(firstCharacter==8 && rangeSpine==0);
++  assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/2[escaped^,id]!/4,/2/1:9[be,ta],/4/1:3)")==xpath);
++  assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/4!/4,/2/3:2,/4/1:1)")==
++      "/body/DocFragment[2]/body/p[1]/text()[2].2");
++  assert(ChapterXPathResolver::findXPathForCfi(book,"epubcfi(/6/4!/4,/2,/4/1:1)")==
++      "/body/DocFragment[2]/body/p[1]/text()[1].0");
 + }
 + for(auto invalid:{"", "epubcfi(/6/3!/4/2/1:0)", "epubcfi(/6/200!/4/2/1:0)",
 +  "epubcfi(/6/2!/4/2/1:7)", "epubcfi(/6/2!/4/2/1:99999)", "epubcfi(/6/2!/4/2/1)",
-+  "epubcfi(/6/2!/4/999/1:0)", "epubcfi(/6/2!/4/2/1:9999999999999999999999999999)"})
++  "epubcfi(/6/2!/4/999/1:0)", "epubcfi(/6/2!/4/2/1:9999999999999999999999999999)",
++  "epubcfi(/6/2!/4,,/2/1:10)", "epubcfi(/6/2!/4,/2/1:9,)",
++  "epubcfi(/6/2!/4,/2/1:9,/2/1:10,/4/1:1)", "epubcfi(/6/2!/4,/2/1:7,/2/1:12)",
++  "epubcfi(/6/2!/4,/4/1:1,/2/1:9)", "epubcfi(/6/2!/4,/2/1:10,/2/1:9)",
++  "epubcfi(/6/2!/4,/2/1:9,/2/1:10[broken)", "epubcfi(/6/2!/4,/2/1:9,/2/1:10~1.0)"})
 +  assert(ChapterXPathResolver::findXPathForCfi(book,invalid).empty());
 + assert(ChapterXPathResolver::findXPathForCfi(nullptr,"epubcfi(/6/2!/4/2/1:0)").empty());
 + auto noHead=std::make_shared<Epub>(std::vector<std::string>{"<html><body><p>Text</p></body></html>"});
@@ -8359,7 +8416,7 @@ index 0000000..68f578e
 +}
 diff --git a/test/readest_text_confidence/ReadestPositionRoundTripTest.cpp b/test/readest_text_confidence/ReadestPositionRoundTripTest.cpp
 new file mode 100644
-index 0000000..14d14c0
+index 0000000000000000000000000000000000000000..0dc247e62ebdc2f01ccce4be83a51868eb3094f9
 --- /dev/null
 +++ b/test/readest_text_confidence/ReadestPositionRoundTripTest.cpp
 @@ -0,0 +1,41 @@
@@ -8387,7 +8444,7 @@ index 0000000..14d14c0
 +  const auto restored=ProgressMapper::toCrossPoint(epub,remote,0,1000);
 +  assert(restored.valid && restored.hasVisibleTextOffset && restored.visibleTextOffset==8);
 +  // Readest moves to a different chapter; persist its timestamp and reopen.
-+  remote.xpath=ChapterXPathResolver::findXPathForCfi(epub,"epubcfi(/6/4!/4/2/1:3)");
++  remote.xpath=ChapterXPathResolver::findXPathForCfi(epub,"epubcfi(/6/4!/4/2,/1:3,/1:18)");
 +  remote.percentage=0.6f;
 +  const auto moved=ProgressMapper::toCrossPoint(epub,remote,0,50);
 +  assert(moved.valid && moved.spineIndex==1 && moved.hasVisibleTextOffset && moved.visibleTextOffset==3);
