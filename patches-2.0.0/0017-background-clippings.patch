@@ -1,80 +1,3 @@
-diff --git a/lib/GfxRenderer/GfxRenderer.cpp b/lib/GfxRenderer/GfxRenderer.cpp
-index ad591b914a4647b509d76c09c5a7646dc445d2e4..bab42a2012de7336dc07bc3336adbc95042890b2 100644
---- a/lib/GfxRenderer/GfxRenderer.cpp
-+++ b/lib/GfxRenderer/GfxRenderer.cpp
-@@ -2011,7 +2011,9 @@ void GfxRenderer::fillRectImpl(const int x, const int y, const int width, const
-     constexpr bool detailed = Coverage != -1 || C == Color::HighlightGreen ||
-                               C == Color::DeepGray;
-     constexpr int period = detailed ? 4 : 2;
-+    constexpr bool charcoalInk = C == Color::HighlightGreen && PreserveInk;
-     uint8_t blackMasks[period];
-+    uint8_t charcoalLiftMasks[charcoalInk ? period : 1];
-     for (int parityIdx = 0; parityIdx < period; ++parityIdx) {
-       const int samplePy = phyY0 + parityIdx;
-       int lxBase = 0, lyBase = 0;
-@@ -2033,7 +2035,7 @@ void GfxRenderer::fillRectImpl(const int x, const int y, const int width, const
-           lyBase = samplePy;
-           break;
-       }
--      uint8_t mask = 0;
-+      uint8_t mask = 0, charcoalLift = 0;
-       for (int b = 0; b < 8; ++b) {
-         const int lx = lxBase + b * dlxPerPhyX;
-         const int ly = lyBase + b * dlyPerPhyX;
-@@ -2051,18 +2053,35 @@ void GfxRenderer::fillRectImpl(const int x, const int y, const int width, const
-           isBlack = (((lx + ly) & 1) == 0);
-         }
-         if (isBlack) mask |= static_cast<uint8_t>(1u << (7 - b));
-+        if constexpr (charcoalInk)
-+          if (highlightDither::greenCharcoalLift(lx, ly)) charcoalLift |= static_cast<uint8_t>(1u << (7 - b));
-       }
-       blackMasks[samplePy & (period - 1)] = mask;
-+      if constexpr (charcoalInk) charcoalLiftMasks[samplePy & (period - 1)] = charcoalLift;
-     }
- 
-     for (int py = phyY0; py <= phyY1; ++py) {
-       const uint8_t blackMask = blackMasks[py & (period - 1)];
-       const uint8_t whiteMask = static_cast<uint8_t>(~blackMask);
- 
--      // PreserveInk only adds black dots. An ordinary fill replaces both
--      // black and white pixels inside the rectangle.
-+      // Green's existing paper stays half-tone. Lifting a nested subset
-+      // of the dark dots gives charcoal glyphs using the same single write
-+      // pass; even overlapping word/line pieces remain idempotent.
-       uint8_t* row = target + static_cast<int32_t>(py - originY) * panelStride;
--      if constexpr (PreserveInk) {
-+      if constexpr (charcoalInk) {
-+        const uint8_t lift = charcoalLiftMasks[py & (period - 1)];
-+        const auto tone = [&](uint8_t value) { return static_cast<uint8_t>((value | lift) & whiteMask); };
-+        const auto edge = [&](uint8_t& value, uint8_t mask) {
-+          value = (value & ~mask) | (tone(value) & mask);
-+        };
-+        if (byteStart == byteEnd) {
-+          edge(row[byteStart], headMask & tailMask);
-+        } else {
-+          edge(row[byteStart], headMask);
-+          for (int byte = byteStart + 1; byte < byteEnd; ++byte) row[byte] = tone(row[byte]);
-+          edge(row[byteEnd], tailMask);
-+        }
-+      } else if constexpr (PreserveInk) {
-         if (byteStart == byteEnd) {
-           row[byteStart] &= static_cast<uint8_t>(~(blackMask & headMask & tailMask));
-         } else {
-diff --git a/lib/GfxRenderer/HighlightDither.h b/lib/GfxRenderer/HighlightDither.h
-index d5701eba5095c0e4037dbe6429bc8080f0fa6d08..6a7cc8ba2a7987cecc6d1ae767fc47fdf5805684 100644
---- a/lib/GfxRenderer/HighlightDither.h
-+++ b/lib/GfxRenderer/HighlightDither.h
-@@ -9,4 +9,10 @@ inline constexpr uint8_t Bayer[4][4] = {{0,8,2,10},{12,4,14,6},{3,11,1,9},{15,7,
- constexpr bool black(int coverage, int x, int y) {
-   return Bayer[static_cast<unsigned>(y)&3][static_cast<unsigned>(x)&3] < coverage;
- }
-+// Lift one in four dark glyph dots to charcoal, distributed across every
-+// row and column. Only use positions already white in the 50% Green dither,
-+// so paper is unchanged and overlapping ribbons can apply this repeatedly.
-+constexpr bool greenCharcoalLift(int x, int y) {
-+  return (static_cast<unsigned>(x) & 3) == ((static_cast<unsigned>(y) & 3) ^ 1);
-+}
- }
 diff --git a/src/ClippingStore.cpp b/src/ClippingStore.cpp
 index 5c57b4484fa259edda6930c81461b204d84929c1..65d9e7b2d94dffcb5b86c4a5053dc3c54035ba24 100644
 --- a/src/ClippingStore.cpp
@@ -593,7 +516,7 @@ index f78558c2988284794b8fc54e90bfdd2d6e0d1d28..0780a78977159ca478c8eacb73cd3be8
  
  using ResultVariant =
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04ec48766d 100644
+index 9f40b666a80fa7544d1785695990957bdb6f44f8..c632737d0b526ac771c51e9a13066061d9ece9cf 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
 @@ -5,6 +5,7 @@
@@ -859,86 +782,26 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
    int x = 0, y = 0;
    bool pending = mappedInput.hasPendingActivity();
  #ifndef SIMULATOR
-@@ -8686,6 +8843,43 @@ void EpubReaderActivity::prepareCurrentSectionForRelayout(const bool preserveSta
-   if (preserveStatusBarAnchor && statusBarRelayoutOffset) cachedVisibleTextOffset = statusBarRelayoutOffset;
- }
- 
-+// Keep the exact already-painted Green ribbon out of the text-AA correction.
-+// Store clipped horizontal spans, not another panel-sized image or glyph cache.
-+struct EpubReaderActivity::GreenOverlayProtection {
-+  struct Span { int16_t left, right, top, bottom; };
-+  std::array<Span, FREEINK_DEVICE_X4PRO ? 128 : 0> spans;
-+  size_t count = 0;
-+  bool overflow = false;
-+  bool hasGreen = false;
-+  bool protectAa = false;
-+
-+  void add(int left, int top, int right, int bottom) {
-+    if (left >= right || top >= bottom || overflow) return;
-+    if (count > 0) {
-+      auto& last = spans[count - 1];
-+      if (top == last.top && bottom == last.bottom && left <= last.right && right >= last.left) {
-+        last.left = std::min<int>(left, last.left);
-+        last.right = std::max<int>(right, last.right);
-+        return;
-+      }
-+    }
-+    if (count == spans.size()) { overflow = true; return; }
-+    spans[count++] = {static_cast<int16_t>(left), static_cast<int16_t>(right),
-+                      static_cast<int16_t>(top), static_cast<int16_t>(bottom)};
-+  }
-+
-+  void apply(const GfxRenderer& renderer) const {
-+    // The text overlay uses zero for no correction. Never use this on
-+    // absolute image planes, where zero would paint black.
-+    if (renderer.getRenderMode() == GfxRenderer::BW || renderer.grayPlanesAreAbsolute()) return;
-+    if (!count) return;
-+    for (size_t i = 0; i < count; ++i) {
-+      const auto& r = spans[i];
-+      renderer.fillRect(r.left, r.top, r.right - r.left, r.bottom - r.top, true);
-+    }
-+  }
-+};
-+
- bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fontId, const int orientedMarginTop,
-                                         const int orientedMarginRight, const int orientedMarginBottom,
-                                         const int orientedMarginLeft, const bool updatePanel) {
-@@ -8817,12 +9011,21 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8817,12 +8974,15 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    // Optional, render-lifetime physical mask (~48 KiB on X4 Pro), allocated
    // only for reversed highlights in PSRAM. Reuse it for all gray passes.
    HeapByteBuffer highlightGrayProtection;
-+  GreenOverlayProtection greenProtection;
++  bool paintedGreen = false;
    const auto finalizeBufferComposition = [&]() {
--    if (drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft,
++    const bool recordGreen = FREEINK_DEVICE_X4PRO && updatePanel && renderer.getRenderMode() == GfxRenderer::BW;
++    if (recordGreen) paintedGreen = false;
+     if (drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft,
 -                               needsTextGrayscale && updatePanel ? &highlightGrayProtection : nullptr) &&
--        !highlightGrayProtection) {
++                               needsTextGrayscale && updatePanel ? &highlightGrayProtection : nullptr,
++                               recordGreen ? &paintedGreen : nullptr) &&
+         !highlightGrayProtection) {
 -      // Allocation fallback: retain readable reversed ink if a protection
 -      // mask cannot be obtained. Ordinary pages keep their normal smoothing.
-+    const bool recordGreen = FREEINK_DEVICE_X4PRO && updatePanel && renderer.getRenderMode() == GfxRenderer::BW;
-+    if (recordGreen) {
-+      greenProtection.count = 0;
-+      greenProtection.overflow = false;
-+      greenProtection.hasGreen = false;
-+      greenProtection.protectAa = needsTextGrayscale && !pageHasImages;
-+    }
-+    const bool reversedHighlights = drawClippingHighlights(
-+        *page, fontId, orientedMarginTop, orientedMarginLeft,
-+        needsTextGrayscale && updatePanel ? &highlightGrayProtection : nullptr, recordGreen ? &greenProtection : nullptr);
-+    if ((reversedHighlights && !highlightGrayProtection) || greenProtection.overflow) {
-+      // On an extremely fragmented page, preserve the finished highlights
-+      // without allocating a bitmap or presenting a second version of the page.
++      // Keep reversed ink readable if a protection buffer could not be allocated.
        needsTextGrayscale = false;
      }
      drawPublisherPageMarkers(renderer, *page, orientedMarginTop, contentBottom, foregroundBlack);
-@@ -8873,6 +9076,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
-     }
-     finalizeBufferComposition();
-     renderer.protectGrayscaleHighlights(highlightGrayProtection.get());
-+    greenProtection.apply(renderer);
-   };
-   if (pageHasImages && !regionalImageMsb) {
-     // Without a regional pass, prepare the photo before the normal page turn.
-@@ -8945,6 +9149,18 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8945,6 +9105,18 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    if (!updatePanel) {
      return true;
    }
@@ -946,7 +809,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
 +#if FREEINK_DEVICE_X4PRO
 +  if (!activeFootnotePreview) {
 +    const GreenPanelPage next{currentSpineIndex, section->currentPage, section->layoutSignature(),
-+                              greenProtection.hasGreen};
++                              paintedGreen};
 +    scrubGreenPage = lastGreenPanelPage.requiresCleanup(next);
 +    lastGreenPanelPage = next;
 +  }
@@ -957,7 +820,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
    const auto displayMonochromePage = [&]() {
      renderer.setRenderMode(GfxRenderer::BW);
      // An optimizer Gray hit may never have extracted the original. Let ZIP
-@@ -8967,7 +9183,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8967,7 +9139,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    if (regionalImageMsb) {
      // Advance the page with text only. Each photo goes straight from the page
      // background to grayscale in its own window.
@@ -966,7 +829,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
      cleanImageBasePending = false;
      const auto frameSize = renderer.getBufferSize();
      if (pageHasImagesNeedingDecode) {
-@@ -9022,10 +9238,14 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -9022,10 +9194,14 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    }
    if (pageHasImages) {
      // Use a single monochrome page turn when a photo-only grayscale window is unavailable.
@@ -982,27 +845,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
    const bool needsAnyGrayscale = needsTextGrayscale || needsImageGrayscale;
    const bool allowSingleTextMask = needsTextGrayscale && !SETTINGS.twoToneTextAA &&
                                     !activeFootnotePreview && !highlightGrayProtection;
-@@ -9064,11 +9284,16 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
-   if (needsAnyGrayscale) {
-     ensureGrayscaleStripScratch();
-   }
--  struct GrayProtectionContext { GfxRenderer* renderer; const uint8_t* mask; };
--  GrayProtectionContext protection{&renderer, highlightGrayProtection.get()};
-+  struct GrayProtectionContext {
-+    GfxRenderer& renderer;
-+    const uint8_t* mask;
-+    const GreenOverlayProtection& green;
-+  };
-+  GrayProtectionContext protection{renderer, highlightGrayProtection.get(), greenProtection};
-   const auto protectGrayPlane = [](void* context) {
-     const auto& value = *static_cast<GrayProtectionContext*>(context);
--    value.renderer->protectGrayscaleHighlights(value.mask);
-+    value.renderer.protectGrayscaleHighlights(value.mask);
-+    value.green.apply(value.renderer);
-   };
-   bool imageReplayFailed = false;
-   if (EpubGrayscale::runTiledGrayscalePass(renderer, *page, fontId, orientedMarginLeft, orientedMarginTop,
-@@ -9196,6 +9421,10 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9196,6 +9372,10 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
    bool replay = false;
    if (freshClippingTouch) {
      const auto point = freshClippingTouch->tap;
@@ -1013,7 +856,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
      freshClippingTouch.reset();
      if (!tapped && point) {
        touchX = point->x;
-@@ -9209,7 +9438,14 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9209,7 +9389,14 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
    int64_t bestDistance = std::numeric_limits<int64_t>::max();
    for (size_t i = 0; i < currentPageClippingTouchTargetCount && i < currentPageClippingTouchTargets.size(); ++i) {
      const auto& target = currentPageClippingTouchTargets[i];
@@ -1029,7 +872,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
  
      const int expandedWidth = std::max<int>(target.width, TOUCH_FOOTNOTE_TARGET_SIZE);
      const int expandedHeight = std::max<int>(target.height, TOUCH_FOOTNOTE_TARGET_SIZE);
-@@ -9234,29 +9470,57 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9234,29 +9421,57 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
      }
    }
  
@@ -1092,7 +935,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
    // One modal page and <=28 KiB geometry, owned only during adjustment. The
    // object itself is small; allocation must remain fallible on C3 devices.
    auto editor = makeUniqueNoThrow<OnPageHighlightActivity>(
-@@ -9270,9 +9534,51 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
+@@ -9270,9 +9485,51 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
          return self->section->loadPage(target);
        });
    if (!editor) { LOG_ERR("CLIP", "Cannot allocate on-page highlight editor"); return; }
@@ -1144,7 +987,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
        if (action->adjusted) {
          {
            RenderLock lock(*this);
-@@ -9294,6 +9600,9 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
+@@ -9294,6 +9551,9 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
  }
  
  void EpubReaderActivity::showClippingEditor(const size_t clippingIndex) {
@@ -1154,14 +997,14 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
    if (clippingIndex >= CLIPPINGS.clippingCount()) return;
  
    const float hint = section && section->pageCount > 1
-@@ -9516,8 +9825,17 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
+@@ -9516,8 +9776,17 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
  }
  
  bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int fontId, const int orientedMarginTop,
 -                                                const int orientedMarginLeft, HeapByteBuffer* grayProtection) {
 -  if (!section || !CLIPPINGS.hasClippings() || renderer.getRenderMode() != GfxRenderer::BW) return false;
 +                                               const int orientedMarginLeft, HeapByteBuffer* grayProtection,
-+                                               GreenOverlayProtection* green) {
++                                               bool* paintedGreen) {
 +  if (!section || renderer.getRenderMode() != GfxRenderer::BW) return false;
 +#if FREEINK_DEVICE_X4PRO
 +  const auto* pending = writeHighlightPreview && writeHighlightPage.revision == CLIPPINGS.contentRevision() &&
@@ -1174,7 +1017,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
  
  #if CROSSINK_APP_CAP_TOUCH
    currentPageClippingTouchTargets.fill({});
-@@ -9534,6 +9852,21 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -9534,6 +9803,21 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
      prepared = &cache->claim(section->currentPage);
    }
    if (!prepared->ready) collectClippingPageMatches(page, *prepared, false);
@@ -1196,7 +1039,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
    const auto& matches = prepared->matches;
    const auto& matchClippingIndices = prepared->clippingIndices;
    const uint16_t matchCount = prepared->count;
-@@ -9542,10 +9875,22 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -9542,10 +9826,22 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
    std::array<ClippingColor, CLIPPING_MAX_PAGE_MATCHES> colors{};
    bool needsLightInk = false;
    for (uint16_t i = 0; i < matchCount; ++i) {
@@ -1223,52 +1066,15 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
      }
    }
    if (needsLightInk && grayProtection) {
-@@ -9649,10 +9994,22 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
-       }
-     }
-   }
--  const auto paintMarker = [&](const ClippingHighlightGeometry::GapRect& rect, int owner) {
-+  const auto paintMarker = [&](const ClippingHighlightGeometry::GapRect& rect, int owner, const PageTextLine& line) {
+@@ -9653,6 +9949,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
      ClippingHighlightGeometry::paintSeparated(
          rect, contourSeams, owner, [&](const ClippingHighlightGeometry::GapRect& piece) {
            const auto color = colors[owner];
-+          if (green && color == ClippingColor::Green) green->hasGreen = true;
-+          if (green && green->protectAa && color == ClippingColor::Green) {
-+            int left = piece.x, right = piece.x + piece.width;
-+            int top = piece.y, bottom = piece.y + piece.height;
-+            if (line.clipWidth > 0 && line.clipHeight > 0) {
-+              left = std::max(left, orientedMarginLeft + line.clipX);
-+              right = std::min(right, orientedMarginLeft + line.clipX + line.clipWidth);
-+              top = std::max(top, orientedMarginTop + line.clipY);
-+              bottom = std::min(bottom, orientedMarginTop + line.clipY + line.clipHeight);
-+            }
-+            green->add(left, top, right, bottom);
-+          }
++          if (paintedGreen && color == ClippingColor::Green && piece.width > 0 && piece.height > 0) *paintedGreen = true;
            if (grayProtection && *grayProtection &&
                (color == ClippingColor::Solid || color == ClippingColor::DarkGrey))
              renderer.markGrayProtectionRect(grayProtection->get(), piece.x, piece.y, piece.width, piece.height);
-@@ -9782,9 +10139,9 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
-         // close the outer top/bottom gutter on a one-line clipping.
-         gap.y = marker.y;
-         gap.height = marker.height;
--        paintMarker(gap, matchIndex);
-+        paintMarker(gap, matchIndex, line);
-       }
--      paintMarker(marker, matchIndex);
-+      paintMarker(marker, matchIndex, line);
-       int hitLeft = wordX, hitRight = wordX + wordW;
-       const int limitLeft = line.clipWidth > 0 ? std::max(bezelLeft, orientedMarginLeft + line.clipX) : bezelLeft;
-       const int limitRight = line.clipWidth > 0 ? std::min(renderer.getScreenWidth() - bezelRight,
-@@ -9793,7 +10150,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
-       const auto continuation = [&](bool left) {
-         const auto tip = ClippingHighlightGeometry::continuationTip(marker, left, limitLeft, limitRight);
-         ClippingHighlightGeometry::paintContinuation(
--            tip, left, [&](const ClippingHighlightGeometry::GapRect& row) { paintMarker(row, matchIndex); });
-+            tip, left, [&](const ClippingHighlightGeometry::GapRect& row) { paintMarker(row, matchIndex, line); });
-         if (tip.width > 0) {
-           hitLeft = std::min(hitLeft, tip.x);
-           hitRight = std::max(hitRight, tip.x + tip.width);
-@@ -9818,6 +10175,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -9818,6 +10115,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
          }
        }
  #endif
@@ -1277,7 +1083,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..3ab47f897227c58986ecf705c867fd04
        previousHighlight = currentHighlight;
        previousHighlightBlock = &block;
 diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
-index 14d192d1acd709e280ff5a78f264f7e26cd28717..e2283f00608f3b4cb3e3e767ef7a6c88c8e835f2 100644
+index 14d192d1acd709e280ff5a78f264f7e26cd28717..448c251abaa13ddb6acf9fe30a545ee6897f3437 100644
 --- a/src/activities/reader/EpubReaderActivity.h
 +++ b/src/activities/reader/EpubReaderActivity.h
 @@ -165,6 +165,22 @@ class EpubReaderActivity final : public Activity {
@@ -1329,18 +1135,17 @@ index 14d192d1acd709e280ff5a78f264f7e26cd28717..e2283f00608f3b4cb3e3e767ef7a6c88
  #endif
    using SavedPosition = EpubLinkReturnState::Position;
    static constexpr int MAX_FOOTNOTE_DEPTH = EpubLinkReturnState::MAX_DEPTH;
-@@ -491,7 +526,9 @@ class EpubReaderActivity final : public Activity {
+@@ -491,7 +526,8 @@ class EpubReaderActivity final : public Activity {
                        int orientedMarginBottom, int orientedMarginLeft, bool updatePanel);
    bool ensureGrayscaleStripScratch();
    void releaseGrayscaleStripScratch(bool force = false);
 -  bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft, HeapByteBuffer* grayProtection = nullptr);
-+  struct GreenOverlayProtection;
 +  bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft,
-+                             HeapByteBuffer* grayProtection = nullptr, GreenOverlayProtection* green = nullptr);
++                             HeapByteBuffer* grayProtection = nullptr, bool* paintedGreen = nullptr);
    void renderStatusBar() const;
    void refreshChapterGroupEstimate(uint16_t viewportWidth, uint16_t viewportHeight);
    bool resolveChapterGroupPageProgress(int& currentPage, int& pageCount, float& chapterProgress,
-@@ -608,7 +645,7 @@ class EpubReaderActivity final : public Activity {
+@@ -608,7 +644,7 @@ class EpubReaderActivity final : public Activity {
    bool handleTouchFootnoteLink(int touchX, int touchY);
    bool handleTouchClippingTap(bool tapped, int touchX, int touchY);
    void showClippingEditor(size_t clippingIndex);
@@ -2849,33 +2654,27 @@ index 26ce362623d497eac3293be7b6980580c23cf0b0..c47d8213f58289653a2a568ba0e6eb64
 + body = head + branches.split('#else', 1)[1]
 +Path(sys.argv[2]).write_text(body)
 diff --git a/test/highlight_word_edit/RedHighlightInkTest.cpp b/test/highlight_word_edit/RedHighlightInkTest.cpp
-index 5ef1a03d4f67f0b16e8e0a01019d6154f67de4d3..e9360a73729a8678bb81268862f5ac128a5295d8 100644
+index 5ef1a03d4f67f0b16e8e0a01019d6154f67de4d3..cfbbfa8850e1f3371c8d78a43d9b5180eb1b2b31 100644
 --- a/test/highlight_word_edit/RedHighlightInkTest.cpp
 +++ b/test/highlight_word_edit/RedHighlightInkTest.cpp
-@@ -179,3 +179,46 @@ TEST(HighlightGrayscale, RotationMapsProtectionAndKeepsSeparatorGapsClear) {
+@@ -70,6 +70,7 @@ struct PagePaint {
+  std::unique_ptr<uint8_t[]> original=std::make_unique<uint8_t[]>(16);
+  std::array<ClippingColor,2> colors{ClippingColor::DarkGrey,ClippingColor::Solid};
+  std::unique_ptr<uint8_t[]>* grayProtection=nullptr;
++ bool* paintedGreen=nullptr;
+  int contourSeams=0;
+  PagePaint() {
+    renderer.pixels.fill(0xff);
+@@ -179,3 +180,43 @@ TEST(HighlightGrayscale, RotationMapsProtectionAndKeepsSeparatorGapsClear) {
    for(int x=0;x<3;++x) {int px,py;r.screenToPanel(x,0,px,py);EXPECT_EQ((plane[py]>>(7-px))&1,x==1 ? 1 : 0);}
   }
  }
 +
-+TEST(GreenHighlightInk, CharcoalDotsAreNestedInTheExistingGreenPaper) {
-+ int paper = 0, ink = 0;
-+ for (int y=0;y<4;++y) {
-+   int lifted=0;
-+   for (int x=0;x<4;++x) {
-+     const bool greenPaper=highlightDither::black(highlightDither::Green,x,y);
-+     const bool lift=highlightDither::greenCharcoalLift(x,y);
-+     EXPECT_FALSE(greenPaper && lift);
-+     paper += greenPaper;
-+     ink += !lift;
-+     lifted += lift;
-+   }
-+   EXPECT_EQ(lifted,1);
-+ }
++TEST(GreenHighlightInk, LegacyHalfToneNeverLiftsOriginalInk) {
++ int paper = 0;
++ for (int y=0;y<4;++y) for (int x=0;x<4;++x)
++   paper += highlightDither::black(highlightDither::Green,x,y);
 + EXPECT_EQ(paper,8);
-+ EXPECT_EQ(ink,12);
-+}
-+
-+TEST(GreenHighlightInk, CharcoalLeavesPaperAndUnselectedPixelsUnchangedInEveryOrientation) {
 + for (auto orientation:{GfxRenderer::Portrait,GfxRenderer::PortraitInverted,
 +                       GfxRenderer::LandscapeClockwise,GfxRenderer::LandscapeCounterClockwise}) {
 +   GfxRenderer renderer;
@@ -2887,17 +2686,28 @@ index 5ef1a03d4f67f0b16e8e0a01019d6154f67de4d3..e9360a73729a8678bb81268862f5ac12
 +   renderer.shadeRect(1,1,width-2,height-2,Color::HighlightGreen);
 +   const auto first=renderer.pixels;
 +   renderer.shadeRect(2,2,width-4,height-4,Color::HighlightGreen);
-+   EXPECT_EQ(renderer.pixels,first);  // Overlapping clipped ribbon pieces are safe.
++   EXPECT_EQ(renderer.pixels,first);
 +   for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
 +     int px,py;
 +     renderer.screenToPanel(x,y,px,py);
 +     const bool wasWhite=(baseline[py*2+px/8] & (0x80>>(px&7))) != 0;
 +     const bool inside=x>0 && y>0 && x<width-1 && y<height-1;
-+     const bool white=!highlightDither::black(highlightDither::Green,x,y) &&
-+                      (wasWhite || highlightDither::greenCharcoalLift(x,y));
++     const bool white=wasWhite && !highlightDither::black(highlightDither::Green,x,y);
 +     EXPECT_EQ(renderer.get(px,py),inside ? white : wasWhite);
 +   }
 + }
++}
++
++TEST(GreenHighlightInk, OnlyGreenPaintRequestsGreenPageTracking) {
++ PagePaint page;
++ bool green = false;
++ page.paintedGreen = &green;
++ page.paint({0,0,8,4},0);
++ page.paint({0,0,8,4},1);
++ EXPECT_FALSE(green);
++ page.colors[0] = ClippingColor::Green;
++ page.paint({0,0,8,4},0);
++ EXPECT_TRUE(green);
 +}
 diff --git a/test/highlight_word_edit/merge_stubs/ClippingStore.h b/test/highlight_word_edit/merge_stubs/ClippingStore.h
 index 441cf7bf6330778a5993fdb3fcdd88c5c30f1037..aec74682788c7494bd324f3bf32cbbb11238d6a9 100644
