@@ -40,9 +40,8 @@ check after installation.
   UTF-8 selections retain their byte boundaries.
 - X4 Pro prepares highlight saves and recolors in the background. A fresh
   highlight can open its toolbar before the write commits; failed writes keep
-  the previous saved data. Readest can sync while the reader stays open using
-  verified HTTPS. A newer remote position is offered without interrupting
-  reading, and a delayed response cannot replace a page reached after sync began.
+  the previous saved data. Readest uses its dedicated sync screen; reading
+  resumes after sync.
 - Highlight dragging follows word/line gaps and tolerates a missing contact frame
   for 50 ms before committing. Reader idle scans/prewarming pause during touch.
 - Chapter headings and navigation labels stay bold; full/partial chapter layouts
