@@ -1,13 +1,18 @@
 diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
-index 3ef8d3d106a1e9a12f4c7981746834701bca8679..9fd0c4a990b07da26e5b3da7933b7d4fedb82c3a 100644
+index 3ef8d3d106a1e9a12f4c7981746834701bca8679..190a0074cca52b9787b3ae5a0a0e60af3a93147f 100644
 --- a/lib/I18n/translations/english.yaml
 +++ b/lib/I18n/translations/english.yaml
-@@ -1174,6 +1174,17 @@ STR_READEST_SYNC: "Readest Sync"
+@@ -1174,6 +1174,22 @@ STR_READEST_SYNC: "Readest Sync"
  STR_READEST_SYNC_BOOK: "Sync Readest"
  STR_READEST_AUTO_SYNC: "Readest Auto-Sync"
  STR_READEST_SYNCING_BOOK: "Syncing Readest..."
 +STR_READEST_BG_SECURE_UNAVAILABLE: "Secure background sync unavailable"
-+STR_READEST_BG_WIFI: "No saved Wi-Fi. Open Sync Readest."
++STR_READEST_BG_WIFI: "Readest could not connect to Wi-Fi"
++STR_READEST_CONNECT_WIFI: "Connect to Wi-Fi"
++STR_READEST_NO_SAVED_WIFI: "No saved Wi-Fi network."
++STR_READEST_SAVED_WIFI_FAILED: "Could not join your saved Wi-Fi network."
++STR_READEST_SAVE_POSITION_FAILED: "Could not save reading position."
++STR_READEST_ERR_UNKNOWN: "The cause is unknown. Try syncing again."
 +STR_READEST_BG_BOOK: "Book match needed. Open Sync Readest."
 +STR_READEST_BG_REMOTE: "Readest has a newer location. Open Sync Readest."
 +STR_READEST_BG_PARTIAL: "Readest: some highlights skipped"
@@ -638,7 +643,7 @@ index 03f0e4cbc5467bc79d159d129d855b3450310962..abafad30c443e72833b4c4f322ea5bb2
      return;
    }
 diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
-index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167c6ca0176 100644
+index 9f40b666a80fa7544d1785695990957bdb6f44f8..807e7b062920244d4e0966d578c05a8a6c58faec 100644
 --- a/src/activities/reader/EpubReaderActivity.cpp
 +++ b/src/activities/reader/EpubReaderActivity.cpp
 @@ -5,6 +5,7 @@
@@ -657,7 +662,15 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
  #include "ReadestSyncActivity.h"
  #include "RecentBooksStore.h"
  #include "SdCardFont.h"
-@@ -1187,10 +1189,10 @@ ToastRect computeToastRect(const GfxRenderer& renderer, const char* msg) {
+@@ -96,6 +98,7 @@
+ #include "activities/reader/ControlsOptionsActivity.h"
+ #include "activities/settings/HyphenationManagerActivity.h"
+ #include "activities/settings/StatusBarSettingsActivity.h"
++#include "activities/network/WifiSelectionActivity.h"
+ #include "activities/util/ConfirmationActivity.h"
+ #include "activities/util/IntervalSelectionActivity.h"
+ #include "clippings/ClippingHighlightGeometry.h"
+@@ -1187,10 +1190,10 @@ ToastRect computeToastRect(const GfxRenderer& renderer, const char* msg) {
    return {toastX, toastY, toastW, toastH};
  }
 
@@ -670,7 +683,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
    const ToastRect toast = computeToastRect(renderer, msg);
    renderer.fillRect(toast.x, toast.y, toast.w, toast.h, toastBackgroundBlack);
    renderer.drawRect(toast.x, toast.y, toast.w, toast.h, !toastBackgroundBlack);
-@@ -2821,6 +2823,139 @@ bool EpubReaderActivity::usesMenuButtonOrientation() const {
+@@ -2821,6 +2824,211 @@ bool EpubReaderActivity::usesMenuButtonOrientation() const {
                                            endOfBookMenuActive.load(std::memory_order_relaxed));
  }
 
@@ -682,6 +695,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
 +    case ReadestFeedback::Complete: return tr(STR_READEST_SYNC_DONE);
 +    case ReadestFeedback::Partial: return tr(STR_READEST_BG_PARTIAL);
 +    case ReadestFeedback::ConnectWifi: return tr(STR_READEST_BG_WIFI);
++    case ReadestFeedback::NetworkError: return tr(STR_READEST_ERR_NETWORK);
 +    case ReadestFeedback::ChooseBook: return tr(STR_READEST_BG_BOOK);
 +    case ReadestFeedback::RemotePosition: return tr(STR_READEST_BG_REMOTE);
 +    case ReadestFeedback::PositionChanged: return tr(STR_READEST_BG_STILL_READING);
@@ -693,6 +707,58 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
 +}
 +}
 +
++void EpubReaderActivity::queueReadestFailure(std::string detail, const bool offerWifi) {
++  readestFailureDetail = std::move(detail);
++  readestFailureOffersWifi = offerWifi;
++}
++
++bool EpubReaderActivity::showReadestFailure(const bool rawInput) {
++  // Do not replace a highlight/menu popup or consume the gesture that happened
++  // to coincide with the worker finishing. The reader offers this when idle.
++  if (readestFailureDetail.empty() || rawInput || quickActionsPopup.isActive() || activeFootnotePreview) return false;
++  RenderLock lock(RenderLock::Mode::Try);
++  if (!lock.ownsLock()) return false;
++  const auto detail = std::move(readestFailureDetail);
++  readestFailureDetail.clear();
++  std::string title = std::string(tr(STR_READEST_SYNC_FAILED)) + ": " + detail;
++  std::replace(title.begin(), title.end(), '\n', ' ');
++  const bool offerWifi = readestFailureOffersWifi;
++  const char* actions[] = {tr(STR_OK), tr(STR_READEST_CONNECT_WIFI)};
++  quickActionsPopup.show(title.c_str(), actions, offerWifi ? 2 : 1, 0, [this, offerWifi](const int index) {
++    if (offerWifi && index == 1) openReadestWifiLogin();
++  });
++  if (offerWifi) quickActionsPopup.setPrimaryOptionIndex(1);
++  readestFeedback.store(static_cast<uint8_t>(ReadestFeedback::None), std::memory_order_relaxed);
++  requestUpdate();
++  return true;
++}
++
++void EpubReaderActivity::openReadestWifiLogin() {
++  auto picker = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, false, true);
++  if (!picker) {
++    queueReadestFailure(tr(STR_READEST_ERR_MEMORY), false);
++    return;
++  }
++  pauseReadingPaceTimer("readest_wifi");
++  startActivityForResult(std::move(picker), [this](const ActivityResult& result) {
++    resumeReadingPaceTimer("readest_wifi_return");
++    // The Wi-Fi picker temporarily unloads SD fonts for radio allocations.
++    // Restore the active book's settings and its font before redrawing it.
++    {
++      RenderLock lock(*this);
++      if (epub) ensureReaderSdFontLoaded(renderer, epub.get());
++    }
++    const auto* wifi = std::get_if<WifiResult>(&result.data);
++    if (!result.isCancelled && wifi && wifi->connected) {
++      readestAutomaticRequest = false;
++      readestInteractiveRetry = false;
++      readestRecoveryWifi = true;
++      readestBackgroundRequested = true;
++    }
++    requestUpdate();
++  });
++}
++
 +void EpubReaderActivity::pollReadestBackground(const bool rawInput) {
 +  if (!ReadestSyncActivity::supportsBackground() || !epub) return;
 +  const auto display = [this](const ReadestFeedback feedback) {
@@ -700,15 +766,31 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
 +    readestFeedback.store(static_cast<uint8_t>(feedback), std::memory_order_relaxed);
 +    requestUpdate();
 +  };
-+  const auto result = ReadestSyncActivity::pollBackground(epub->getPath(), &readestRemoteOffer);
++  const auto report = [&](const ReadestFeedback feedback, std::string detail = {}) {
++    const bool wifi = feedback == ReadestFeedback::ConnectWifi || feedback == ReadestFeedback::NetworkError;
++    if (!readestAutomaticRequest && (wifi || feedback == ReadestFeedback::Failed ||
++                                    feedback == ReadestFeedback::LowMemory ||
++                                    feedback == ReadestFeedback::SecureTransportUnavailable)) {
++      if (detail.empty()) detail = wifi ? tr(STR_READEST_ERR_NETWORK) :
++          feedback == ReadestFeedback::LowMemory ? tr(STR_READEST_ERR_MEMORY) :
++          feedback == ReadestFeedback::SecureTransportUnavailable ? tr(STR_READEST_BG_SECURE_UNAVAILABLE) :
++          tr(STR_READEST_ERR_UNKNOWN);
++      queueReadestFailure(std::move(detail), wifi);
++      display(ReadestFeedback::None);
++    } else if (!readestAutomaticRequest || feedback == ReadestFeedback::Syncing ||
++               feedback == ReadestFeedback::Complete || feedback == ReadestFeedback::RemotePosition) {
++      display(feedback);
++    }
++  };
++  std::string failureDetail;
++  const auto result = ReadestSyncActivity::pollBackground(epub->getPath(), &readestRemoteOffer, &failureDetail);
 +  if (result != ReadestFeedback::None) {
 +    if (result != ReadestFeedback::RemotePosition) readestRemoteOffer = {};
-+    readestInteractiveRetry = result == ReadestFeedback::ConnectWifi || result == ReadestFeedback::ChooseBook ||
++    readestInteractiveRetry = result == ReadestFeedback::ChooseBook ||
 +                              result == ReadestFeedback::RemotePosition || result == ReadestFeedback::LowMemory;
 +    // Unavailable automatic housekeeping should not repeatedly interrupt the
 +    // reader; a manual request always gives feedback.
-+    if (!readestAutomaticRequest || result == ReadestFeedback::Complete || result == ReadestFeedback::RemotePosition)
-+      display(result);
++    report(result, std::move(failureDetail));
 +    readestAutomaticRequest = false;
 +  }
 +  if (readestFeedback.load(std::memory_order_relaxed) && millis() - readestFeedbackAt >= 2600) {
@@ -726,19 +808,22 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
 +    if (activeFootnotePreview) return;
 +    if (!saveReadingProgress()) {
 +      readestBackgroundRequested = false;
++      if (std::exchange(readestRecoveryWifi, false)) ReadestSyncActivity::releaseRecoveryWifi();
++      report(ReadestFeedback::Failed, tr(STR_READEST_SAVE_POSITION_FAILED));
 +      readestAutomaticRequest = false;
-+      display(ReadestFeedback::Failed);
 +      return;
 +    }
 +    haveProgress = EpubReaderUtils::loadProgress(*epub, progress, "RDS");
 +    shade = SETTINGS.highlightColor;
 +  }
 +  const auto started = ReadestSyncActivity::startBackground(renderer, mappedInput, epub->getPath(), progress,
-+                                                          haveProgress, shade);
++                                                          haveProgress, shade, readestRecoveryWifi);
 +  if (started == ReadestFeedback::None) return;
 +  readestBackgroundRequested = false;
 +  if (started == ReadestFeedback::LowMemory) readestInteractiveRetry = true;
-+  if (started == ReadestFeedback::Syncing || !readestAutomaticRequest) display(started);
++  report(started);
++  if (std::exchange(readestRecoveryWifi, false) && started != ReadestFeedback::Syncing)
++    ReadestSyncActivity::releaseRecoveryWifi();
 +  if (started != ReadestFeedback::Syncing) readestAutomaticRequest = false;
 +}
 +
@@ -810,7 +895,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
  void EpubReaderActivity::onEnter() {
    Activity::onEnter();
    pageLoadRetryCount = 0;
-@@ -2996,11 +3131,18 @@ void EpubReaderActivity::onEnter() {
+@@ -2996,11 +3204,19 @@ void EpubReaderActivity::onEnter() {
    }
 
    showOpeningFeedback();
@@ -826,10 +911,11 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
 
  void EpubReaderActivity::onExit() {
 +  ReadestSyncActivity::cancelBackground();
++  if (std::exchange(readestRecoveryWifi, false)) ReadestSyncActivity::releaseRecoveryWifi();
    stopIndexAhead(); // ActivityManager already holds RenderLock during exit.
    sdFontSystem.setContentSizeScales({512, 192});
    clippingPreparePage.reset();
-@@ -3666,6 +3808,9 @@ void EpubReaderActivity::flushPendingSyncMark() {
+@@ -3666,6 +3882,9 @@ void EpubReaderActivity::flushPendingSyncMark() {
  }
 
  void EpubReaderActivity::loop() {
@@ -839,15 +925,16 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
    if (mappedInput.hasPendingActivity() || RenderLock::peek()) statsSaveDelay.defer(millis());
    pluginEvents.pollWhenIdle(getCurrentBookPath());
    flushPendingSyncMark();
-@@ -3689,6 +3834,7 @@ void EpubReaderActivity::loop() {
+@@ -3689,6 +3908,8 @@ void EpubReaderActivity::loop() {
      cancelSilentPrefetchForInput();
    }
 
 +  pollReadestBackground(rawReaderInput);
++  if (showReadestFailure(rawReaderInput)) return;
    if (quickActionsPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
    if (!epub) {
      // Should never happen
-@@ -3720,7 +3866,11 @@ void EpubReaderActivity::loop() {
+@@ -3720,7 +3941,11 @@ void EpubReaderActivity::loop() {
      if (millis() - freshClippingTouch->savedAt >= 2000) freshClippingTouch.reset();
      else if (rawReaderInput || touch.tapped) freshClippingTouch->tap.reset();
    }
@@ -859,7 +946,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
  #else
    constexpr bool waitForHighlightTargets = false;
  #endif
-@@ -5131,8 +5281,38 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+@@ -5131,8 +5356,38 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
                                 [this](const ActivityResult&) { resumeReadingPaceTimer("readest_settings_return"); });
          break;
        }
@@ -900,7 +987,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
        const bool saved = saveReadingProgress();
        if (!saved) {
          LOG_ERR("RDS", "Aborting Readest sync because current progress could not be saved");
-@@ -5313,6 +5493,9 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+@@ -5313,6 +5568,9 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
        break;
      }
      case EpubReaderMenuAction::VIEW_CLIPPINGS: {
@@ -910,7 +997,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
        pauseReadingPaceTimer("clipping_list");
        startActivityForResult(std::make_unique<EpubReaderClippingListActivity>(renderer, mappedInput, epub.get()),
                               [this, returnToReaderMenu](const ActivityResult& result) {
-@@ -5599,6 +5782,9 @@ void EpubReaderActivity::openAutoPageTurnIntervalPicker(const bool ignoreInitial
+@@ -5599,6 +5857,9 @@ void EpubReaderActivity::openAutoPageTurnIntervalPicker(const bool ignoreInitial
 
  void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dictionaryRequest,
                                              const bool ignoreInitialBackRelease) {
@@ -920,7 +1007,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
    if (!section || !epub) {
      requestUpdate();
      return;
-@@ -5976,6 +6162,26 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -5976,6 +6237,26 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
          metadata.layoutSignature = clippingLayoutSignature;
          metadata.color = static_cast<ClippingColor>(SETTINGS.highlightColor);
          metadata.sourceStart = clip.sourceStart; metadata.sourceEnd = clip.sourceEnd;
@@ -947,7 +1034,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
          size_t clippingIndex = SIZE_MAX;
          bool merged = false;
          const auto addResult = HighlightMerge::add(epub, metadata, chapterTitle.c_str(), clip.text, clippingIndex, merged);
-@@ -6000,6 +6206,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -6000,6 +6281,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
          clippingFeedback = addResult == ClippingStore::AddResult::LimitReached ? tr(STR_CLIPPING_LIMIT_REACHED)
                             : saved                                             ? nullptr
                                                                                 : tr(STR_CLIPPING_FAILED);
@@ -955,7 +1042,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
        }
      }
      resumeReadingPaceTimer("clip_selection_return");
-@@ -6007,16 +6214,98 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+@@ -6007,16 +6289,98 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
      MemoryBudget::logHeapShape("clip.after_font_release");
      pendingHeapShapeReaderRedrawStages.fetch_or(HEAP_SHAPE_REDRAW_CLIP, std::memory_order_relaxed);
      if (clippingFeedback) {
@@ -1054,7 +1141,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
  void EpubReaderActivity::resetReadingPaceData() {
    stableReadingPace = {};
    lastBookTimeLeftSeconds = 0;
-@@ -7190,6 +7479,7 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn, const char* source) {
+@@ -7190,6 +7554,7 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn, const char* source) {
        section.reset();
      }
    }
@@ -1062,7 +1149,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
    lastPageTurnTime = millis();
    requestUpdate();
  }
-@@ -7239,6 +7529,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+@@ -7239,6 +7604,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
    }
 
    const auto showPendingSyncSaveError = [this]() {
@@ -1072,7 +1159,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
      if (!pendingSyncSaveError) return;
      pendingSyncSaveError = false;
      GUI.drawPopup(renderer, tr(STR_SAVE_PROGRESS_FAILED));
-@@ -8615,6 +8908,8 @@ bool EpubReaderActivity::queueProgressSave(const int spineIndex, const int curre
+@@ -8615,6 +8983,8 @@ bool EpubReaderActivity::queueProgressSave(const int spineIndex, const int curre
      return true;
    }
    const uint32_t positionKey = (static_cast<uint32_t>(spineIndex) << 16) | static_cast<uint16_t>(currentPage);
@@ -1081,7 +1168,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
    if (!progressSaveDebouncer.observe(positionKey, static_cast<uint32_t>(pageCount)) && !forceSave) {
      return true;
    }
-@@ -8895,6 +9190,13 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+@@ -8895,6 +9265,13 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
    // until that finishes, so its saved region contains only clean page pixels.
    const bool deferFontDamagedToast = updatePanel && pageHasImages && !deferImageLoading;
    const auto drawPageFeedback = [&](bool absolutePlane) {
@@ -1095,7 +1182,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
      const auto drawModeFeedback = [&](const char* message) {
        if (absolutePlane)
          drawToastBuffer(renderer, message);
-@@ -9196,6 +9498,10 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9196,6 +9573,10 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
    bool replay = false;
    if (freshClippingTouch) {
      const auto point = freshClippingTouch->tap;
@@ -1106,7 +1193,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
      freshClippingTouch.reset();
      if (!tapped && point) {
        touchX = point->x;
-@@ -9209,7 +9515,14 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9209,7 +9590,14 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
    int64_t bestDistance = std::numeric_limits<int64_t>::max();
    for (size_t i = 0; i < currentPageClippingTouchTargetCount && i < currentPageClippingTouchTargets.size(); ++i) {
      const auto& target = currentPageClippingTouchTargets[i];
@@ -1122,7 +1209,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
 
      const int expandedWidth = std::max<int>(target.width, TOUCH_FOOTNOTE_TARGET_SIZE);
      const int expandedHeight = std::max<int>(target.height, TOUCH_FOOTNOTE_TARGET_SIZE);
-@@ -9234,29 +9547,42 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
+@@ -9234,29 +9622,42 @@ bool EpubReaderActivity::handleTouchClippingTap(const bool tapped, int touchX, i
      }
    }
 
@@ -1169,7 +1256,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
    // One modal page and <=28 KiB geometry, owned only during adjustment. The
    // object itself is small; allocation must remain fallible on C3 devices.
    auto editor = makeUniqueNoThrow<OnPageHighlightActivity>(
-@@ -9270,9 +9596,30 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
+@@ -9270,9 +9671,30 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
          return self->section->loadPage(target);
        });
    if (!editor) { LOG_ERR("CLIP", "Cannot allocate on-page highlight editor"); return; }
@@ -1200,7 +1287,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
        if (action->adjusted) {
          {
            RenderLock lock(*this);
-@@ -9294,6 +9641,9 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
+@@ -9294,6 +9716,9 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex) {
  }
 
  void EpubReaderActivity::showClippingEditor(const size_t clippingIndex) {
@@ -1210,7 +1297,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
    if (clippingIndex >= CLIPPINGS.clippingCount()) return;
 
    const float hint = section && section->pageCount > 1
-@@ -9517,7 +9867,15 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
+@@ -9517,7 +9942,15 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
 
  bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int fontId, const int orientedMarginTop,
                                                  const int orientedMarginLeft, HeapByteBuffer* grayProtection) {
@@ -1227,7 +1314,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
 
  #if CROSSINK_APP_CAP_TOUCH
    currentPageClippingTouchTargets.fill({});
-@@ -9534,6 +9892,21 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -9534,6 +9967,21 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
      prepared = &cache->claim(section->currentPage);
    }
    if (!prepared->ready) collectClippingPageMatches(page, *prepared, false);
@@ -1249,7 +1336,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
    const auto& matches = prepared->matches;
    const auto& matchClippingIndices = prepared->clippingIndices;
    const uint16_t matchCount = prepared->count;
-@@ -9542,10 +9915,19 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+@@ -9542,10 +9990,19 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
    std::array<ClippingColor, CLIPPING_MAX_PAGE_MATCHES> colors{};
    bool needsLightInk = false;
    for (uint16_t i = 0; i < matchCount; ++i) {
@@ -1274,7 +1361,7 @@ index 9f40b666a80fa7544d1785695990957bdb6f44f8..4973ca0667485b87629d445e91742167
    }
    if (needsLightInk && grayProtection) {
 diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
-index 14d192d1acd709e280ff5a78f264f7e26cd28717..fd793897194f55bda3da3294fed8c9ae93f10997 100644
+index 14d192d1acd709e280ff5a78f264f7e26cd28717..bb07b54f1d384c06badd42312c47bac4cb645181 100644
 --- a/src/activities/reader/EpubReaderActivity.h
 +++ b/src/activities/reader/EpubReaderActivity.h
 @@ -35,6 +35,7 @@
@@ -1320,7 +1407,7 @@ index 14d192d1acd709e280ff5a78f264f7e26cd28717..fd793897194f55bda3da3294fed8c9ae
    void renderStatusBar() const;
    void refreshChapterGroupEstimate(uint16_t viewportWidth, uint16_t viewportHeight);
    bool resolveChapterGroupPageProgress(int& currentPage, int& pageCount, float& chapterProgress,
-@@ -549,6 +569,19 @@ class EpubReaderActivity final : public Activity {
+@@ -549,6 +569,25 @@ class EpubReaderActivity final : public Activity {
    bool checkpointReadingStatsBeforeRestart();
    bool saveProgressBeforeRestart();
    bool saveReadingProgress();
@@ -1332,6 +1419,12 @@ index 14d192d1acd709e280ff5a78f264f7e26cd28717..fd793897194f55bda3da3294fed8c9ae
 +  std::atomic<uint8_t> readestFeedback{0};
 +  uint32_t readestFeedbackAt = 0;
 +  void pollReadestBackground(bool rawInput);
++  void queueReadestFailure(std::string detail, bool offerWifi);
++  bool showReadestFailure(bool rawInput);
++  void openReadestWifiLogin();
++  std::string readestFailureDetail;
++  bool readestFailureOffersWifi = false;
++  bool readestRecoveryWifi = false;
 +  ReadestBackgroundPosition readestRemoteOffer;
 +  void reviewReadestBackgroundPosition();
 +  void applyReadestBackgroundPosition(const ReadestBackgroundPosition& offer);
@@ -1340,7 +1433,7 @@ index 14d192d1acd709e280ff5a78f264f7e26cd28717..fd793897194f55bda3da3294fed8c9ae
    bool saveLinkStack() const;
    void loadLinkStack();
    void cacheCurrentSectionPosition();
-@@ -608,7 +641,7 @@ class EpubReaderActivity final : public Activity {
+@@ -608,7 +647,7 @@ class EpubReaderActivity final : public Activity {
    bool handleTouchFootnoteLink(int touchX, int touchY);
    bool handleTouchClippingTap(bool tapped, int touchX, int touchY);
    void showClippingEditor(size_t clippingIndex);
@@ -1801,7 +1894,7 @@ index 0000000000000000000000000000000000000000..6eb9cf8af5934026196f85ee51cb3837
 +  std::string opening;
 +};
 diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
-index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07bc052628b 100644
+index 56461942fd6f50dd5f7d2618d9a94b962be55103..e86f647ca3cf2da80fb1332dfcb8970323f1068a 100644
 --- a/src/activities/reader/ReadestSyncActivity.cpp
 +++ b/src/activities/reader/ReadestSyncActivity.cpp
 @@ -10,6 +10,7 @@
@@ -1820,7 +1913,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
 
  void wifiOff() {
    WiFi.disconnect(false);
-@@ -193,6 +195,184 @@ uint8_t ReadestSyncActivity::decodeBootOrientation(const uint32_t payload) {
+@@ -193,6 +195,195 @@ uint8_t ReadestSyncActivity::decodeBootOrientation(const uint32_t payload) {
                                                                     : CrossPointSettings::ORIENTATION_COUNT;
  }
 
@@ -1838,7 +1931,8 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
 +
 +ReadestSyncActivity::BackgroundFeedback ReadestSyncActivity::startBackground(
 +    GfxRenderer& renderer, MappedInputManager& input, const std::string& path,
-+    const EpubReaderUtils::Progress& progress, const bool haveProgress, const uint8_t defaultHighlightColor) {
++    const EpubReaderUtils::Progress& progress, const bool haveProgress, const uint8_t defaultHighlightColor,
++    const bool ownsRecoveryWifi) {
 +  const bool hasAccount = READEST_STORE.hasCredentials();
 +  if (!supportsBackground() || !hasAccount || path.empty()) return BackgroundFeedback::Failed;
 +  if (!canStartAuthenticatedBackground()) return BackgroundFeedback::SecureTransportUnavailable;
@@ -1853,6 +1947,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
 +  job->backgroundClippings = makeUniqueNoThrow<ClippingStore>();
 +  if (!job->backgroundClippings) return BackgroundFeedback::LowMemory;
 +  job->backgroundMode = true;
++  job->wifiActivated = ownsRecoveryWifi;
 +  job->backgroundProgress = progress;
 +  job->haveBackgroundProgress = haveProgress;
 +  job->backgroundDefaultColor = defaultHighlightColor;
@@ -1887,8 +1982,10 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
 +
 +void ReadestSyncActivity::settleBackground() { pollBackground(std::string{}); }
 +
++void ReadestSyncActivity::releaseRecoveryWifi() { wifiOff(); }
++
 +ReadestSyncActivity::BackgroundFeedback ReadestSyncActivity::pollBackground(
-+    const std::string& currentPath, ReadestBackgroundPosition* offer) {
++    const std::string& currentPath, ReadestBackgroundPosition* offer, std::string* failureDetail) {
 +  if (!backgroundJob) return BackgroundFeedback::None;
 +  auto& job = *backgroundJob;
 +  const bool running = job.backgroundRunning.load(std::memory_order_acquire);
@@ -1921,12 +2018,16 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
 +    if (!lock.ownsLock()) return BackgroundFeedback::None;
 +    CLIPPINGS.discardBackgroundWrite(*job.backgroundClippings);
 +  }
-+  if (clippingStage == ClipGrant::Failed) job.backgroundFeedback = BackgroundFeedback::Failed;
++  if (clippingStage == ClipGrant::Failed) {
++    job.backgroundFeedback = BackgroundFeedback::Failed;
++    if (job.detailMessage.empty()) job.detailMessage = tr(STR_READEST_SAVE_FAILED);
++  }
 +  const bool show = currentPath == job.epubPath && !job.backgroundCancelled.load(std::memory_order_relaxed);
 +  if (job.backgroundFeedback == BackgroundFeedback::RemotePosition && job.readerChangedDuringBackground())
 +    job.backgroundFeedback = BackgroundFeedback::PositionChanged;
 +  if (show && offer && job.backgroundFeedback == BackgroundFeedback::RemotePosition)
 +    *offer = std::move(job.backgroundOffer);
++  if (show && failureDetail) *failureDetail = std::move(job.detailMessage);
 +  const auto feedback = show ? job.backgroundFeedback : BackgroundFeedback::None;
 +  backgroundJob.reset();
 +  backgroundActive.store(false, std::memory_order_relaxed);
@@ -1981,19 +2082,22 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
 +    if (WiFi.getMode() != WIFI_OFF) {
 +      // A foreground connection/host owns this radio. Never reconfigure it
 +      // or turn it off just because background reading sync was requested.
-+      backgroundFeedback = BackgroundFeedback::ConnectWifi;
++      fail(tr(STR_CLOCK_SYNC_NO_WIFI), BackgroundFeedback::ConnectWifi);
 +      return;
 +    }
 +    const auto credential = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
-+    if (!credential) { backgroundFeedback = BackgroundFeedback::ConnectWifi; return; }
++    if (!credential) { fail(tr(STR_READEST_NO_SAVED_WIFI), BackgroundFeedback::ConnectWifi); return; }
 +    WiFi.persistent(false);
-+    if (!WiFi.mode(WIFI_STA)) { backgroundFeedback = BackgroundFeedback::ConnectWifi; return; }
++    if (!WiFi.mode(WIFI_STA)) { fail(tr(STR_CLOCK_SYNC_NO_WIFI), BackgroundFeedback::ConnectWifi); return; }
 +    wifiActivated = true;
 +    WiFi.begin(credential->ssid.c_str(), credential->password.empty() ? nullptr : credential->password.c_str());
 +    const unsigned long start = millis();
 +    while (!backgroundCancelled.load(std::memory_order_relaxed) && !hasActiveStationWifiConnection() &&
 +           millis() - start < AUTO_SYNC_WIFI_TIMEOUT_MS) delay(100);
-+    if (!hasActiveStationWifiConnection()) { backgroundFeedback = BackgroundFeedback::ConnectWifi; return; }
++    if (!hasActiveStationWifiConnection()) {
++      fail(tr(STR_READEST_SAVED_WIFI_FAILED), BackgroundFeedback::ConnectWifi);
++      return;
++    }
 +  }
 +  if (!backgroundCancelled.load(std::memory_order_relaxed)) runSync();
 +}
@@ -2005,7 +2109,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
  void ReadestSyncActivity::onEnter() {
    Activity::onEnter();
 
-@@ -283,6 +463,7 @@ void ReadestSyncActivity::onWifiSelectionComplete(const bool success) {
+@@ -283,6 +474,7 @@ void ReadestSyncActivity::onWifiSelectionComplete(const bool success) {
  }
 
  void ReadestSyncActivity::setStatus(const char* message) {
@@ -2013,20 +2117,52 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
    if (sleepMode) {
      abortIfPowerPressed();
      return;
-@@ -297,6 +478,12 @@ void ReadestSyncActivity::setStatus(const char* message) {
+@@ -296,7 +488,37 @@ void ReadestSyncActivity::setStatus(const char* message) {
+   }
  }
 
- void ReadestSyncActivity::fail(std::string detail) {
+-void ReadestSyncActivity::fail(std::string detail) {
++ReadestSyncActivity::BackgroundFeedback ReadestSyncActivity::clientFailureFeedback(const ReadestClient::Error error) {
++  if (error == ReadestClient::NETWORK_ERROR) return BackgroundFeedback::NetworkError;
++  if (error == ReadestClient::LOW_MEMORY) return BackgroundFeedback::LowMemory;
++  return BackgroundFeedback::Failed;
++}
++
++void ReadestSyncActivity::offerWifiRecovery() {
++  // Network errors only. Let the reader pick a different network, even if a
++  // Wi-Fi connection is already up but cannot reach Readest.
++  const char* actions[] = {tr(STR_CANCEL), tr(STR_READEST_CONNECT_WIFI)};
++  std::string title = std::string(tr(STR_READEST_SYNC_FAILED)) + ": " + detailMessage;
++  std::replace(title.begin(), title.end(), '\n', ' ');
++  chooser.show(title.c_str(), actions, 2, 0, [this](const int index) {
++    if (index != 1) return;
++    auto picker = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, false, true);
++    if (!picker) { fail(tr(STR_READEST_ERR_MEMORY), BackgroundFeedback::LowMemory); return; }
++    startActivityForResult(std::move(picker), [this](const ActivityResult& result) {
++      if (!result.isCancelled) onWifiSelectionComplete(true);
++    });
++  });
++  chooser.setPrimaryOptionIndex(1);
++}
++
++void ReadestSyncActivity::fail(std::string detail, const BackgroundFeedback kind) {
 +  if (backgroundMode) {
 +    LOG_ERR("RDS", "Background sync: %s", detail.c_str());
 +    state = FAILED;
-+    backgroundFeedback = BackgroundFeedback::Failed;
++    backgroundFeedback = kind;
++    detailMessage = std::move(detail);
 +    return;
 +  }
    if (sleepMode) {
      LOG_ERR("RDS", "Auto-sync failed: %s", detail.c_str());
      state = FAILED;
-@@ -312,10 +499,22 @@ void ReadestSyncActivity::fail(std::string detail) {
+@@ -307,15 +529,28 @@ void ReadestSyncActivity::fail(std::string detail) {
+     state = FAILED;
+     statusMessage = tr(STR_READEST_SYNC_FAILED);
+     detailMessage = std::move(detail);
++    if (kind == BackgroundFeedback::NetworkError) offerWifiRecovery();
+   }
+   requestUpdate(true);
  }
 
  void ReadestSyncActivity::runSync() {
@@ -2051,7 +2187,16 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
      LOG_ERR("RDS", "Failed to load epub %s", epubPath.c_str());
      epub.reset();
      fail(tr(STR_READEST_OPEN_BOOK_FAILED));
-@@ -357,6 +556,7 @@ void ReadestSyncActivity::runSync() {
+@@ -334,7 +569,7 @@ void ReadestSyncActivity::runSync() {
+   if (found != ReadestClient::OK) {
+     std::string detail = client.errorDetail(found);
+     if (found == ReadestClient::BOOK_NOT_FOUND) detail += ": " + epub->getTitle();
+-    fail(std::move(detail));
++    fail(std::move(detail), clientFailureFeedback(found));
+     return;
+   }
+
+@@ -357,6 +592,7 @@ void ReadestSyncActivity::runSync() {
      state = FAILED;
      return;
    }
@@ -2059,7 +2204,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
    showChooser();
  }
 
-@@ -435,15 +635,18 @@ void ReadestSyncActivity::removeLegacyReadestCopies() {
+@@ -435,15 +671,18 @@ void ReadestSyncActivity::removeLegacyReadestCopies() {
  }
 
  void ReadestSyncActivity::syncWithBook(const ReadestBook& book) {
@@ -2080,19 +2225,30 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
    setStatus(tr(STR_READEST_SYNCING_POSITION));
 
    LOG_INF("RDS", "Sync done: pulled=%d pushed=%d removedHere=%d removedThere=%d skipped=%d", counts.pulled,
-@@ -459,6 +662,11 @@ void ReadestSyncActivity::syncWithBook(const ReadestBook& book) {
+@@ -459,6 +698,14 @@ void ReadestSyncActivity::syncWithBook(const ReadestBook& book) {
  }
 
  void ReadestSyncActivity::finishPositionSync(std::string position) {
 +  if (backgroundMode) {
-+    if (positionSyncFailed) backgroundFeedback = BackgroundFeedback::Failed;
++    if (positionSyncFailed) {
++      backgroundFeedback = positionFailure;
++      detailMessage = std::move(position);
++    }
 +    else if (backgroundFeedback == BackgroundFeedback::None) backgroundFeedback = BackgroundFeedback::Complete;
 +    return;
 +  }
    std::string detail = syncSummary;
    if (!position.empty()) detail += "\n" + position;
    if (readestCopyMissing) detail += "\n" + std::string(tr(STR_READEST_COPY_MISSING));
-@@ -482,7 +690,7 @@ void ReadestSyncActivity::finishPositionSync(std::string position) {
+@@ -468,6 +715,7 @@ void ReadestSyncActivity::finishPositionSync(std::string position) {
+     statusMessage = positionSyncFailed ? tr(STR_READEST_SYNC_FAILED) : tr(STR_READEST_SYNC_DONE);
+     detailMessage = std::move(detail);
+     autoReturnAt = positionSyncFailed ? 0 : millis() + AUTO_RETURN_DELAY_MS;
++    if (!sleepMode && positionSyncFailed && positionFailure == BackgroundFeedback::NetworkError) offerWifiRecovery();
+   }
+   if (sleepMode && positionPreviewPending) {
+     positionPreviewPending = false;
+@@ -482,7 +730,7 @@ void ReadestSyncActivity::finishPositionSync(std::string position) {
  }
 
  bool ReadestSyncActivity::locatePulledText(const ReadestNote& note, PulledText& out) {
@@ -2101,7 +2257,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
    // Find Readest's text in the device copy, starting at the same relative
    // spot of the book as in Readest's copy and widening to the whole book.
    float hint = -1.0f;
-@@ -512,7 +720,7 @@ bool ReadestSyncActivity::addPulledClipping(const PulledText& pulled) {
+@@ -512,7 +760,7 @@ bool ReadestSyncActivity::addPulledClipping(const PulledText& pulled) {
    const std::string chapterTitle = tocIndex >= 0 ? epub->getTocItem(tocIndex).title : "";
 
    const auto addResult =
@@ -2110,21 +2266,23 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
                              countWords(pulled.text), chapterTitle.c_str(), UINT16_MAX, pulled.text, UINT16_MAX,
                              pulled.source.valid() ? CLIPPING_READEST_SOURCE_SIGNATURE : 0, nullptr,
                              static_cast<ClippingColor>(pulled.color), pulled.source.first, pulled.source.end);
-@@ -533,6 +741,13 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
-     return false;
-   }
-
+@@ -529,7 +777,14 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+   std::vector<ReadestNote> remote;
+   const auto pulled = client.pullNotes(book, remote);
+   if (pulled != ReadestClient::OK) {
+-    fail(client.errorDetail(pulled));
++    fail(client.errorDetail(pulled), clientFailureFeedback(pulled));
++    return false;
++  }
++
 +  // Wait for a live snapshot only after the network lookup, download and
 +  // notes fetch. Existing on-device saves remain available during that wait.
 +  if (backgroundMode && !startBackgroundBatch()) {
 +    fail(tr(STR_READEST_SAVE_FAILED));
-+    return false;
-+  }
-+
-   std::vector<ReadestLinks::Link> links;
-   int linksVersion = ReadestLinks::KEY_VERSION;
-   const bool hadLinks = ReadestLinks::load(localHash, links, linksVersion);
-@@ -545,17 +760,17 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+     return false;
+   }
+
+@@ -545,17 +800,17 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
      bool remove = false;
      bool silent = false;  // removal is a repair, not a user deletion
    };
@@ -2145,7 +2303,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
        local[i].pulledStyle = clipping && clippingIsReadestImport(*clipping);
      }
    }
-@@ -631,14 +846,14 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+@@ -631,14 +886,14 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
        continue;
      }
      local[static_cast<size_t>(li)].claimed = true;
@@ -2162,7 +2320,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
          fail(tr(STR_READEST_SAVE_FAILED)); return false;
        }
      }
-@@ -657,7 +872,7 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+@@ -657,7 +912,7 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
          // Upgrade in place: keep the annotation, note, shade, timestamp and
          // remote identity; only a verified range in this exact spine is saved.
          if (fresh.source.valid() && fresh.spine == clip->spineIndex && fresh.keyHash == link.localHash)
@@ -2171,7 +2329,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
        }
      }
      nextLinks.push_back(link);
-@@ -675,8 +890,8 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+@@ -675,8 +930,8 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
          continue;  // the device clipping stays unclaimed and is pushed again
        }
        local[static_cast<size_t>(li)].claimed = true;
@@ -2182,7 +2340,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
        nextLinks.push_back({remote[r].id, remoteKeys[r], remoteKeys[r], shade});
        continue;
      }
-@@ -700,7 +915,7 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+@@ -700,7 +955,7 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
      const int li = claimLocal(pulledText.keyHash);
      if (li >= 0) {
        local[static_cast<size_t>(li)].claimed = true;
@@ -2191,7 +2349,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
        nextLinks.push_back({remote[r].id, remoteKeys[r], pulledText.keyHash, pulledText.color});
        continue;
      }
-@@ -717,6 +932,7 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+@@ -717,6 +972,7 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
    JsonArray notes = batch.to<JsonArray>();
    size_t batchCount = 0;
    const auto flush = [&]() -> bool {
@@ -2199,7 +2357,16 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
      if (batchCount == 0) return true;
      std::string json;
      serializeJson(batch, json);
-@@ -735,9 +951,9 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+@@ -725,7 +981,7 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+     notes = batch.to<JsonArray>();
+     batchCount = 0;
+     if (result != ReadestClient::OK) {
+-      fail(client.errorDetail(result));
++      fail(client.errorDetail(result), clientFailureFeedback(result));
+       return false;
+     }
+     return true;
+@@ -735,9 +991,9 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
    text.reserve(CLIPPING_TEXT_RESERVE);
    for (size_t i = 0; i < local.size(); ++i) {
      if (local[i].claimed || local[i].remove || local[i].keyHash.empty()) continue;
@@ -2211,7 +2378,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
 
      // Where the clipping sits in the device copy picks the starting chapter
      // and breaks ties between repeated passages; the match itself is text.
-@@ -848,12 +1064,12 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+@@ -848,12 +1104,12 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
      removing++;
      if (!local[i].silent) removingVisible++;
    }
@@ -2226,7 +2393,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
          if (!local[i].silent) counts.removedHere++;
        } else {
          LOG_ERR("RDS", "Failed to remove clipping %u", static_cast<unsigned>(i));
-@@ -893,11 +1109,26 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
+@@ -893,22 +1149,42 @@ bool ReadestSyncActivity::syncHighlights(const ReadestBook& book, HighlightCount
        link.color = 255;
        for (const auto& previous : links) if (previous.id == link.id) { link.color = previous.color; break; }
      }
@@ -2255,7 +2422,14 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
    return true;
  }
 
-@@ -908,7 +1139,9 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book) {
+ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book) {
+   positionSyncFailed = false;
+-  const auto unavailable = [this](const std::string& detail = std::string{}) {
++  positionFailure = BackgroundFeedback::Failed;
++  const auto unavailable = [this](const std::string& detail = std::string{},
++                                 const ReadestClient::Error error = ReadestClient::OK) {
+     positionSyncFailed = true;
++    positionFailure = clientFailureFeedback(error);
      return std::string(tr(STR_READEST_POS_UNAVAILABLE)) + (detail.empty() ? "" : "\n" + detail);
    };
    EpubReaderUtils::Progress progress;
@@ -2266,7 +2440,16 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
    if (!haveLocalPosition) {
      progress = {};
      LOG_ERR("RDS", "Local position unavailable; attempting remote restore");
-@@ -1030,6 +1263,19 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book) {
+@@ -926,7 +1202,7 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book) {
+   const auto pulled = client.pullProgress(book, remote);
+   if (pulled != ReadestClient::OK) {
+     LOG_ERR("RDS", "Position pull failed: %d", static_cast<int>(pulled));
+-    return unavailable(client.errorDetail(pulled));
++    return unavailable(client.errorDetail(pulled), pulled);
+   }
+
+   // Readest -> device: read a snippet at Readest's position in Readest's copy
+@@ -1030,6 +1306,19 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book) {
    if (action == ReadestPositionPolicy::Action::None && !conflictingTie) return tr(STR_READEST_POS_IN_SYNC);
    if (action == ReadestPositionPolicy::Action::Download || action == ReadestPositionPolicy::Action::Unavailable ||
        conflictingTie) {
@@ -2286,7 +2469,7 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
      const bool uncertain = (haveLocalPosition && progress.updatedAtMs <= 0 && remote.found) ||
          ReadestPositionPolicy::needsPositionDecision(
          action, conflictingTie, remotePos.hasVisibleTextOffset && readableAnchor,
-@@ -1105,6 +1351,10 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book) {
+@@ -1105,15 +1394,19 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book) {
      }
      if (!nativeLocation.empty() && ChapterXPathResolver::findXPathForCfi(readestEpub, nativeLocation) != readestXPath)
        nativeLocation.clear(); // Never send a native anchor that disagrees with its XP.
@@ -2297,8 +2480,40 @@ index 56461942fd6f50dd5f7d2618d9a94b962be55103..845a8d1623227243b830b87dcd04e07b
      const int64_t uploadTime = progress.updatedAtMs > 0 ? progress.updatedAtMs : halClock.utcNowMs();
      const auto pushed = client.pushProgress(book, readestXPath, localKo.percentage, uploadTime, nativeLocation);
      if (pushed != ReadestClient::OK) {
+       LOG_ERR("RDS", "Position push failed: %d", static_cast<int>(pushed));
+-      return unavailable(client.errorDetail(pushed));
++      return unavailable(client.errorDetail(pushed), pushed);
+     }
+     if (progress.updatedAtMs <= 0 && !EpubReaderUtils::saveProgress(*epub, local.spineIndex, local.pageNumber,
+           local.totalPages, progress.hasVisibleTextOffset ? std::optional<uint32_t>(progress.visibleTextOffset) : std::nullopt, uploadTime))
+-      return unavailable("Could not preserve the confirmed position timestamp");
++      return unavailable(tr(STR_READEST_SAVE_POSITION_FAILED));
+     return formatCount(tr(STR_READEST_POS_TO_READEST_FORMAT), percentOf(localKo.percentage));
+   }
+
+@@ -1128,7 +1421,8 @@ std::string ReadestSyncActivity::applyRemotePosition(const CrossPointPosition& p
+   if (!EpubReaderUtils::saveProgress(*epub, position.spineIndex, position.pageNumber, pageCount, offset, timestamp)) {
+     LOG_ERR("RDS", "Failed to save Readest position");
+     positionSyncFailed = true;
+-    return tr(STR_READEST_POS_UNAVAILABLE);
++    positionFailure = BackgroundFeedback::Failed;
++    return tr(STR_READEST_SAVE_POSITION_FAILED);
+   }
+   RecentBookProgress::saveCachedEpubPercent(*epub, position.spineIndex, position.pageNumber, pageCount);
+   return formatCount(tr(STR_READEST_POS_FROM_READEST_FORMAT), percentOf(percent));
+@@ -1331,6 +1625,10 @@ void ReadestSyncActivity::loop() {
+     return;
+   }
+   if (state != DONE && state != FAILED) return;
++  if (state == FAILED && chooser.isActive()) {
++    chooser.handleInput(mappedInput, [this] { requestUpdate(); });
++    return;
++  }
+
+   if (autoReturnAt != 0 && static_cast<long>(millis() - autoReturnAt) >= 0) {
+     returnToReader();
 diff --git a/src/activities/reader/ReadestSyncActivity.h b/src/activities/reader/ReadestSyncActivity.h
-index cda5b9df5dce0c00357b62a100c126911d99a45b..8d8b7dfef6c9b5c486cad6faa625e5d725262a96 100644
+index cda5b9df5dce0c00357b62a100c126911d99a45b..6bea9c34254c8f6f6ca5d4131872892eacb92abb 100644
 --- a/src/activities/reader/ReadestSyncActivity.h
 +++ b/src/activities/reader/ReadestSyncActivity.h
 @@ -1,6 +1,7 @@
@@ -2320,12 +2535,12 @@ index cda5b9df5dce0c00357b62a100c126911d99a45b..8d8b7dfef6c9b5c486cad6faa625e5d7
  #include "ProgressMapper.h"
  #include "activities/Activity.h"
  #include "activities/ScreenTransitionRefresh.h"
-@@ -57,6 +62,26 @@ class ReadestSyncActivity final : public Activity {
+@@ -57,6 +62,28 @@ class ReadestSyncActivity final : public Activity {
    ReadestSyncActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, SleepSyncTag, uint32_t autoSyncWhen)
        : Activity("ReadestSync", renderer, mappedInput), sleepMode(true), autoSyncWhen(autoSyncWhen) {}
 
 +  enum class BackgroundFeedback : uint8_t {
-+    None, Syncing, Complete, Partial, ConnectWifi, ChooseBook, RemotePosition, PositionChanged, Failed, LowMemory, SecureTransportUnavailable,
++    None, Syncing, Complete, Partial, ConnectWifi, NetworkError, ChooseBook, RemotePosition, PositionChanged, Failed, LowMemory, SecureTransportUnavailable,
 +  };
 +  static constexpr bool supportsBackground() {
 +#if FREEINK_DEVICE_X4PRO || defined(SIMULATOR_DEVICE_X4_PRO)
@@ -2337,8 +2552,10 @@ index cda5b9df5dce0c00357b62a100c126911d99a45b..8d8b7dfef6c9b5c486cad6faa625e5d7
 +  static bool canStartAuthenticatedBackground();
 +  static BackgroundFeedback startBackground(GfxRenderer& renderer, MappedInputManager& input,
 +                                            const std::string& path, const EpubReaderUtils::Progress& progress,
-+                                            bool haveProgress, uint8_t defaultHighlightColor);
-+  static BackgroundFeedback pollBackground(const std::string& currentPath, ReadestBackgroundPosition* offer = nullptr);
++                                            bool haveProgress, uint8_t defaultHighlightColor, bool ownsRecoveryWifi = false);
++  static BackgroundFeedback pollBackground(const std::string& currentPath, ReadestBackgroundPosition* offer = nullptr,
++                                           std::string* failureDetail = nullptr);
++  static void releaseRecoveryWifi();
 +  static void noteBackgroundReaderInput();
 +  static bool backgroundBusy();
 +  static void cancelBackground();
@@ -2347,7 +2564,7 @@ index cda5b9df5dce0c00357b62a100c126911d99a45b..8d8b7dfef6c9b5c486cad6faa625e5d7
    static uint32_t encodeBootPayload(uint8_t orientation);
    static uint8_t decodeBootOrientation(uint32_t payload);
 
-@@ -102,6 +127,26 @@ class ReadestSyncActivity final : public Activity {
+@@ -102,10 +129,32 @@ class ReadestSyncActivity final : public Activity {
    void finishAutoSync(bool skipped);
    bool powerPressedToSkip();
    bool powerReleasedOnce = false;
@@ -2374,6 +2591,21 @@ index cda5b9df5dce0c00357b62a100c126911d99a45b..8d8b7dfef6c9b5c486cad6faa625e5d7
    bool connectQuietly();
    void onWifiSelectionComplete(bool success);
    void setStatus(const char* message);
+-  void fail(std::string detail);
++  static BackgroundFeedback clientFailureFeedback(ReadestClient::Error error);
++  void fail(std::string detail, BackgroundFeedback kind = BackgroundFeedback::Failed);
++  void offerWifiRecovery();
+   void runSync();
+   void showChooser();
+   void syncWithBook(const ReadestBook& book);
+@@ -135,6 +184,7 @@ class ReadestSyncActivity final : public Activity {
+   bool addPulledClipping(const PulledText& pulled);
+   bool positionPreviewPending = false;
+   bool positionSyncFailed = false;
++  BackgroundFeedback positionFailure = BackgroundFeedback::Failed;
+   std::string syncSummary;
+   void finishPositionSync(std::string position);
+   std::string applyRemotePosition(const CrossPointPosition& position, int64_t timestamp, float percent);
 diff --git a/src/activities/settings/ReadestSettingsActivity.cpp b/src/activities/settings/ReadestSettingsActivity.cpp
 index ad858be6bbc2c48be8c37b602d87ca8844ae9fa3..c440815963a1cdbac5eb2f2f3c0f6fcdf296aad4 100644
 --- a/src/activities/settings/ReadestSettingsActivity.cpp
@@ -3204,7 +3436,7 @@ index b89737bc4a3cf81f2a0cd6a4eff18f3220fb4feb..dfaa6bd1f6a5a64ceda9bb9cc9f571ed
    for (const auto& clip : local) { removed.push_back(clip.remove); claimed.push_back(clip.claimed); }
    keptLinks = nextLinks;
 diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
-index 639fa740ca2bbe341bf1bf3c3cb02517379ca30b..bf2f28de21c9fc9c3fdcc26b97f8793b83b446ba 100644
+index 639fa740ca2bbe341bf1bf3c3cb02517379ca30b..9285aabc0f55668a985db19929b0938fa2676dd3 100644
 --- a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 +++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 @@ -69,6 +69,8 @@ class ReadestClient {
@@ -3216,3 +3448,14 @@ index 639fa740ca2bbe341bf1bf3c3cb02517379ca30b..bf2f28de21c9fc9c3fdcc26b97f8793b
   public:
    ReadestClient client;
    std::string localHash = "book";
+@@ -77,7 +79,9 @@ class ReadestSyncActivity {
+   std::vector<ReadestLinks::Link> keptLinks;
+   size_t tombstones = 0, pulls = 0, recolors = 0;
+   void setStatus(const char*) {}
+-  void fail(const char*) { failed = true; }
++  enum class BackgroundFeedback { Failed };
++  static BackgroundFeedback clientFailureFeedback(ReadestClient::Error) { return BackgroundFeedback::Failed; }
++  void fail(const char*, BackgroundFeedback = BackgroundFeedback::Failed) { failed = true; }
+   bool locatePulledText(const ReadestNote&, PulledText&) { return false; }
+   bool syncHighlights(const ReadestBook&, HighlightCounts&);
+ };
