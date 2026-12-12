@@ -1,5 +1,5 @@
 diff --git a/src/ClippingStore.cpp b/src/ClippingStore.cpp
-index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7dfd50edc3 100644
+index 5c57b4484fa259edda6930c81461b204d84929c1..ffebd2d5319055f6429324d43dce4aa58b6806ff 100644
 --- a/src/ClippingStore.cpp
 +++ b/src/ClippingStore.cpp
 @@ -11,6 +11,7 @@
@@ -10,7 +10,67 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
  #include <cstring>
  #include <functional>
  #include <utility>
-@@ -136,7 +137,7 @@ bool ClippingStore::updateClippingText(const size_t index, const std::string& te
+@@ -114,7 +115,58 @@ uint32_t textLengthFieldBytes(const uint8_t version) {
+   return version == LEGACY_VERSION ? sizeof(uint32_t) : sizeof(uint16_t);
+ }
+ 
+-bool copyBytes(FsFile& in, FsFile& out, uint16_t length) {
++class ClippingWriteBuffer {
++ public:
++  explicit ClippingWriteBuffer(FsFile& file) : file(file) {}
++  size_t write(const void* data, size_t count) {
++    const auto* input = static_cast<const uint8_t*>(data);
++    size_t left = count;
++    while (left) {
++      // Bypass the buffer for complete sectors, while retaining subsequent small fields.
++      if (!used && left >= bytes.size()) {
++        const size_t direct = left - left % bytes.size();
++        if (file.write(input, direct) != direct) return 0;
++        input += direct;
++        left -= direct;
++        continue;
++      }
++      const size_t take = std::min(left, bytes.size() - used);
++      std::memcpy(bytes.data() + used, input, take);
++      used += take;
++      input += take;
++      left -= take;
++      if (used == bytes.size() && !flush()) return 0;
++    }
++    cursor += count;
++    return count;
++  }
++  bool flush() {
++    if (!used) return true;
++    if (file.write(bytes.data(), used) != used) return false;
++    used = 0;
++    return true;
++  }
++  bool seek(uint32_t offset) {
++    if (!flush() || !file.seek(offset)) return false;
++    cursor = offset;
++    return true;
++  }
++  void reset() { cursor = 0; used = 0; }
++  uint32_t position() const { return cursor; }
++  template <typename T>
++  bool pod(const T& value) { return write(&value, sizeof(value)) == sizeof(value); }
++  bool string(const std::string& value) {
++    const auto length = static_cast<uint32_t>(value.size());
++    return pod(length) && write(value.data(), length) == length;
++  }
++ private:
++  FsFile& file;
++  std::array<uint8_t, 512> bytes;
++  uint32_t cursor = 0;
++  size_t used = 0;
++};
++
++bool copyBytes(FsFile& in, ClippingWriteBuffer& out, uint16_t length) {
+   std::array<uint8_t, TEXT_COPY_BUFFER_SIZE> buffer{};
+   while (length > 0) {
+     const size_t chunk = std::min<size_t>(length, buffer.size());
+@@ -136,7 +188,7 @@ bool ClippingStore::updateClippingText(const size_t index, const std::string& te
    if (!verified && (sourceStart != UINT32_MAX || sourceEnd != UINT32_MAX)) return false;
    if (index >= clippings.size() || text.empty() || text.size() > CLIPPING_TEXT_MAX ||
        (color && *color > ClippingColor::Green)) return false;
@@ -19,7 +79,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    const Clipping previous = clippings[index];
    const bool previousDirty = dirty;
    Clipping& clipping = clippings[index];
-@@ -168,7 +169,7 @@ bool ClippingStore::mergeClippingText(size_t& index, const std::string& text, co
+@@ -168,7 +220,7 @@ bool ClippingStore::mergeClippingText(size_t& index, const std::string& text, co
                                        std::optional<ClippingColor> color, uint32_t sourceStart, uint32_t sourceEnd) {
    const bool verified = sourceStart < sourceEnd && sourceEnd != UINT32_MAX;
    if (!verified && (sourceStart != UINT32_MAX || sourceEnd != UINT32_MAX)) return false;
@@ -28,7 +88,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
        text.size() > CLIPPING_TEXT_MAX || (color && *color > ClippingColor::Green)) return false;
    std::string combinedNote;
    bool mergeNotes = false;
-@@ -231,6 +232,103 @@ bool ClippingStore::mergeClippingText(size_t& index, const std::string& text, co
+@@ -231,6 +283,106 @@ bool ClippingStore::mergeClippingText(size_t& index, const std::string& text, co
  }
  
  ClippingStore ClippingStore::instance;
@@ -38,10 +98,13 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
 +  return backgroundWrite && backgroundWrite != this && backgroundWrite->backgroundDestination == storeFilePath;
 +}
 +
-+bool ClippingStore::beginBackgroundWrite(ClippingStore& snapshot) {
++bool ClippingStore::beginBackgroundWrite(ClippingStore& snapshot, bool reserveForInsert) {
 +  if (backgroundWrite || loadFailed_ || storeFilePath.empty()) return false;
 +  auto& records = snapshot.clippings;
-+  if (clippings.size() && !records.reserve(clippings.size())) return false;
++  // Leave the add worker's extra slot up front. Reserving only the current
++  // count forces a second allocation and a full index copy for every add.
++  const auto capacity = std::min<size_t>(CLIPPING_MAX_PER_BOOK, clippings.size() + (reserveForInsert ? 1u : 0u));
++  if (capacity && !records.reserve(capacity)) return false;
 +  for (const auto& clip : clippings) {
 +    if (!records.push_back(clip)) return false;
 +  }
@@ -132,7 +195,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
  
  bool ClippingStore::loadForBook(const std::string& filePath, const std::string& title, const std::string& author,
                                  const std::string& bookType) {
-@@ -339,9 +437,9 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
+@@ -339,9 +491,9 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
                                                      const uint16_t tableSelection, const uint32_t layoutSignature,
                                                      size_t* addedIndex, const ClippingColor color,
                                                      const uint32_t sourceStart, const uint32_t sourceEnd) {
@@ -144,7 +207,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    if (clippings.size() >= CLIPPING_MAX_PER_BOOK) {
      LOG_ERR("CLIP", "Clipping limit (%u) reached", CLIPPING_MAX_PER_BOOK);
      return AddResult::LimitReached;
-@@ -393,7 +491,7 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
+@@ -393,7 +545,7 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
      if (addedIndex) *addedIndex = index;
      return AddResult::Added;
    }
@@ -153,7 +216,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
      clippings.erase(clippings.begin() + index);
      dirty = wasDirty;
      return AddResult::SaveFailed;
-@@ -409,6 +507,74 @@ bool ClippingStore::appendLastToFile(const std::string&, const char*) {
+@@ -409,6 +561,61 @@ bool ClippingStore::appendLastToFile(const std::string&, const char*) {
    return false;
  }
  
@@ -173,21 +236,18 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
 +
 +  FsFile extra;
 +  if (!Storage.openFileForRead("CLIP", noteFilePath, extra)) return false;
-+  Digest saved{}, trailer{}, actual{};
++  Digest saved{};
 +  uint32_t magic = 0;
 +  uint8_t version = 0;
 +  uint16_t count = 0, rank = 0;
 +  const auto fullSize = extra.size();
-+  const bool valid = fullSize >= HeaderBytes + trailer.size() && fullSize <= UINT32_MAX &&
-+      digest(extra, 0, fullSize - trailer.size(), actual) &&
-+      extra.read(trailer.data(), trailer.size()) == static_cast<int>(trailer.size()) && trailer == actual &&
-+      extra.seek(0) && serialization::tryReadPod(extra, magic) && magic == Magic &&
++  const bool valid = fullSize >= HeaderBytes + sizeof(Digest) && fullSize <= UINT32_MAX && serialization::tryReadPod(extra, magic) && magic == Magic &&
 +      serialization::tryReadPod(extra, version) && version == clippingCompanion::Version &&
 +      serialization::tryReadPod(extra, count) && count == clippings.size() &&
 +      extra.read(saved.data(), saved.size()) == static_cast<int>(saved.size()) && saved == files.hash &&
 +      extra.seek(HeaderBytes + index * sizeof(uint16_t)) && serialization::tryReadPod(extra, rank) && rank < count;
 +  if (!valid) { extra.close(); return false; }
-+  const uint32_t dataSize = fullSize - trailer.size();
++  const uint32_t dataSize = fullSize - sizeof(Digest);
 +  const uint32_t recordsAt = HeaderBytes + count * sizeof(uint16_t);
 +  const uint32_t colorAt = recordsAt + rank * EntryBytes + sizeof(Digest);
 +  if (recordsAt + count * EntryBytes > dataSize || !extra.seek(0)) { extra.close(); return false; }
@@ -201,19 +261,9 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
 +      delay(std::min<unsigned long>(std::strtoul(slowWrite, nullptr, 10), 10000));
 +  }
 +#endif
-+  bool ok = static_cast<bool>(out);
-+  // One SD-sector-sized buffer, temporary and independent of clipping count.
-+  std::array<uint8_t, 512> bytes;
-+  for (uint32_t at = 0; ok && at < dataSize;) {
-+    const auto n = std::min<uint32_t>(bytes.size(), dataSize - at);
-+    ok = extra.read(bytes.data(), n) == static_cast<int>(n);
-+    if (colorAt >= at && colorAt - at < n) bytes[colorAt - at] = static_cast<uint8_t>(color);
-+    ok = ok && out.write(bytes.data(), n) == n;
-+    at += n;
-+  }
++  const bool written = out && copyWithColor(extra, out, dataSize, colorAt, static_cast<uint8_t>(color));
 +  extra.close();
-+  // seal() appends the new checksum and flushes once before publication.
-+  ok = out.close() && ok && seal(files.companionDraft);
++  const bool ok = out.close() && written;
 +  if (ok && prepareOnly) {
 +    prepared = std::move(files);
 +  } else if (ok && publishWrite(files)) {
@@ -228,7 +278,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
  bool ClippingStore::readClippingNote(const size_t index, std::string& out) const {
    out.clear();
    const auto* clipping = clippingAt(index);
-@@ -452,7 +618,7 @@ bool ClippingStore::readChapterTitle(const size_t index, std::string& out, FsFil
+@@ -452,7 +659,7 @@ bool ClippingStore::readChapterTitle(const size_t index, std::string& out, FsFil
  }
  
  bool ClippingStore::removeClippingAt(const size_t index) {
@@ -237,7 +287,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    ++contentRevision_;
    if (index >= clippings.size()) return false;
    Clipping clipping = std::move(clippings[index]);
-@@ -467,7 +633,7 @@ bool ClippingStore::removeClippingAt(const size_t index) {
+@@ -467,7 +674,7 @@ bool ClippingStore::removeClippingAt(const size_t index) {
  }
  
  bool ClippingStore::removeClippings(const std::vector<bool>& remove) {
@@ -246,7 +296,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    ++contentRevision_;
    if (remove.size() != clippings.size()) return false;
    ClippingRecords kept;
-@@ -493,7 +659,7 @@ const Clipping* ClippingStore::clippingAt(const size_t index) const {
+@@ -493,7 +700,7 @@ const Clipping* ClippingStore::clippingAt(const size_t index) const {
  
  bool ClippingStore::cacheResolvedLayoutRange(const size_t index, const uint16_t page, const uint16_t startWord,
                                               const uint16_t endWord, const uint32_t layoutSignature) {
@@ -255,7 +305,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    if (!cacheClippingResolvedLayoutRange(clippings[index], page, startWord, endWord, layoutSignature)) {
      return false;
    }
-@@ -559,9 +725,15 @@ bool ClippingStore::readClippingText(const Clipping& clipping, std::string& out,
+@@ -559,9 +766,15 @@ bool ClippingStore::readClippingText(const Clipping& clipping, std::string& out,
  }
  
  bool ClippingStore::setColor(const size_t index, const ClippingColor color) {
@@ -272,7 +322,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    const bool previousDirty = dirty;
    clippings[index].color = color;
    dirty = true;
-@@ -575,7 +747,7 @@ bool ClippingStore::setColor(const size_t index, const ClippingColor color) {
+@@ -575,7 +788,7 @@ bool ClippingStore::setColor(const size_t index, const ClippingColor color) {
  }
  
  bool ClippingStore::saveToFile() {
@@ -281,7 +331,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    if (!dirty) return true;
    if (writeToFile()) {
      dirty = false;
-@@ -585,7 +757,7 @@ bool ClippingStore::saveToFile() {
+@@ -585,7 +798,7 @@ bool ClippingStore::saveToFile() {
  }
  
  void ClippingStore::clearAll() {
@@ -290,7 +340,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    auto remove = makeUniqueNoThrow<uint8_t[]>(clippings.size());
    if (!remove) { LOG_ERR("CLIP", "Cannot allocate clear-all transaction"); return; }
    std::fill_n(remove.get(), clippings.size(), uint8_t{1});
-@@ -838,14 +1010,15 @@ bool ClippingStore::readCompanion(const std::string& path, HalFile& core, Clippi
+@@ -838,15 +1051,17 @@ bool ClippingStore::readCompanion(const std::string& path, HalFile& core, Clippi
  
  bool ClippingStore::writeToFile(const std::string* replacementText, const size_t replacementIndex,
                                  const std::string* sourcePathOverride, const char* replacementTitle, const uint8_t* remove,
@@ -308,9 +358,11 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
 -      !Storage.rename(backupPath.c_str(), storeFilePath.c_str())) return false;
 +      (prepareOnly || !Storage.rename(backupPath.c_str(), storeFilePath.c_str()))) return false;
    FsFile source, f, notes;
++  ClippingWriteBuffer writer(f);
    const bool hasSource = Storage.exists(sourcePath.c_str());
    if (hasSource && !Storage.openFileForRead("CLIP", sourcePath, source)) return false;
-@@ -860,17 +1033,21 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+   uint16_t count = 0;
+@@ -860,20 +1075,24 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
    auto offsets = count ? makeUniqueNoThrow<RewriteOffset[]>(count) : nullptr;
    auto ranks = count ? makeUniqueNoThrow<uint16_t[]>(count) : nullptr;
    if (count && (!offsets || !ranks)) { source.close(); return false; }
@@ -328,16 +380,37 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
      return false;
    };
    f = Storage.open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
+-  if (!f || !serialization::tryWritePod(f, VERSION) || !serialization::tryWritePod(f, count) ||
+-      !serialization::tryWriteString(f, bookTitle) || !serialization::tryWriteString(f, bookAuthor) ||
+-      !serialization::tryWriteString(f, bookFilePath)) return fail();
 +#ifdef SIMULATOR
 +  if (prepareOnly) {
 +    if (const char* slowWrite = std::getenv("CROSSINK_SIM_SLOW_HIGHLIGHT_WRITE_MS"))
 +      delay(std::min<unsigned long>(std::strtoul(slowWrite, nullptr, 10), 10000));
 +  }
 +#endif
-   if (!f || !serialization::tryWritePod(f, VERSION) || !serialization::tryWritePod(f, count) ||
-       !serialization::tryWriteString(f, bookTitle) || !serialization::tryWriteString(f, bookAuthor) ||
-       !serialization::tryWriteString(f, bookFilePath)) return fail();
-@@ -897,28 +1074,30 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
++  if (!f || !writer.pod(VERSION) || !writer.pod(count) ||
++      !writer.string(bookTitle) || !writer.string(bookAuthor) ||
++      !writer.string(bookFilePath)) return fail();
+   // Preserve stock scoped deletion IDs byte-for-byte, without retaining a
+   // book-sized string list. Legacy crASHink had a separate sync sidecar.
+   uint16_t deleted = 0, oldCount = 0, keptDeletions = 0;
+@@ -884,11 +1103,11 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+         !readClippingHeaderString(source, ignored) || !readClippingHeaderString(source, ignored) ||
+         !serialization::tryReadPod(source, deleted)) return fail();
+   }
+-  const auto deletionCountAt = f.position();
+-  if (!serialization::tryWritePod(f, keptDeletions)) return fail();
++  const auto deletionCountAt = writer.position();
++  if (!writer.pod(keptDeletions)) return fail();
+   const auto writeDeletion = [&](const char* key, uint32_t length) {
+     if (!acknowledgedNativeScope.empty() && std::string_view(key, length).starts_with(acknowledgedNativeScope)) return true;
+-    if (keptDeletions == UINT16_MAX || !serialization::tryWritePod(f, length) || f.write(key, length) != length) return false;
++    if (keptDeletions == UINT16_MAX || !writer.pod(length) || writer.write(key, length) != length) return false;
+     ++keptDeletions; return true;
+   };
+   char keyBuffer[80];
+@@ -897,31 +1116,33 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
      if (!serialization::tryReadPod(source, length) || length <= 16 || length > sizeof(keyBuffer) ||
          source.read(keyBuffer, length) != static_cast<int>(length) || !writeDeletion(keyBuffer, length)) return fail();
    }
@@ -387,21 +460,68 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
      }
 -    if ((left == keyCount || clippings[ranks[left]].syncKeyOffset != keyAt) && !writeDeletion(keyBuffer, length)) return fail();
    }
-   const auto recordsAt = f.position();
-   if (!f.seek(deletionCountAt) || !serialization::tryWritePod(f, keptDeletions) || !f.seek(recordsAt)) return fail();
-@@ -962,29 +1141,34 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+-  const auto recordsAt = f.position();
+-  if (!f.seek(deletionCountAt) || !serialization::tryWritePod(f, keptDeletions) || !f.seek(recordsAt)) return fail();
++  const auto recordsAt = writer.position();
++  if (!writer.seek(deletionCountAt) || !writer.pod(keptDeletions) || !writer.seek(recordsAt)) return fail();
+   size_t written = 0;
+   for (size_t i = 0; i < clippings.size(); ++i) {
+     if (remove && remove[i]) continue;
+@@ -939,64 +1160,68 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+     const char* boundKey = pendingSyncKeys ? pendingSyncKeys + i * 81 : nullptr;
+     if (boundKey && boundKey[0]) { offset.keyLength = strlen(boundKey); offset.flags = 3; }
+     const uint32_t keyLength = offset.keyLength;
+-    if (!serialization::tryWritePod(f, clip.spineIndex) || !serialization::tryWritePod(f, clip.startPage) ||
+-        !serialization::tryWritePod(f, clip.endPage) || !serialization::tryWritePod(f, clip.pageCount) ||
+-        !serialization::tryWritePod(f, clip.startWordIndex) || !serialization::tryWritePod(f, clip.endWordIndex) ||
+-        !serialization::tryWritePod(f, clip.wordCount) || !serialization::tryWritePod(f, clip.paragraphIndex) ||
+-        !serialization::tryWritePod(f, clip.timestamp) || !serialization::tryWritePod(f, clip.layoutSignature) ||
+-        !serialization::tryWritePod(f, clip.tableSelection) || !serialization::tryWritePod(f, start) ||
+-        !serialization::tryWritePod(f, end) || !serialization::tryWritePod(f, keyLength)) return fail();
+-    offset.key = f.position();
++    if (!writer.pod(clip.spineIndex) || !writer.pod(clip.startPage) ||
++        !writer.pod(clip.endPage) || !writer.pod(clip.pageCount) ||
++        !writer.pod(clip.startWordIndex) || !writer.pod(clip.endWordIndex) ||
++        !writer.pod(clip.wordCount) || !writer.pod(clip.paragraphIndex) ||
++        !writer.pod(clip.timestamp) || !writer.pod(clip.layoutSignature) ||
++        !writer.pod(clip.tableSelection) || !writer.pod(start) ||
++        !writer.pod(end) || !writer.pod(keyLength)) return fail();
++    offset.key = writer.position();
+     if (keyLength && (boundKey && boundKey[0]
+-        ? f.write(boundKey, keyLength) != keyLength
+-        : !source.seek(clip.syncKeyOffset) || !copyBytes(source, f, keyLength))) return fail();
+-    if (!serialization::tryWritePod(f, offset.flags) || f.write(title, sizeof(title)) != sizeof(title) ||
+-        !serialization::tryWritePod(f, clip.textLength)) return fail();
+-    offset.text = f.position();
+-    const bool textOk = useText ? f.write(replacementText->data(), clip.textLength) == clip.textLength
+-                               : source && source.seek(clip.textOffset) && copyBytes(source, f, clip.textLength);
+-    if (!textOk) return fail();
++        ? writer.write(boundKey, keyLength) != keyLength
++        : !source.seek(clip.syncKeyOffset) || !copyBytes(source, writer, keyLength))) return fail();
++    if (!writer.pod(offset.flags) || writer.write(title, sizeof(title)) != sizeof(title) ||
++        !writer.pod(clip.textLength)) return fail();
++    offset.text = writer.position();
++    if (!clippingCompanion::copyQuote(source, clip.textOffset, useText ? replacementText->data() : nullptr,
++          clip.textLength, clip.timestamp, clip.spineIndex, offset.identity, &writer,
++          [](void* context, const uint8_t* bytes, size_t count) {
++            return static_cast<ClippingWriteBuffer*>(context)->write(bytes, count) == count;
++          })) return fail();
+     offset.noteLength = replacementNote && replacementIndex == i ? replacementNote->size() : clip.noteLength;
+   }
+-  const bool synced = f.sync(); const bool closed = f.close();
++  const bool synced = writer.flush() && f.sync(); const bool closed = f.close();
    if (!synced || !closed) return fail();
    source.close();
    if (!Storage.openFileForRead("CLIP", tmpPath, f)) return fail();
 -  Digest hash{}, previousHash{};
 -  if (f.size() > UINT32_MAX || !clippingCompanion::digest(f, 0, f.size(), hash)) return fail();
+-  for (size_t i = 0; i < count; ++i) {
+-    auto& offset = offsets[i]; const auto& clip = clippings[offset.original];
+-    if (!clippingCompanion::digest(f, offset.text, clip.textLength, offset.identity, &clip.timestamp, clip.spineIndex)) return fail();
+-  }
 +  auto& hash = files.hash;
 +  const auto fSize = f.size();
 +  if (fSize > UINT32_MAX || !clippingCompanion::digest(f, 0, fSize, hash)) return fail();
-   for (size_t i = 0; i < count; ++i) {
-     auto& offset = offsets[i]; const auto& clip = clippings[offset.original];
-     if (!clippingCompanion::digest(f, offset.text, clip.textLength, offset.identity, &clip.timestamp, clip.spineIndex)) return fail();
-   }
    f.close();
 -  const bool hadPointer = clippingCompanion::readPointer(storeFilePath, previousHash);
 +  files.hadPointer = clippingCompanion::readPointer(storeFilePath, files.previousHash);
@@ -427,21 +547,49 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
 -  extraTemporary = metadata + ".tmp";
 -  metadataWasNew = !Storage.exists(metadata.c_str());
 -  f = Storage.open(extraTemporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
+-  if (!f || !serialization::tryWritePod(f, clippingCompanion::Magic) ||
+-      !serialization::tryWritePod(f, clippingCompanion::Version) || !serialization::tryWritePod(f, count) ||
+-      f.write(hash.data(), hash.size()) != hash.size()) return fail();
+-  for (size_t i = 0; i < count; ++i) if (!serialization::tryWritePod(f, ranks[i])) return fail();
 +  files.companion = clippingCompanion::path(storeFilePath, hash);
 +  files.companionDraft = files.companion + (prepareOnly ? ".draft" : ".tmp");
 +  files.metadataWasNew = !Storage.exists(files.companion.c_str());
 +  f = Storage.open(files.companionDraft.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
-   if (!f || !serialization::tryWritePod(f, clippingCompanion::Magic) ||
-       !serialization::tryWritePod(f, clippingCompanion::Version) || !serialization::tryWritePod(f, count) ||
-       f.write(hash.data(), hash.size()) != hash.size()) return fail();
-@@ -1011,37 +1195,67 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
++  writer.reset();
++  if (!f || !writer.pod(clippingCompanion::Magic) ||
++      !writer.pod(clippingCompanion::Version) || !writer.pod(count) ||
++      writer.write(hash.data(), hash.size()) != hash.size()) return fail();
++  for (size_t i = 0; i < count; ++i) if (!writer.pod(ranks[i])) return fail();
+   uint32_t noteAt = clippingCompanion::HeaderBytes + count * (sizeof(uint16_t) + clippingCompanion::EntryBytes);
+   for (size_t i = 0; i < count; ++i) {
+     auto& offset = offsets[i]; const auto& clip = clippings[offset.original]; offset.note = noteAt;
+     noteAt += offset.noteLength;
+     const auto color = clip.color <= ClippingColor::Green ? clip.color : ClippingColor::LightGrey;
+-    if (f.write(offset.identity.data(), offset.identity.size()) != offset.identity.size() ||
+-        !serialization::tryWritePod(f, color) || !serialization::tryWritePod(f, offset.noteLength) ||
+-        !serialization::tryWritePod(f, offset.note)) return fail();
++    if (writer.write(offset.identity.data(), offset.identity.size()) != offset.identity.size() ||
++        !writer.pod(color) || !writer.pod(offset.noteLength) ||
++        !writer.pod(offset.note)) return fail();
+   }
+   const auto& noteSource = noteFilePath.empty() ? sourcePath : noteFilePath;
+   bool needsNotes = false;
+@@ -1006,42 +1231,72 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+   for (size_t i = 0; i < count; ++i) {
+     const auto& offset = offsets[i]; if (!offset.noteLength) continue;
+     if (replacementNote && replacementIndex == offset.original) {
+-      if (f.write(replacementNote->data(), offset.noteLength) != offset.noteLength) return fail();
+-    } else if (!notes.seek(clippings[offset.original].noteOffset) || !copyBytes(notes, f, offset.noteLength)) return fail();
++      if (writer.write(replacementNote->data(), offset.noteLength) != offset.noteLength) return fail();
++    } else if (!notes.seek(clippings[offset.original].noteOffset) || !copyBytes(notes, writer, offset.noteLength)) return fail();
    }
    notes.close();
-   const bool extraSynced = f.sync(); const bool extraClosed = f.close();
+-  const bool extraSynced = f.sync(); const bool extraClosed = f.close();
 -  if (!extraSynced || !extraClosed || !clippingCompanion::seal(extraTemporary) || !clippingCompanion::publish(extraTemporary, metadata)) return fail();
 -  publishedMetadata = metadata;
 -  extraTemporary.clear();
 -  if (!sameCore) {
++  const bool extraSynced = writer.flush() && f.sync(); const bool extraClosed = f.close();
 +  if (!extraSynced || !extraClosed || !clippingCompanion::seal(files.companionDraft)) return fail();
 +  if (prepareOnly) {
 +    // The background phase also flushes the tiny pointer; publication only
@@ -525,7 +673,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    return true;
  }
  
-@@ -1076,6 +1290,10 @@ bool ClippingStore::getAllClippedBooks(std::vector<ClippedBookEntry>& out) {
+@@ -1076,6 +1331,10 @@ bool ClippingStore::getAllClippedBooks(std::vector<ClippedBookEntry>& out) {
  
  void ClippingStore::deleteForFilePath(const std::string& filePath, const std::string& bookType) {
    const std::string path = storeFilePathForBook(filePath, bookType);
@@ -536,7 +684,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    if (Storage.exists(path.c_str())) {
      Storage.remove(path.c_str());
    }
-@@ -1108,6 +1326,8 @@ bool ClippingStore::beginRenameMigration(const std::string& oldFilePath, const s
+@@ -1108,6 +1367,8 @@ bool ClippingStore::beginRenameMigration(const std::string& oldFilePath, const s
  
    migration.sourcePath = storeFilePathForBook(oldFilePath, bookType);
    migration.destinationPath = storeFilePathForBook(newFilePath, bookType);
@@ -545,7 +693,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    migration.destinationBackupPath = migration.destinationPath + ".rename.bak";
    if (!Storage.exists(migration.destinationPath.c_str()) && Storage.exists(migration.destinationBackupPath.c_str())) {
      if (!Storage.rename(migration.destinationBackupPath.c_str(), migration.destinationPath.c_str())) {
-@@ -1205,7 +1425,7 @@ bool ClippingStore::rollbackRenameMigration(RenameMigration& migration) {
+@@ -1205,7 +1466,7 @@ bool ClippingStore::rollbackRenameMigration(RenameMigration& migration) {
  }
  
  bool ClippingStore::cacheSourceRange(size_t index, uint32_t start, uint32_t end) {
@@ -554,7 +702,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    auto& clip = clippings[index];
    if (clippingIsReadestImport(clip) || clippingHasSourceRange(clip) || clippingSourceRangeBlocked(clip)) return false;
    if (start == UINT32_MAX && end == 0) {
-@@ -1220,7 +1440,7 @@ bool ClippingStore::cacheSourceRange(size_t index, uint32_t start, uint32_t end)
+@@ -1220,7 +1481,7 @@ bool ClippingStore::cacheSourceRange(size_t index, uint32_t start, uint32_t end)
    return true;
  }
  bool ClippingStore::verifyReadestSourceRange(size_t index, uint32_t start, uint32_t end) {
@@ -564,7 +712,7 @@ index 5c57b4484fa259edda6930c81461b204d84929c1..0c5d7891c59e34f63e0f3f76c8be9e7d
    if (!clippingIsReadestImport(clip)) return false;
    if (clip.layoutSignature == CLIPPING_READEST_SOURCE_SIGNATURE && clip.sourceStart == start && clip.sourceEnd == end)
 diff --git a/src/ClippingStore.h b/src/ClippingStore.h
-index db073aa59d520b089575c653563ed6522c70ae72..4ba995c40b376d03f927a2586c76768e4348a65b 100644
+index db073aa59d520b089575c653563ed6522c70ae72..b150de36f3c41cca98e5b151cad77d8e4f14c650 100644
 --- a/src/ClippingStore.h
 +++ b/src/ClippingStore.h
 @@ -2,6 +2,7 @@
@@ -582,7 +730,7 @@ index db073aa59d520b089575c653563ed6522c70ae72..4ba995c40b376d03f927a2586c76768e
 +  // Prepare a worker-owned transaction with its own records, without changing
 +  // the currently loaded book. Start/finish/discard are on the UI task under
 +  // RenderLock. The worker performs the existing mutations on the snapshot.
-+  bool beginBackgroundWrite(ClippingStore& snapshot);
++  bool beginBackgroundWrite(ClippingStore& snapshot, bool reserveForInsert = false);
 +  // Worker only: create a private writable copy, allowing more than one
 +  // mutation without changing the opened book's live core or offsets.
 +  bool startBackgroundBatch();
@@ -1878,6 +2026,178 @@ index 80aa36849d20618fbef8f90f04b8e295df6a51f8..f8666a76c1b365f09219cbd86f627597
    void updateDrag();
    void saveRange();
    bool buildWords();
+diff --git a/src/clippings/ClippingCompanion.cpp b/src/clippings/ClippingCompanion.cpp
+index d613a32678e30f4f62c8bf97776edb10c77af596..9e9c1004f66e196ad4fc012c3006d1737fedf867 100644
+--- a/src/clippings/ClippingCompanion.cpp
++++ b/src/clippings/ClippingCompanion.cpp
+@@ -10,45 +10,117 @@
+ #include <mbedtls/sha256.h>
+ #endif
+ namespace clippingCompanion {
+-bool digest(HalFile& file, const uint32_t offset, uint32_t length, Digest& out,
+-            const uint32_t* timestamp, const uint16_t spine) {
+-  if (!file || offset > file.size() || length > file.size() - offset || !file.seek(offset)) return false;
+-  // SHA context plus 128 streaming bytes are bounded; no quote-sized buffer.
++namespace {
++class Sha256 {
++ public:
++  Sha256() {
+ #if defined(SIMULATOR) && defined(__APPLE__)
+-  CC_SHA256_CTX context; CC_SHA256_Init(&context);
+-  const auto update = [&](const void* p, size_t n) { return CC_SHA256_Update(&context, p, n) == 1; };
++    active = CC_SHA256_Init(&context) == 1;
+ #elif defined(SIMULATOR)
+-  SHA256_CTX context; SHA256_Init(&context);
+-  const auto update = [&](const void* p, size_t n) { return SHA256_Update(&context, p, n) == 1; };
++    active = SHA256_Init(&context) == 1;
+ #else
+-  mbedtls_sha256_context context; mbedtls_sha256_init(&context);
+-  if (mbedtls_sha256_starts(&context, 0)) { mbedtls_sha256_free(&context); return false; }
+-  const auto update = [&](const void* p, size_t n) {
+-    return mbedtls_sha256_update(&context, static_cast<const uint8_t*>(p), n) == 0;
+-  };
++    mbedtls_sha256_init(&context);
++    active = mbedtls_sha256_starts(&context, 0) == 0;
+ #endif
+-  uint8_t prefix[6]{};
+-  if (timestamp) {
+-    for (unsigned i = 0; i < 4; ++i) prefix[i] = *timestamp >> (8 * i);
+-    prefix[4] = spine; prefix[5] = spine >> 8;
+   }
+-  bool ok = !timestamp || update(prefix, sizeof(prefix));
+-  uint8_t buffer[128];
+-  while (ok && length) {
+-    const auto n = std::min<uint32_t>(length, sizeof(buffer));
+-    ok = file.read(buffer, n) == static_cast<int>(n) && update(buffer, n);
+-    length -= n;
++  ~Sha256() {
++#if !defined(SIMULATOR)
++    mbedtls_sha256_free(&context);
++#endif
+   }
++  bool update(const void* data, const size_t size) {
++    if (!active) return false;
+ #if defined(SIMULATOR) && defined(__APPLE__)
+-  ok = CC_SHA256_Final(out.data(), &context) == 1 && ok;
++    return CC_SHA256_Update(&context, data, size) == 1;
+ #elif defined(SIMULATOR)
+-  ok = SHA256_Final(out.data(), &context) == 1 && ok;
++    return SHA256_Update(&context, data, size) == 1;
+ #else
+-  ok = mbedtls_sha256_finish(&context, out.data()) == 0 && ok;
+-  mbedtls_sha256_free(&context);
++    return mbedtls_sha256_update(&context, static_cast<const uint8_t*>(data), size) == 0;
+ #endif
+-  return ok;
++  }
++  bool prefix(const uint32_t timestamp, const uint16_t spine) {
++    uint8_t id[6];
++    for (unsigned i = 0; i < 4; ++i) id[i] = timestamp >> (8 * i);
++    id[4] = spine;
++    id[5] = spine >> 8;
++    return update(id, sizeof(id));
++  }
++  bool finish(Digest& output) {
++    if (!active) return false;
++    active = false;
++#if defined(SIMULATOR) && defined(__APPLE__)
++    return CC_SHA256_Final(output.data(), &context) == 1;
++#elif defined(SIMULATOR)
++    return SHA256_Final(output.data(), &context) == 1;
++#else
++    return mbedtls_sha256_finish(&context, output.data()) == 0;
++#endif
++  }
++ private:
++  bool active = false;
++#if defined(SIMULATOR) && defined(__APPLE__)
++  CC_SHA256_CTX context;
++#elif defined(SIMULATOR)
++  SHA256_CTX context;
++#else
++  mbedtls_sha256_context context;
++#endif
++};
++}  // namespace
++
++bool digest(HalFile& file, const uint32_t offset, uint32_t length, Digest& out,
++            const uint32_t* timestamp, const uint16_t spine) {
++  if (!file) return false;
++  const auto size = file.size();
++  if (offset > size || length > size - offset || !file.seek(offset)) return false;
++  Sha256 hash;
++  if (timestamp && !hash.prefix(*timestamp, spine)) return false;
++  // Sector-sized bounded scratch avoids repeatedly entering the storage lock.
++  std::array<uint8_t, 512> bytes;
++  while (length) {
++    const auto n = std::min<uint32_t>(bytes.size(), length);
++    if (file.read(bytes.data(), n) != static_cast<int>(n) || !hash.update(bytes.data(), n)) return false;
++    length -= n;
++  }
++  return hash.finish(out);
++}
++
++bool copyQuote(HalFile& source, uint32_t offset, const char* replacement, uint16_t length,
++               uint32_t timestamp, uint16_t spine, Digest& identity, void* context, ChunkSink sink) {
++  Sha256 hash;
++  if (!hash.prefix(timestamp, spine)) return false;
++  if (replacement) {
++    const auto* data = reinterpret_cast<const uint8_t*>(replacement);
++    return hash.update(data, length) && sink(context, data, length) && hash.finish(identity);
++  }
++  if (!source || !source.seek(offset)) return false;
++  std::array<uint8_t, 512> bytes;
++  while (length) {
++    const auto n = std::min<size_t>(bytes.size(), length);
++    if (source.read(bytes.data(), n) != static_cast<int>(n) || !hash.update(bytes.data(), n) ||
++        !sink(context, bytes.data(), n)) return false;
++    length -= n;
++  }
++  return hash.finish(identity);
++}
++
++bool copyWithColor(HalFile& original, HalFile& draft, uint32_t dataSize, uint32_t colorAt, uint8_t color) {
++  if (colorAt >= dataSize || !original.seek(0)) return false;
++  Sha256 before, after;
++  std::array<uint8_t, 512> bytes;
++  for (uint32_t pos = 0; pos < dataSize;) {
++    const auto n = std::min<uint32_t>(bytes.size(), dataSize - pos);
++    if (original.read(bytes.data(), n) != static_cast<int>(n) || !before.update(bytes.data(), n)) return false;
++    if (colorAt >= pos && colorAt - pos < n) bytes[colorAt - pos] = color;
++    if (!after.update(bytes.data(), n) || draft.write(bytes.data(), n) != n) return false;
++    pos += n;
++  }
++  Digest expected, computed, updated;
++  return original.read(expected.data(), expected.size()) == static_cast<int>(expected.size()) &&
++      before.finish(computed) && computed == expected && after.finish(updated) &&
++      draft.write(updated.data(), updated.size()) == updated.size() && draft.sync();
+ }
++
+ bool seal(const std::string& path) {
+   FsFile f = Storage.open(path.c_str(), O_RDWR);
+   if (!f || f.size() > UINT32_MAX) { f.close(); return false; }
+diff --git a/src/clippings/ClippingCompanion.h b/src/clippings/ClippingCompanion.h
+index e9b3417c6cbbcef07f53dddfe958c3a18d141f6b..ddecb3ce307ec37d1df4b0a9750015bab00d9f4c 100644
+--- a/src/clippings/ClippingCompanion.h
++++ b/src/clippings/ClippingCompanion.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include <array>
++#include <cstddef>
+ #include <cstdint>
+ #include <string>
+ class HalFile;
+@@ -17,5 +18,10 @@ std::string path(const std::string& core, const Digest& hash);
+ bool readPointer(const std::string& core, Digest& hash);
+ bool writePointer(const std::string& core, const Digest& hash);
+ bool seal(const std::string& file);
++using ChunkSink = bool (*)(void*, const uint8_t*, size_t);
++bool copyQuote(HalFile& source, uint32_t offset, const char* replacement, uint16_t length,
++               uint32_t timestamp, uint16_t spine, Digest& identity, void* context, ChunkSink sink);
++// Validate the old trailer while copying. Publish only a fully sealed replacement.
++bool copyWithColor(HalFile& original, HalFile& draft, uint32_t dataSize, uint32_t colorAt, uint8_t color);
+ bool publish(const std::string& temporary, const std::string& destination);
+ }  // namespace clippingCompanion
 diff --git a/src/clippings/ClippingPageMatchCache.h b/src/clippings/ClippingPageMatchCache.h
 index 5357e5ebd46cbdd51e1e8942d5226d38cc7a636f..9f79cabaace757753906b0adfeb5000a9f490cba 100644
 --- a/src/clippings/ClippingPageMatchCache.h
@@ -2102,7 +2422,7 @@ index caabbd7530a3b8f7f29598b28e4c7f2a5deacb04..cd12c0898207667e0ebfc22ce636893c
  }  // namespace HighlightMerge
 diff --git a/src/clippings/HighlightWriteTask.cpp b/src/clippings/HighlightWriteTask.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..10d9453641d7c6cad5be39fb4d012a85d526d0d5
+index 0000000000000000000000000000000000000000..8217784551b4e14bc9dd3edc7f09527e1d5c33d2
 --- /dev/null
 +++ b/src/clippings/HighlightWriteTask.cpp
 @@ -0,0 +1,209 @@
@@ -2217,7 +2537,7 @@ index 0000000000000000000000000000000000000000..10d9453641d7c6cad5be39fb4d012a85
 +  {
 +    std::optional<RenderLock> lock;
 +    if (!RenderLock::heldByCurrentTask()) lock.emplace();
-+    if (!CLIPPINGS.beginBackgroundWrite(candidate->snapshot)) return false;
++    if (!CLIPPINGS.beginBackgroundWrite(candidate->snapshot, candidate->request.kind == Kind::Add)) return false;
 +  }
 +  candidate->result.ticket = ticket;
 +  job = std::move(candidate);
@@ -2485,7 +2805,7 @@ index 69c1bc227a1afdcb2ed2ae62f81bce104a8718aa..fff977d78ab2c36e0526c66fa2eaa51b
  
  #ifndef SIMULATOR
 diff --git a/src/simulator/ClippingSelectionSmokeTest.cpp b/src/simulator/ClippingSelectionSmokeTest.cpp
-index 994efafd7b7c4efb68926078ecaef859c7a31344..a683720c1068342fe5f3ab4da3a6293dd8bec9fc 100644
+index 994efafd7b7c4efb68926078ecaef859c7a31344..2faa19c6d544a2a79f9d9a225f84b9f9255dffa7 100644
 --- a/src/simulator/ClippingSelectionSmokeTest.cpp
 +++ b/src/simulator/ClippingSelectionSmokeTest.cpp
 @@ -20,6 +20,10 @@
@@ -2499,7 +2819,7 @@ index 994efafd7b7c4efb68926078ecaef859c7a31344..a683720c1068342fe5f3ab4da3a6293d
  #include "activities/reader/EpubReaderDrawerActivity.h"
  
  extern ActivityManager activityManager;
-@@ -396,6 +400,381 @@ void ClippingSelectionSmokeTest::verifySavedHighlightSpacing(EpubReaderActivity&
+@@ -396,6 +400,382 @@ void ClippingSelectionSmokeTest::verifySavedHighlightSpacing(EpubReaderActivity&
  }
  
  bool ClippingSelectionSmokeTest::tick() {
@@ -2646,7 +2966,8 @@ index 994efafd7b7c4efb68926078ecaef859c7a31344..a683720c1068342fe5f3ab4da3a6293d
 +#if FREEINK_DEVICE_X4PRO
 +  if (std::getenv("CROSSINK_SIMULATOR_CRASHINK_RECOLOR")) {
 +    static uint8_t step = 0;
-+    const unsigned seedCount = std::getenv("CROSSINK_SIM_LARGE_CLIPPINGS") ? 350 : 0;
++    const char* scale = std::getenv("CROSSINK_SIM_LARGE_CLIPPINGS");
++    const unsigned seedCount = scale ? static_cast<unsigned>(std::clamp(std::strtoul(scale, nullptr, 10), 350UL, 1000UL)) : 0;
 +    static unsigned long at = 0;
 +    static int fromX, fromY, toX, toY, hitX, hitY, buttonX, buttonY, startPage;
 +    static bool presentedBeforeSave = false, retappedWhileBusy = false, repeatVisible = false;
@@ -3010,7 +3331,7 @@ index f9f02f372153dc674d961408f19f0488d02a7dcf..f21b8d73a94349bff2c512e4e38da420
        }
        assert(pager.page() == 1);
 diff --git a/test/highlight_word_edit/ClippingMergeStoreTest.cpp b/test/highlight_word_edit/ClippingMergeStoreTest.cpp
-index 42c20f0f158d3386ec38e09b7f18a427a5e0ba51..2bd1887c1f5f924a2fcddfe15db45537387f12df 100644
+index 42c20f0f158d3386ec38e09b7f18a427a5e0ba51..57c0cdd1e22e5700302af9531a75f5989352324a 100644
 --- a/test/highlight_word_edit/ClippingMergeStoreTest.cpp
 +++ b/test/highlight_word_edit/ClippingMergeStoreTest.cpp
 @@ -4,6 +4,7 @@
@@ -3029,7 +3350,7 @@ index 42c20f0f158d3386ec38e09b7f18a427a5e0ba51..2bd1887c1f5f924a2fcddfe15db45537
  #include "ClippingMergeStore.inc"
  #include "StockV7Reader.inc"
  namespace {
-@@ -473,3 +475,107 @@ TEST(ClippingNativeFormat, BookRenameMovesNotesAndRollbackPreservesBothHistories
+@@ -473,3 +475,138 @@ TEST(ClippingNativeFormat, BookRenameMovesNotesAndRollbackPreservesBothHistories
    ASSERT_TRUE(moved.readFromFile(moved.storeFilePath,moved.clippings,&moved.fileVersion));
    ASSERT_TRUE(moved.readClippingNote(1,note)); EXPECT_EQ(note,"Keep through rename");
  }
@@ -3137,16 +3458,48 @@ index 42c20f0f158d3386ec38e09b7f18a427a5e0ba51..2bd1887c1f5f924a2fcddfe15db45537
 +  EXPECT_EQ(fake::files[path]->bytes, original);
 +  EXPECT_FALSE(Storage.exists((path + ".draft").c_str()));
 +}
++
++TEST(BackgroundClippingStore, AddSnapshotReservesOneExtraSlotWithoutChangingSavedRows) {
++  auto store = seed(); ASSERT_TRUE(store.setClippingNote(1, "Keep note"));
++  ClippingStore worker;
++  ASSERT_TRUE(store.beginBackgroundWrite(worker, true));
++  EXPECT_EQ(worker.clippings.size(), store.clippings.size());
++  EXPECT_EQ(worker.clippings.capacity(), store.clippings.size() + 1);
++  EXPECT_EQ(store.clippings.size(), 3u);
++  store.discardBackgroundWrite(worker);
++}
++
++TEST(BackgroundClippingStore, BufferedRewriteKeepsWriteCallsNearOnePerSector) {
++  auto store = seed(); ASSERT_TRUE(store.setClippingNote(1, "Keep note"));
++  // Very long unchanged quote tests the direct-write path as well as many small fields.
++  ASSERT_TRUE(store.updateClippingText(0, std::string(12000, 'z')));
++  const auto expected = fake::files["/clips.bin"]->bytes;
++  fake::writesByPath.clear();
++  ASSERT_TRUE(store.updateClippingText(2, "Third replacement", ClippingColor::Green));
++  const auto coreWrites = fake::writesByPath["/clips.bin.tmp"];
++  EXPECT_GT(coreWrites, 0u);
++  RecordProperty("core_write_calls", static_cast<int>(coreWrites));
++  EXPECT_LT(coreWrites, 45u);
++  ClippingRecords reloaded;
++  ASSERT_TRUE(store.readFromFile("/clips.bin", reloaded));
++  EXPECT_EQ(reloaded[0].textLength, 12000u);
++  EXPECT_EQ(reloaded[2].color, ClippingColor::Green);
++  std::string note;
++  ASSERT_TRUE(store.readClippingNote(1, note));
++  EXPECT_EQ(note, "Keep note");
++  EXPECT_NE(fake::files["/clips.bin"]->bytes, expected);
++}
 diff --git a/test/highlight_word_edit/ExtractMergeStore.py b/test/highlight_word_edit/ExtractMergeStore.py
-index 98803eb3d2d4cccac23a962416abfb9038d556c6..dc704f5f76c15d12f73d7a0b08ae281ad026f7e8 100644
+index 98803eb3d2d4cccac23a962416abfb9038d556c6..060530cbcae12de298a6b1777d4cbd1787b61a52 100644
 --- a/test/highlight_word_edit/ExtractMergeStore.py
 +++ b/test/highlight_word_edit/ExtractMergeStore.py
-@@ -6,7 +6,10 @@ def block(signature):
+@@ -6,7 +6,11 @@ def block(signature):
   while depth:
    depth+=(source[b]=='{')-(source[b]=='}');b+=1
   return source[a:b]
 -Path(sys.argv[2]).write_text('\n\n'.join(block(s) for s in [
-+Path(sys.argv[2]).write_text('ClippingStore* ClippingStore::backgroundWrite = nullptr;\n\n' + '\n\n'.join(block(s) for s in [
++buffer=source[source.index('class ClippingWriteBuffer {'):source.index('bool copyBytes(')]
++Path(sys.argv[2]).write_text(buffer + '\n' + 'ClippingStore* ClippingStore::backgroundWrite = nullptr;\n\n' + '\n\n'.join(block(s) for s in [
 + 'bool ClippingStore::conflictsWithBackgroundWrite(', 'bool ClippingStore::beginBackgroundWrite(',
 + 'bool ClippingStore::commitBackgroundWrite(', 'void ClippingStore::discardBackgroundWrite(',
 + 'void ClippingStore::removeWriteDrafts(', 'bool ClippingStore::publishWrite(', 'std::optional<bool> ClippingStore::writePairedColor(', 'bool ClippingStore::setColor(',

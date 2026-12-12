@@ -65,7 +65,11 @@ check after installation.
   companion before the atomic core commit. Notes/colors do not add per-page SD
   scans. Native sync IDs and scoped deletions survive rewrites; custom sync
   bindings migrate into prepared native cores. The prior custom append shortcut
-  is replaced by checked native rewrites, so large-book saves can do more I/O.
+  is replaced by checked native rewrites. The highlight-save patch groups
+  writes by sector, calculates quote identities during copying, reserves the
+  insertion slot in the worker snapshot, and limits merge lookups to
+  plausible overlaps. Color-only edits keep the native core unchanged.
+  X4 Pro simulator touch flows were exercised with 351 and 1,001 clippings.
 - Keep v2 alternating CRC/sequence progress records and add reading timestamps.
   Read old crASHink timestamp records without discarding position freshness.
 - Use `reader_settings.v2.bin` for the new per-book settings schema. Old v1
