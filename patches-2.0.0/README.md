@@ -31,7 +31,8 @@ These controls are available while reading an EPUB.
   highlights after a merge. It does not recall Workflowy exports.
 - **Book Index:** Tap **⋯ > Book Index**. Expand a real subchapter with
   its parent’s chevron, or tap a title to preview it. Repeated flat chapter
-  number/title pairs share one row that opens the real chapter. Turn pages
+  number/title pairs share one row that opens the actual chapter, and long
+  titles wrap. Turn pages
   normally while previewing. Use the floating **Back to reading spot** or
   **Resume here** controls to choose where to continue. The Index’s back arrow
   returns to the preview without saving a new position.
