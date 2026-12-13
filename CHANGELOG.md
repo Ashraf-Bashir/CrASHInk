@@ -25,6 +25,7 @@
 
 - Move highlight Undo into the in-page tooltip and show a contextual Undo after deletion. Restore the previous highlight without waiting for a full clippings rewrite.
 - Open legacy EPUB footnotes in place when the publisher's link points back to the exact superscript marker.
+- Open printed contents links as chapter jumps when a converter uses a different opening anchor from the EPUB navigation index.
 - Keep the cached Library view and covers on unchanged refreshes. Reconcile only detected changes and load newly visible covers before progress badges.
 
 - Pin imported EPUB highlights to verified passage boundaries so changing font size or crossing a page break does not shade neighboring words. Preserve highlight colors and existing notes.

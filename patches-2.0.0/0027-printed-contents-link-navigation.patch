@@ -1,0 +1,181 @@
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index d3de48e..647ae31 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -7057,7 +7057,7 @@ void EpubReaderActivity::openFootnoteSelect(const bool returnToReaderMenu) {
+ #if FREEINK_DEVICE_X4PRO
+     if (openFootnotePopup(currentPageFootnotes[0], currentPageFootnoteTouchTargets[0])) return;
+ #endif
+-    navigateToHref(currentPageFootnotes[0].href, true);
++    navigateToHref(currentPageFootnotes[0].href, true, false, currentPageFootnotes[0].number);
+     requestUpdate();
+     return;
+   }
+@@ -7097,7 +7097,9 @@ void EpubReaderActivity::openFootnoteSelect(const bool returnToReaderMenu) {
+             openFootnotePopup(currentPageFootnotes[i], currentPageFootnoteTouchTargets[i])) return;
+       }
+ #endif
+-      navigateToHref(selected->href, true);
++      const auto entry = std::find_if(currentPageFootnotes.begin(), currentPageFootnotes.end(),
++                                      [&selected](const auto& note) { return selected->href == note.href; });
++      navigateToHref(selected->href, true, false, entry == currentPageFootnotes.end() ? "" : entry->number);
+     } else {
+       resumeReadingPaceTimer("footnotes_invalid_result");
+     }
+@@ -10077,7 +10079,8 @@ bool EpubReaderActivity::handleTouchFootnoteLink(const int touchX, const int tou
+ #if FREEINK_DEVICE_X4PRO
+   if (openFootnotePopup(currentPageFootnotes[bestIndex], currentPageFootnoteTouchTargets[bestIndex])) return true;
+ #endif
+-  navigateToHref(currentPageFootnotes[bestIndex].href, true, /*preferFootnotePreview=*/true);
++  navigateToHref(currentPageFootnotes[bestIndex].href, true, /*preferFootnotePreview=*/true,
++                 currentPageFootnotes[bestIndex].number);
+   return true;
+ }
+ 
+@@ -10103,7 +10106,8 @@ bool EpubReaderActivity::openFootnotePopup(const FootnoteEntry& note, const Foot
+   if (fragment == std::string::npos || fragment + 1 == href.size() || !epub || !section) return false;
+   // TOC links must preserve ordinary chapter navigation.
+   const int destination = fragment == 0 ? currentSpineIndex : epub->resolveHrefToSpineIndex(href);
+-  if (isTocChapterDestination(destination, FsHelpers::decodeUriEscapes(href.substr(fragment + 1)))) return false;
++  if (isTocChapterDestination(destination, FsHelpers::decodeUriEscapes(href.substr(fragment + 1)), note.number))
++    return false;
+ 
+   {
+     RenderLock lock(*this);
+@@ -11394,7 +11398,29 @@ bool EpubReaderActivity::resolveChapterGroupPageProgress(int& currentPage, int&
+   return true;
+ }
+ 
+-bool EpubReaderActivity::isTocChapterDestination(const int targetSpineIndex, const std::string& anchor) const {
++namespace {
++bool matchesContentsLinkLabel(std::string_view label, std::string_view title) {
++  const size_t labelBytes = label.size();
++  const auto trimOrdinal = [](std::string_view text) {
++    size_t i = 0;
++    while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
++    if (i && i + 1 < text.size() && text[i] == '.' && text[i + 1] == ' ') text.remove_prefix(i + 2);
++    return text;
++  };
++  label = trimOrdinal(label);
++  title = trimOrdinal(title);
++  // FootnoteEntry stores at most 31 bytes. Allow a prefix only if the
++  // parser actually filled the whole buffer, not for incidental short words.
++  if (label.size() < 5 || label.size() > title.size() ||
++      (labelBytes < FOOTNOTE_NUMBER_LEN - 1 && label.size() != title.size())) return false;
++  return std::equal(label.begin(), label.end(), title.begin(), [](unsigned char a, unsigned char b) {
++    return std::tolower(a) == std::tolower(b);
++  });
++}
++}  // namespace
++
++bool EpubReaderActivity::isTocChapterDestination(const int targetSpineIndex, const std::string& anchor,
++                                                 const std::string_view linkLabel) const {
+   if (!epub || targetSpineIndex < 0 || targetSpineIndex >= epub->getSpineItemsCount()) {
+     return false;
+   }
+@@ -11414,8 +11440,20 @@ bool EpubReaderActivity::isTocChapterDestination(const int targetSpineIndex, con
+     if (tocItem.spineIndex != targetSpineIndex) {
+       break;
+     }
+-    if (tocItem.anchor == anchor) {
+-      return true;
++    if (tocItem.anchor == anchor) return true;
++    // Some converters point the printed contents at a leading or trailing
++    // divider anchor, while the NCX points to the file as a whole. Require
++    // both a leading block id and the matching chapter label; a numeric
++    // note sharing the same file must still use the footnote path.
++    const bool dividerAnchor = anchor.size() == 7 && anchor.compare(0, 6, "block-") == 0 &&
++                               anchor.back() >= '0' && anchor.back() <= '3';
++    if (dividerAnchor && tocItem.anchor.empty()) {
++      if (matchesContentsLinkLabel(linkLabel, tocItem.title)) return true;
++      if (PairedChapterRows::chapterOrdinal(tocItem.title) && tocIndex + 1 < epub->getTocItemsCount()) {
++        const auto next = epub->getTocItem(tocIndex + 1);
++        if (next.level == tocItem.level && next.spineIndex == targetSpineIndex + 1 &&
++            matchesContentsLinkLabel(linkLabel, next.title)) return true;
++      }
+     }
+   }
+   return false;
+@@ -11443,7 +11481,7 @@ void EpubReaderActivity::clearFootnotePreviewState() {
+ }
+ 
+ void EpubReaderActivity::navigateToHref(const std::string& hrefStr, const bool savePosition,
+-                                        const bool preferFootnotePreview) {
++                                        const bool preferFootnotePreview, const std::string_view linkLabel) {
+   pageLoadRetryCount = 0;
+   if (!epub) return;
+ 
+@@ -11474,7 +11512,8 @@ void EpubReaderActivity::navigateToHref(const std::string& hrefStr, const bool s
+   // Internal links are collected with footnotes so their rendered words can
+   // be tapped. A destination declared in the book TOC is a chapter jump,
+   // though: it must replace the current chapter instead of opening a preview.
+-  const bool chapterDestination = isTocChapterDestination(targetSpineIndex, anchor);
++  const bool chapterDestination =
++      isTocChapterDestination(targetSpineIndex, FsHelpers::decodeUriEscapes(anchor), linkLabel);
+   // A link clicked in a contents document is a chapter jump, not a footnote.
+   // Serialize its source scan with rendering: real SD cards allow only one
+   // reader, and ZIP inflation borrows the framebuffer's storage.
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index e3c40ef..2fe7ba2 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -16,6 +16,7 @@
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ 
+ #include "BookLoadingFeedback.h"
+ #include "BookMapProgress.h"
+@@ -584,7 +585,7 @@ class EpubReaderActivity final : public Activity {
+   void refreshChapterGroupEstimate(uint16_t viewportWidth, uint16_t viewportHeight);
+   bool resolveChapterGroupPageProgress(int& currentPage, int& pageCount, float& chapterProgress,
+                                        bool& pageCountEstimated) const;
+-  bool isTocChapterDestination(int targetSpineIndex, const std::string& anchor) const;
++  bool isTocChapterDestination(int targetSpineIndex, const std::string& anchor, std::string_view linkLabel = {}) const;
+   bool shouldUseFootnotePreview(int targetSpineIndex, const std::string& anchor) const;
+   std::string footnotePreviewCacheSuffix(EpubRenderMode renderMode, const std::string& anchor) const;
+   void clearFootnotePreviewState();
+@@ -749,7 +750,8 @@ class EpubReaderActivity final : public Activity {
+   bool restoreRenderModeToastRegion();
+ 
+   // Footnote navigation
+-  void navigateToHref(const std::string& href, bool savePosition = false, bool preferFootnotePreview = false);
++  void navigateToHref(const std::string& href, bool savePosition = false, bool preferFootnotePreview = false,
++                      std::string_view linkLabel = {});
+   bool restoreSavedPosition(int deferredDepth = 0);
+ 
+   BookLoadingFeedback openingFeedback;
+diff --git a/src/activities/reader/PairedChapterRows.h b/src/activities/reader/PairedChapterRows.h
+index a09d571..624f6af 100644
+--- a/src/activities/reader/PairedChapterRows.h
++++ b/src/activities/reader/PairedChapterRows.h
+@@ -30,6 +30,7 @@ class PairedChapterRows {
+     header = number && spine >= 0 ? Divider{spine, number, std::string(anchor)} : Divider{};
+   }
+ 
++  static unsigned chapterOrdinal(std::string_view title) { return chapterNumber(title); }
+   bool isDivider(size_t row) const { return numberAt(row) != 0; }
+   unsigned numberForContent(size_t row) const { return row ? numberAt(row - 1) : 0; }
+   int shownToc(int toc) const {
+diff --git a/src/simulator/FootnotePopupSmokeTest.cpp b/src/simulator/FootnotePopupSmokeTest.cpp
+index c16e3cc..52c0693 100644
+--- a/src/simulator/FootnotePopupSmokeTest.cpp
++++ b/src/simulator/FootnotePopupSmokeTest.cpp
+@@ -89,6 +89,16 @@ bool FootnotePopupSmokeTest::tick() {
+       mappedInputManager.simulatorInjectTouchRelease(touchX, touchY);
+     } else if (step == 2) {
+       mappedInputManager.simulatorClearInputFrame();
++      if (const char* navHref = std::getenv("CROSSINK_SIMULATOR_TOC_JUMP")) {
++        RenderLock lock;
++        const int expected = reader->epub->resolveHrefToSpineIndex(navHref);
++        require(expected >= 0, "contents destination fixture missing");
++        require(!reader->activeFootnotePreview && reader->pendingFootnotePreviewAnchor.empty() &&
++                    !reader->footnotePopup && reader->currentSpineIndex == expected,
++                "printed contents did not navigate normally");
++        LOG_INF("SMOKE", "Simulator smoke test passed: printed contents link navigates without a Footnotes header");
++        return true;
++      }
+       {
+         RenderLock lock;
+         require(reader->currentSpineIndex == original.spineIndex && !reader->activeFootnotePreview,
