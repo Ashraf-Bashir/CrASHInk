@@ -1,0 +1,618 @@
+diff --git a/lib/I18n/translations/dutch.yaml b/lib/I18n/translations/dutch.yaml
+index e816776..a4a0aa9 100644
+--- a/lib/I18n/translations/dutch.yaml
++++ b/lib/I18n/translations/dutch.yaml
+@@ -777,6 +777,7 @@ STR_THEME_DASHBOARD: "Dashboard"
+ STR_THEME_MINIMAL_STATS: "Minimale statistieken"
+ STR_SEARCH: "Zoeken"
+ STR_SAVE_CLIPPING: "Uittreksel maken"
++STR_UNDO_HIGHLIGHT: "Markering ongedaan maken"
+ STR_VIEW_CLIPPINGS: "Bekijk fragmenten"
+ STR_BOOKMARKS_AND_CLIPPINGS: "Bladwijzers en uittreksels"
+ STR_NO_CLIPPINGS: "Nog geen uittreksels"
+diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
+index 1c103ae..15518d5 100644
+--- a/lib/I18n/translations/english.yaml
++++ b/lib/I18n/translations/english.yaml
+@@ -628,6 +628,7 @@ STR_GO_TO_STABLE_PAGE: "Go to Stable Page"
+ STR_SYNC_BOOK: "Sync Book"
+ STR_DELETE_CACHE: "Delete Book Cache"
+ STR_SAVE_CLIPPING: "Create Clipping"
++STR_UNDO_HIGHLIGHT: "Undo highlight"
+ STR_VIEW_CLIPPINGS: "View Clippings"
+ STR_CLIPPINGS: "Clippings"
+ STR_SEND_TO_WORKFLOWY: "Send to Workflowy"
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 72be500..0c70bee 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -17,7 +17,6 @@
+ #if FREEINK_DEVICE_X4PRO
+ #include <Epub/FootnoteText.h>
+ 
+-#include "HighlightUndoIcon.h"
+ #endif
+ #include <Epub/Page.h>
+ #include <Epub/PageCountEstimator.h>
+@@ -3279,6 +3278,10 @@ void EpubReaderActivity::openReaderMenu() {
+   });
+   menuActivity->setChapterTitle(std::move(chapterTitle));
+   menuActivity->setBrowseAheadAvailability(!previewActive, isBrowsingAhead(), epub->getTocItemsCount() > 0);
++#if FREEINK_DEVICE_X4PRO
++  menuActivity->setHighlightUndoAvailable(!previewActive &&
++      (deleteHighlightTicket || (!highlightWrite::busy() && CLIPPINGS.hasHighlightUndo())));
++#endif
+ #if CROSSINK_SCALABLE_FONTS
+   menuActivity->setPublisherBodyFontProbe(
+       [](void* context) -> uint32_t {
+@@ -4126,13 +4129,6 @@ void EpubReaderActivity::loop() {
+   }
+ 
+ #if CROSSINK_APP_CAP_TOUCH
+-#if FREEINK_DEVICE_X4PRO
+-  if (!atEndOfBook && undoChipUntil) {
+-    if (screenTouchDown) undoChipTouchDown = highlightUndoChipContains(touchDownX, touchDownY);
+-    if (touch.tapped && handleHighlightUndoChip(touch.x, touch.y)) return;
+-    if (screenTouchReleased) undoChipTouchDown = false;
+-  }
+-#endif
+   if (!atEndOfBook && touch.tapped && handleTouchFootnoteLink(touch.x, touch.y)) {
+     return;
+   }
+@@ -5646,22 +5642,20 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+       });
+       break;
+     }
++    case EpubReaderMenuAction::UNDO_HIGHLIGHT:
++#if FREEINK_DEVICE_X4PRO
++      // Only an explicit menu action may undo an in-flight Delete.
++      if (deleteHighlightTicket) undoAfterDelete = true;
++      else startHighlightUndo();
++#endif
++      break;
+     case EpubReaderMenuAction::VIEW_CLIPPINGS: {
+ #if FREEINK_DEVICE_X4PRO
+       if (highlightWrite::pendingPreparation()) break;
+ #endif
+       pauseReadingPaceTimer("clipping_list");
+-      const auto originalClippingsRevision = CLIPPINGS.contentRevision();
+       startActivityForResult(std::make_unique<EpubReaderClippingListActivity>(renderer, mappedInput, epub.get()),
+-                             [this, returnToReaderMenu, originalClippingsRevision](const ActivityResult& result) {
+-#if FREEINK_DEVICE_X4PRO
+-                               if (originalClippingsRevision != CLIPPINGS.contentRevision() && CLIPPINGS.hasHighlightUndo()) {
+-                                 RenderLock lock(*this);
+-                                 armHighlightUndoChip(renderer.getScreenWidth() / 2, 46);
+-                               }
+-#else
+-                               (void)originalClippingsRevision;
+-#endif
++                             [this, returnToReaderMenu](const ActivityResult& result) {
+                                if (!result.isCancelled) {
+                                  const auto& clipping = std::get<ClippingJumpResult>(result.data);
+                                  handleClippingJump(clipping);
+@@ -6405,49 +6399,6 @@ bool EpubReaderActivity::sameClippingViewport(const ClippingTouchPage& first,
+   return first.spine == second.spine && first.page == second.page && first.layout == second.layout;
+ }
+ 
+-void EpubReaderActivity::armHighlightUndoChip(int x, int y) {
+-  undoChipPage = clippingTouchPage();
+-  constexpr int size = 44;  // A full-size touch target without a text banner.
+-  const int w = renderer.getScreenWidth(), h = renderer.getScreenHeight();
+-  undoHighlightChip = Rect{static_cast<int16_t>(std::clamp(x - size / 2, 6, std::max(6, w - size - 6))),
+-                           static_cast<int16_t>(std::clamp(y - size / 2, 6, std::max(6, h - size - 6))),
+-                           size, size};
+-  undoChipTouchDown = false;
+-  undoChipUntil = millis() + 7000;
+-}
+-
+-void EpubReaderActivity::drawHighlightUndoChip() {
+-  if (!undoChipUntil || !sameClippingViewport(undoChipPage, clippingTouchPage())) return;
+-  const auto& box = undoHighlightChip;
+-  renderer.fillRoundedRect(box.x, box.y, box.width, box.height, 8, Color::White);
+-  renderer.drawRoundedRect(box.x, box.y, box.width, box.height, 1, 8, true);
+-  HighlightUndoIcon::draw(renderer, box.x + (box.width - HighlightUndoIcon::Size) / 2,
+-                          box.y + (box.height - HighlightUndoIcon::Size) / 2);
+-  renderer.preserveImagePolarity(box.x, box.y, box.width, box.height);
+-}
+-
+-bool EpubReaderActivity::highlightUndoChipContains(int x, int y) const {
+-  const auto& b = undoHighlightChip;
+-  return sameClippingViewport(undoChipPage, clippingTouchPage()) &&
+-         x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height;
+-}
+-
+-bool EpubReaderActivity::handleHighlightUndoChip(int x, int y) {
+-  if (!undoChipUntil) return false;
+-  RenderLock lock(*this);
+-  const bool hit = highlightUndoChipContains(x, y);
+-  const bool freshPress = std::exchange(undoChipTouchDown, false);
+-  // Delete's release may still be visible across the activity hand-off. The
+-  // new icon is under that same tap, but only a separate press may activate it.
+-  if (hit && !freshPress) return true;
+-  undoChipUntil = 0;
+-  if (hit && deleteHighlightTicket) undoAfterDelete = true;
+-  lock.unlock();
+-  if (hit && !deleteHighlightTicket) startHighlightUndo();
+-  else requestUpdate();
+-  return hit;
+-}
+-
+ void EpubReaderActivity::startHighlightUndo() {
+   RenderLock lock(*this);
+   if (undoHighlightTicket || highlightWrite::busy() || !CLIPPINGS.hasHighlightUndo()) return;
+@@ -6468,7 +6419,6 @@ void EpubReaderActivity::startHighlightUndo() {
+   undo.kind = highlightWrite::Request::Kind::Undo;
+   undoHighlightTicket = highlightWrite::submit(std::move(undo));
+   if (undoHighlightTicket) {
+-    undoChipUntil = 0;
+     if (!pendingUndoPaint && color)
+       pendingHighlightColor = PendingHighlightColor{undoHighlightTicket, current.revision, color->first, color->second};
+     requestUpdate();
+@@ -6505,27 +6455,35 @@ void EpubReaderActivity::pollHighlightWrite() {
+       bool requestUndo = false;
+       {
+         RenderLock lock(*this);
+-        deleteHighlightTicket = 0;
+-        pendingDeleteHighlightIndex = SIZE_MAX;
++        const auto ticket = std::exchange(deleteHighlightTicket, 0);
++        const auto index = std::exchange(pendingDeleteHighlightIndex, SIZE_MAX);
++        requestUndo = std::exchange(undoAfterDelete, false);
+         if (result->status != ClippingStore::AddResult::Added) {
+-          undoChipUntil = 0;
++          requestUndo = false;
+           showHighlightError(tr(STR_CLIPPING_FAILED));
+         } else {
+-          requestUndo = std::exchange(undoAfterDelete, false);
+-          if (!requestUndo) {
+-            if (undoChipUntil && !CLIPPINGS.hasHighlightUndo()) undoChipUntil = 0;
+-            requestUpdate();
++          const auto current = clippingTouchPage();
++          auto before = current;
++          before.revision = pendingDeleteRevision;
++          if (current.revision == pendingDeleteRevision + 1 &&
++              paintedClippingTouchPage == before && paintedDeleteHighlightTicket == ticket) {
++            // The restored reader already painted the page without this
++            // highlight. The commit only shifts the surviving store indexes.
++            const auto shift = [index](size_t& item) { if (item > index && item < pendingClippingTouchIndex) --item; };
++            for (size_t i = 0; i < currentPageClippingTouchTargetCount; ++i)
++              shift(currentPageClippingTouchTargets[i].clippingIndex);
++            paintedClippingTouchPage = current;
++            if (lastHighlightPaint && lastHighlightPaint->page == before) {
++              for (size_t i = 0; i < lastHighlightPaint->entry.count; ++i)
++                shift(lastHighlightPaint->entry.clippingIndices[i]);
++              lastHighlightPaint->page = current;
++            }
+           }
+         }
+-        undoAfterDelete = false;
+       }
+       if (requestUndo) startHighlightUndo();
+     }
+   }
+-  if (undoChipUntil && static_cast<int32_t>(millis() - undoChipUntil) >= 0) {
+-    RenderLock lock(*this, RenderLock::Mode::Try);
+-    if (lock.ownsLock()) { undoChipUntil = 0; requestUpdate(); }
+-  }
+   if (writeHighlightNotice && static_cast<int32_t>(millis() - writeHighlightNoticeDeadline) >= 0) {
+     RenderLock lock(*this, RenderLock::Mode::Try);
+     if (lock.ownsLock()) {
+@@ -7853,6 +7811,9 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn, const char* source) {
+ 
+ // TODO: Failure handling
+ void EpubReaderActivity::render(RenderLock&& lock) {
++#if defined(SIMULATOR) && FREEINK_DEVICE_X4PRO
++  ++simulatorReaderRenders;
++#endif
+ #if FREEINK_DEVICE_X4PRO
+   // Popovers do not reflow the chapter, save progress, or trigger completion.
+   if (footnotePopup && renderFootnotePopup()) return;
+@@ -7862,6 +7823,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+   paintedClippingTouchPage = {};
+ #if FREEINK_DEVICE_X4PRO
+   paintedHighlightColorTicket = 0;
++  paintedDeleteHighlightTicket = 0;
+ #endif
+ #endif
+ #if CROSSINK_SCALABLE_FONTS
+@@ -9852,9 +9814,6 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
+     } else if (pendingRenderModeToast) {
+       drawModeFeedback(labelForRenderModeToast(normalizeRenderMode(renderModeToastMode)));
+     }
+-#if FREEINK_DEVICE_X4PRO
+-    if (renderer.getRenderMode() == GfxRenderer::BW) drawHighlightUndoChip();
+-#endif
+   };
+   drawPageFeedback(false);
+   if (updatePanel && !pageHasImages && denseClippingCleanupPending) {
+@@ -10407,7 +10366,7 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex,
+   }
+ #endif
+   pauseReadingPaceTimer("highlight_handles");
+-  startActivityForResult(std::move(editor), [this, provisionalTarget](const ActivityResult& result) {
++  startActivityForResult(std::move(editor), [this](const ActivityResult& result) {
+     if (const auto* action = std::get_if<HighlightPageAction>(&result.data)) {
+ #if FREEINK_DEVICE_X4PRO
+       if (action->operation == HighlightPageAction::Operation::Undo) {
+@@ -10427,8 +10386,11 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex,
+           return;
+         }
+         pendingDeleteHighlightIndex = action->clippingIndex;
+-        armHighlightUndoChip(action->x, action->y);
+-        requestUpdate();
++        pendingDeleteRevision = CLIPPINGS.contentRevision();
++        const auto current = clippingTouchPage();
++        if (lastHighlightPaint && lastHighlightPaint->page == current)
++          previousHighlightPaint = lastHighlightPaint;
++        // The activity pop already requests the one reader redraw needed.
+         return;
+       }
+       if (action->recolor) {
+@@ -10465,12 +10427,6 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex,
+           if (section && section->pageCount > 0)
+             section->currentPage = std::clamp(section->currentPage + action->pageOffset, 0, section->pageCount - 1);
+           pagesUntilFullRefresh = 1;
+-#if FREEINK_DEVICE_X4PRO
+-          // The edit may have removed the painted slice or absorbed it into a
+-          // quote on another page. Retain a local Undo affordance either way.
+-          if (provisionalTarget && CLIPPINGS.hasHighlightUndo())
+-            armHighlightUndoChip(provisionalTarget->x + provisionalTarget->width / 2, provisionalTarget->y - 22);
+-#endif
+         }
+         resumeReadingPaceTimer("highlight_handles_return");
+         requestUpdate();
+@@ -10727,6 +10683,12 @@ void EpubReaderActivity::collectClippingPageMatches(const Page& page, ClippingPa
+ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int fontId, const int orientedMarginTop,
+                                                 const int orientedMarginLeft, HeapByteBuffer* grayProtection) {
+   if (!section || renderer.getRenderMode() != GfxRenderer::BW) return false;
++#if CROSSINK_APP_CAP_TOUCH
++  currentPageClippingTouchTargets.fill({});
++  currentPageClippingTouchTargetCount = 0;
++  paintedClippingTouchPage = clippingTouchPage();
++#endif
++
+ #if FREEINK_DEVICE_X4PRO
+   const auto* pending = writeHighlightPreview && writeHighlightPage.revision == CLIPPINGS.contentRevision() &&
+                                 writeHighlightPage.layout == section->layoutSignature() &&
+@@ -10743,9 +10705,9 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+       previousHighlightPaint = lastHighlightPaint;
+   }
+   const auto* undoPreview = pendingUndoPaint && undoHighlightTicket && previousHighlightPaint &&
+-                            sameClippingViewport(previousHighlightPaint->page, viewport) ? &*previousHighlightPaint :
+-                           deleteHighlightTicket && undoAfterDelete && lastHighlightPaint &&
+-                            sameClippingViewport(lastHighlightPaint->page, viewport) ? &*lastHighlightPaint : nullptr;
++                            sameClippingViewport(previousHighlightPaint->page, viewport) ? &*previousHighlightPaint : nullptr;
++  const bool previewDelete = deleteHighlightTicket && viewport.revision == pendingDeleteRevision;
++  if (previewDelete) paintedDeleteHighlightTicket = deleteHighlightTicket;
+   if (!CLIPPINGS.hasClippings() && !pending && !undoPreview) {
+     lastHighlightPaint = UndoHighlightPaint{viewport, {}, {}};
+     lastHighlightPaint->entry.page = viewport.page;
+@@ -10756,12 +10718,6 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+   if (!CLIPPINGS.hasClippings() && !pending) return false;
+ #endif
+ 
+-#if CROSSINK_APP_CAP_TOUCH
+-  currentPageClippingTouchTargets.fill({});
+-  currentPageClippingTouchTargetCount = 0;
+-  paintedClippingTouchPage = clippingTouchPage();
+-#endif
+-
+   clippingPreparePage.reset();
+   clippingPreparePageNumber = -1;
+   ClippingPageMatchCache::Entry fallback;
+@@ -10777,7 +10733,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+   }
+   if (!prepared->ready) collectClippingPageMatches(page, *prepared, false);
+ #if FREEINK_DEVICE_X4PRO
+-  if (deleteHighlightTicket && !undoAfterDelete) {
++  if (previewDelete && !undoPreview) {
+     fallback = *prepared;
+     for (size_t i = 0; i < fallback.count; ++i) {
+       if (fallback.clippingIndices[i] != pendingDeleteHighlightIndex) continue;
+@@ -10836,7 +10792,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+     undoPreviewPaintedTicket = undoHighlightTicket;
+     LOG_DBG("CLIP", "Undo painted from prior viewport before reindexing");
+   }
+-  if (!pending && !undoHighlightTicket && !deleteHighlightTicket)
++  if (!pending && !undoHighlightTicket)
+     lastHighlightPaint = UndoHighlightPaint{viewport, *prepared, colors};
+ #endif
+   if (matchCount == 0) return false;
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index 5d07e27..961ba3b 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -418,6 +418,11 @@ class EpubReaderActivity final : public Activity {
+   uint32_t undoHighlightTicket = 0;  // RenderLock
+   uint32_t deleteHighlightTicket = 0;  // RenderLock
+   size_t pendingDeleteHighlightIndex = SIZE_MAX;
++  uint32_t pendingDeleteRevision = 0;
++  uint32_t paintedDeleteHighlightTicket = 0;  // RenderLock
++#ifdef SIMULATOR
++  uint32_t simulatorReaderRenders = 0;
++#endif
+   bool undoAfterDelete = false;
+   struct UndoHighlightPaint {
+     ClippingTouchPage page;
+@@ -427,16 +432,8 @@ class EpubReaderActivity final : public Activity {
+   std::optional<UndoHighlightPaint> lastHighlightPaint, previousHighlightPaint;
+   bool pendingUndoPaint = false;
+   uint32_t undoPreviewPaintedTicket = 0;
+-  ClippingTouchPage undoChipPage;
+-  Rect undoHighlightChip{};
+-  uint32_t undoChipUntil = 0;
+-  bool undoChipTouchDown = false;  // Main-loop ownership; a new contact must begin inside the chip.
+   bool sameClippingViewport(const ClippingTouchPage& first, const ClippingTouchPage& second) const;
+-  void armHighlightUndoChip(int x, int y);
+-  bool highlightUndoChipContains(int x, int y) const;
+-  bool handleHighlightUndoChip(int x, int y);
+   void startHighlightUndo();
+-  void drawHighlightUndoChip();
+   std::optional<Clipping> writeHighlightPreview;  // RenderLock, never a saved index
+   static constexpr size_t pendingClippingTouchIndex = SIZE_MAX - 1;
+   ClippingTouchPage writeHighlightPage{};
+diff --git a/src/activities/reader/EpubReaderDrawerActivity.cpp b/src/activities/reader/EpubReaderDrawerActivity.cpp
+index 5714aeb..560bed2 100644
+--- a/src/activities/reader/EpubReaderDrawerActivity.cpp
++++ b/src/activities/reader/EpubReaderDrawerActivity.cpp
+@@ -531,11 +531,11 @@ void EpubReaderDrawerActivity::onEnter() {
+        !mappedInput.hasTouchHardware(), globalStatsEnabled, bookStatsEnabled, canBrowseAhead,
+        browsingAhead, hasBookMap,
+ #if FREEINK_DEVICE_X4PRO
+-       true
++       true,
+ #else
+-       false
++       false,
+ #endif
+-      });
++       canUndoHighlight});
+   for (size_t tab = 0; tab < rootRows.size(); ++tab) {
+     rootRows[tab].reserve(catalog[tab].count);
+     rootRows[tab].assign(catalog[tab].items.begin(), catalog[tab].items.begin() + catalog[tab].count);
+@@ -2056,6 +2056,9 @@ void EpubReaderDrawerActivity::activateRow(const RowId row) {
+     case RowId::SaveClipping:
+       action = EpubReaderMenuAction::SAVE_CLIPPING;
+       break;
++    case RowId::UndoHighlight:
++      action = EpubReaderMenuAction::UNDO_HIGHLIGHT;
++      break;
+     case RowId::ViewClippings:
+       action = EpubReaderMenuAction::VIEW_CLIPPINGS;
+       break;
+@@ -3402,6 +3405,8 @@ const char* EpubReaderDrawerActivity::rowLabel(const RowId row) const {
+       return "Wikipedia";
+     case RowId::SaveClipping:
+       return tr(STR_SAVE_CLIPPING);
++    case RowId::UndoHighlight:
++      return tr(STR_UNDO_HIGHLIGHT);
+     case RowId::ViewClippings:
+       return tr(STR_VIEW_CLIPPINGS);
+     case RowId::ReadestSync:
+@@ -3636,6 +3641,7 @@ bool EpubReaderDrawerActivity::rowShowsNavigationCaret(const RowId row) const {
+     case RowId::BrowseResumeHere:
+     case RowId::WikipediaLookup:
+     case RowId::SaveClipping:
++    case RowId::UndoHighlight:
+     case RowId::ReadestSync:
+     case RowId::ResetReadingPace:
+     case RowId::ResetBookState:
+diff --git a/src/activities/reader/EpubReaderDrawerActivity.h b/src/activities/reader/EpubReaderDrawerActivity.h
+index 4579bbf..d602612 100644
+--- a/src/activities/reader/EpubReaderDrawerActivity.h
++++ b/src/activities/reader/EpubReaderDrawerActivity.h
+@@ -63,6 +63,7 @@ class EpubReaderDrawerActivity final : public Activity {
+ 
+   // Button menu only: shown under the book title. Set before the activity starts.
+   void setChapterTitle(std::string title) { chapterTitle = std::move(title); }
++  void setHighlightUndoAvailable(bool available) { canUndoHighlight = available; }
+   void setBrowseAheadAvailability(bool allowed, bool active, bool chaptersAvailable) {
+     canBrowseAhead = allowed;
+     browsingAhead = active;
+@@ -172,6 +173,7 @@ class EpubReaderDrawerActivity final : public Activity {
+   bool hasDictionary = false;
+   bool hasBookmarks = false;
+   bool hasClippings = false;
++  bool canUndoHighlight = false;
+   bool globalStatsEnabled = true;
+   bool bookStatsEnabled = true;
+   bool isCurrentPageBookmarked = false;
+diff --git a/src/activities/reader/EpubReaderMenuModel.h b/src/activities/reader/EpubReaderMenuModel.h
+index 33e974d..70db96b 100644
+--- a/src/activities/reader/EpubReaderMenuModel.h
++++ b/src/activities/reader/EpubReaderMenuModel.h
+@@ -43,6 +43,7 @@ enum class EpubReaderMenuAction : uint8_t {
+   BOOK_MAP,
+   READING_PRESETS,
+   WIKIPEDIA_LOOKUP,
++  UNDO_HIGHLIGHT,
+ };
+ 
+ enum class ReaderDrawerTab : uint8_t { Font = 0, Layout = 1, More = 2, Location = 3, Settings = 4, Count };
+@@ -180,6 +181,7 @@ enum class ReaderDrawerCatalogItem : uint8_t {
+   BookMap,
+   ReadingPresets,
+   WikipediaLookup,
++  UndoHighlight,
+ };
+ 
+ struct ReaderDrawerAvailability {
+@@ -196,6 +198,7 @@ struct ReaderDrawerAvailability {
+   bool browsingAhead = false;
+   bool hasBookMap = false;
+   bool unifiedChapterIndex = false;
++  bool canUndoHighlight = false;
+ };
+ 
+ struct ReaderDrawerTabCatalog {
+@@ -268,6 +271,7 @@ constexpr ReaderDrawerCatalog makeReaderDrawerCatalog(const ReaderDrawerAvailabi
+   }
+   location.add(ReaderDrawerCatalogItem::SaveClipping);
+   if (available.hasClippings) location.add(ReaderDrawerCatalogItem::ViewClippings);
++  if (available.canUndoHighlight) location.add(ReaderDrawerCatalogItem::UndoHighlight);
+   location.add(ReaderDrawerCatalogItem::ReadestSync);
+   if (available.buttonDevice) {
+     location.add(ReaderDrawerCatalogItem::SyncProgress);
+diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
+index 2f4432d..4ac2fe1 100644
+--- a/src/activities/reader/OnPageHighlightActivity.cpp
++++ b/src/activities/reader/OnPageHighlightActivity.cpp
+@@ -659,11 +659,9 @@ void OnPageHighlightActivity::applyToolbarAction(const HighlightToolbar::Action
+       RenderLock lock(*this);
+ #if FREEINK_DEVICE_X4PRO
+       if (CLIPPINGS.clippingAt(index)) {
+-        const auto button = toolbar.button(toolbar.find(HighlightToolbar::Action::Delete).value_or(0));
++        mappedInput.suppressCurrentTouchContact();
+         HighlightPageAction response;
+         response.clippingIndex = static_cast<uint16_t>(index);
+-        response.x = button.x + button.width / 2;
+-        response.y = button.y + button.height / 2;
+         response.operation = HighlightPageAction::Operation::Delete;
+         setResult(response);
+         finish();
+diff --git a/src/simulator/ClippingSelectionSmokeTest.cpp b/src/simulator/ClippingSelectionSmokeTest.cpp
+index 0789cda..25af842 100644
+--- a/src/simulator/ClippingSelectionSmokeTest.cpp
++++ b/src/simulator/ClippingSelectionSmokeTest.cpp
+@@ -555,6 +555,8 @@ bool ClippingSelectionSmokeTest::tick() {
+     static size_t otherIndex = SIZE_MAX;
+     static uint32_t colorTicket = 0;
+     static unsigned long tooltipTapped = 0, undoTapped = 0;
++    static uint32_t rendersAtDelete = 0;
++    static EpubReaderActivity* deleteReader = nullptr;
+     static bool optimisticPreviewSeen = false, retriedFailedUndo = false;
+     using ToolbarAction = HighlightToolbar::Action;
+     const auto selectToolbar = [&](OnPageHighlightActivity& popup, const ToolbarAction action) {
+@@ -818,6 +820,7 @@ bool ClippingSelectionSmokeTest::tick() {
+           require(millis() - at < 3500, "Highlight page not ready for popup tap");
+           return false;
+         }
++        deleteReader = reader;
+         // Exercise the real painted highlight hit target, not a menu action.
+         if (!reader->handleTouchClippingTap(true, hitX, hitY)) {
+           require(millis() - at < 3500, "Undo highlight could not be tapped");
+@@ -834,8 +837,11 @@ bool ClippingSelectionSmokeTest::tick() {
+           return false;
+         }
+         LOG_INF("SMOKE", "Tap to highlight tooltip: %lu ms", millis() - tooltipTapped);
+-        if (undoPhase >= 4)
++        if (undoPhase >= 4) {
++          require(deleteReader, "Missing reader under the highlight tooltip");
++          rendersAtDelete = deleteReader->simulatorReaderRenders;
+           setenv("CROSSINK_SIM_SLOW_HIGHLIGHT_WRITE_MS", undoPhase == 5 ? "3200" : "500", 1);
++        }
+         selectToolbar(*popup, undoPhase >= 4 ? ToolbarAction::Delete : ToolbarAction::Undo);
+         step = 24;
+         break;
+@@ -848,61 +854,44 @@ bool ClippingSelectionSmokeTest::tick() {
+         step = undoPhase >= 4 ? 26 : 21;
+         break;
+       case 26: {
+-        if (!reader || !reader->undoChipUntil) {
+-          require(millis() - at < 3000, "Delete did not start or did not show its Undo icon");
++        mappedInputManager.simulatorClearInputFrame();
++        if (!reader || RenderLock::peek() || !reader->deleteHighlightTicket ||
++            reader->paintedDeleteHighlightTicket != reader->deleteHighlightTicket) {
++          require(millis() - at < 3000, "Delete preview did not paint before the storage write");
+           return false;
+         }
+-        // Recreate the Delete release after the activity hand-off. Do not
+-        // dispatch a second press to the reader; an orphaned release would
+-        // previously hit the new Undo chip and queue restoration.
+-        mappedInputManager.simulatorClearInputFrame();
+-        mappedInputManager.simulatorInjectTouchDown(buttonX, buttonY);
+-        mappedInputManager.simulatorClearInputFrame();
+-        mappedInputManager.simulatorInjectTouchRelease(buttonX, buttonY);
+-        int releaseX = 0, releaseY = 0;
+-        require(mappedInputManager.wasScreenTapped(releaseX, releaseY) && releaseX == buttonX && releaseY == buttonY,
+-                "The old Delete release was not available to replay");
+-        reader->loop();
+-        require(!reader->undoAfterDelete && reader->undoChipUntil,
+-                "One Delete tap accidentally undid the delete");
+-        mappedInputManager.simulatorClearInputFrame();
+-        step = undoPhase == 5 ? 30 : 25;
++        require(reader->simulatorReaderRenders == rendersAtDelete + 1 &&
++                    !reader->undoAfterDelete && !reader->undoHighlightTicket,
++                "Delete triggered more than one reader redraw or queued an Undo");
++        require(!reader->handleTouchClippingTap(true, hitX, hitY),
++                "The deleted highlight is still tappable after the first redraw");
++        if (undoPhase == 5) { step = 30; break; }
++        // Open the regular bottom Location drawer during the write. It must
++        // offer Undo even after deleting the only visible highlight.
++        reader->touchReaderDrawerState.tab = ReaderDrawerTab::Location;
++        reader->openReaderMenu();
++        step = 25;
+         break;
+       }
+       case 25: {
+-        mappedInputManager.simulatorClearInputFrame();
+-        if (!reader || RenderLock::peek() || !reader->undoChipUntil) {
+-          require(millis() - at < 3000, "Deleting the only visible highlight left no Undo icon");
++        auto* drawer = dynamic_cast<EpubReaderDrawerActivity*>(active);
++        if (!drawer || RenderLock::peek()) {
++          require(millis() - at < 3000, "Bottom Location drawer did not open after Delete");
+           return false;
+         }
+-        const auto box = reader->undoHighlightChip;
+-        require(box.width == 44 && box.height == 44, "Delete Undo appeared as a banner instead of an icon");
+-        const int centerX = box.x + box.width / 2;
+-        const int centerY = box.y + box.height / 2;
+-        // The back arrow's tip and shaft should both be visible inside a white button.
+-        if (!renderer.isPixelBlack(centerX - 7, centerY - 3) ||
+-            !renderer.isPixelBlack(centerX + 3, centerY - 3) ||
+-            renderer.isPixelBlack(centerX - 12, centerY - 11)) {
+-          require(millis() - at < 3000, "The Undo arrow was not painted");
+-          return false;
+-        }
+-        capture("clip-delete-undo-icon");
+-        buttonX = centerX;
+-        buttonY = centerY;
+-        mappedInputManager.simulatorInjectTouchDown(buttonX, buttonY);
+-        step = 28;
+-        break;
+-      }
+-      case 28:
+-        mappedInputManager.simulatorClearInputFrame();
+-        mappedInputManager.simulatorInjectTouchRelease(buttonX, buttonY);
++        const auto& location = drawer->rootRows[static_cast<size_t>(ReaderDrawerTab::Location)];
++        require(drawer->state.tab == ReaderDrawerTab::Location &&
++                    std::find(location.begin(), location.end(), ReaderDrawerCatalogItem::UndoHighlight) != location.end(),
++                "Bottom Location drawer does not offer Undo");
++        drawer->activateRow(ReaderDrawerCatalogItem::UndoHighlight);
+         undoTapped = millis();
+         step = 29;
+         break;
++      }
+       case 29:
+-        mappedInputManager.simulatorClearInputFrame();
+-        if (!reader || RenderLock::peek() || reader->undoChipUntil) {
+-          require(millis() - at < 3600, "Delete Undo icon did not accept a touch");
++        if (!reader || RenderLock::peek() ||
++            (!reader->undoAfterDelete && !reader->undoHighlightTicket && !highlightWrite::busy())) {
++          require(millis() - at < 3600, "Bottom drawer Undo did not queue restoration");
+           return false;
+         }
+         unsetenv("CROSSINK_SIM_SLOW_HIGHLIGHT_WRITE_MS");
+@@ -1011,11 +1000,13 @@ bool ClippingSelectionSmokeTest::tick() {
+       case 30: {
+         mappedInputManager.simulatorClearInputFrame();
+         if (!reader || RenderLock::peek() || highlightWrite::busy() || reader->deleteHighlightTicket ||
+-            millis() - at < 3200 || reader->paintedClippingTouchPage != reader->clippingTouchPage()) {
++            millis() - at < 7600 || reader->paintedClippingTouchPage != reader->clippingTouchPage()) {
+           require(millis() - at < 12000, "Single-tap Delete did not settle after slow storage");
+           return false;
+         }
+         unsetenv("CROSSINK_SIM_SLOW_HIGHLIGHT_WRITE_MS");
++        require(reader->simulatorReaderRenders == rendersAtDelete + 1,
++                "Delete refreshed again while committing or after the old Undo timeout");
+         require(!reader->undoHighlightTicket && !reader->writeHighlightNotice &&
+                     CLIPPINGS.clippingCount() == seedCount + 1 &&
+                     !reader->handleTouchClippingTap(true, hitX, hitY),
+@@ -1032,7 +1023,7 @@ bool ClippingSelectionSmokeTest::tick() {
+           }
+         }
+         require(survivingNeighbor, "Delete modified another highlight or its note");
+-        LOG_INF("SMOKE", "Single Delete stayed deleted after a 3.2 s write and reload; only a fresh Undo touch restores");
++        LOG_INF("SMOKE", "Delete used one reader redraw through the 3.2 s write and old 7 s timeout; bottom Undo passed");
+         return true;
+       }
+       case 22: {
