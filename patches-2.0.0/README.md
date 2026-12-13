@@ -3,7 +3,7 @@
 Pinned upstream: `2cdd6117568c8877c3180d5fac8d5b20e55d1ac7` (`v2.0.0`).
 Pinned SDK: `f7fa9b6871192ea27d8aa37a03beaa749462c3ab`.
 
-Apply all 25 firmware patches in filename order, then the three patches inside
+Apply all 27 firmware patches in filename order, then the three patches inside
 the FreeInk SDK checkout. Never mix these with `patches-1.6.1`. See the
 [domain map](../docs/development/crashink-patch-domains.md).
 
@@ -29,11 +29,12 @@ These controls are available while reading an EPUB.
   deletion leaves nothing to tap, use the temporary **Undo** button on the
   page. Undo restores the latest eligible change, including the original
   highlights after a merge. It does not recall Workflowy exports.
-- **Book Index:** Tap **⋯ > Book Index**. Expand a chapter with its chevron, or
-  tap its title to preview that section without moving the saved spot.
-  **Read here** and **Skipped** show tracked activity; untracked reading is
-  left unmarked. In preview, **Back to reading spot** cancels the detour and
-  **Resume here** saves the visible page.
+- **Book Index:** Tap **⋯ > Book Index**. Expand a real subchapter with
+  its parent’s chevron, or tap a title to preview it. Repeated flat chapter
+  number/title pairs share one row that opens the real chapter. Turn pages
+  normally while previewing. Use the floating **Back to reading spot** or
+  **Resume here** controls to choose where to continue. The Index’s back arrow
+  returns to the preview without saving a new position.
 - **Footnotes:** Tap a footnote marker to read supported text notes in a popup.
   Tap outside or press Back to close it. Untagged publisher notes are supported
   when the note’s numbered link points back to the exact superscript marker.
@@ -90,6 +91,10 @@ These controls are available while reading an EPUB.
 - Library refresh keeps the current index, filters, and cached covers when
   file metadata is unchanged. Actual changes reconcile added, removed, and
   replaced books, reusing unchanged metadata. Visible new covers take priority.
+- EPUBs without a declared cover can use a large standalone image from the
+  first few spine items. In Library, long-press a book and choose **Choose
+  cover** to preview and select an embedded image or restore the automatic
+  cover. The override is stored per book without modifying the EPUB.
 - Library Sync Book uses the shared sync flow and restores the chosen sort,
   search and viewport, waiting for incremental filtering to reach that page.
 - Multiword touch selections save on release without a Lookup/Clip prompt.

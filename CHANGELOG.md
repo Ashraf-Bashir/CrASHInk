@@ -2,7 +2,8 @@
 
 ### Added
 
-- **Book Index** combines the chapter list, expandable subchapters, reading activity, and safe page preview. Only **Resume here** saves the previewed position.
+- **Book Index** shows a compact chapter list with expandable real subchapters. Repeated split chapter number/title pairs share one row. Floating preview controls let pages turn normally, and only **Resume here** saves the previewed position.
+- Library can recover a missing EPUB cover from a large standalone image near the start. Long-press an EPUB and choose **Choose cover** to use an embedded image or restore automatic selection without editing the book.
 - **Profiles** saves named page and frontlight setups. The built-in **Global defaults** entry clears the open book’s font and layout overrides.
 - Retrieve short Wikipedia extracts explicitly over Wi-Fi. Previously retrieved results are available offline from the bounded SD cache.
 - Home is an app launcher with large Library, File Transfer, Files, Settings, Calendar, and Workflowy icons. Settings uses a gear, and returns to the launcher use a Home icon; contextual returns retain a Back arrow.
