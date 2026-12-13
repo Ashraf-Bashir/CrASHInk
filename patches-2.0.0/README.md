@@ -3,7 +3,7 @@
 Pinned upstream: `2cdd6117568c8877c3180d5fac8d5b20e55d1ac7` (`v2.0.0`).
 Pinned SDK: `f7fa9b6871192ea27d8aa37a03beaa749462c3ab`.
 
-Apply all 18 firmware patches in filename order, then the three patches inside
+Apply all 21 firmware patches in filename order, then the three patches inside
 the FreeInk SDK checkout. Never mix these with `patches-1.6.1`. See the
 [domain map](../docs/development/crashink-patch-domains.md).
 
@@ -16,6 +16,35 @@ to different checkouts.
 The X4 Pro firmware build and selected native regression checks have been
 validated. On-device rendering, touch, Wi-Fi, and sleep still require a device
 check after installation.
+
+The reading-tool rollout adds three ordered patch groups: highlight Undo and
+Browse Ahead; Book Map and footnote overlays; reading presets and Wikipedia.
+All three groups ship in the same X4 Pro firmware image.
+
+## Using the new reading tools
+
+These controls are available while reading an EPUB.
+
+- **Undo highlight:** In the reader menu, open **Location > Undo highlight**. It
+  reverses the latest eligible highlight change in this reading session. Undoing
+  a merge restores the original highlights. It does not recall Workflowy exports.
+- **Browse Ahead:** Open **More > Browse Ahead** and turn pages or select a
+  chapter without changing the saved reading spot. Choose **Back to reading
+  spot** to return, or **Resume here** to make the visible page your saved spot.
+  A preview is not sent to Readest as reading progress.
+- **Book Map:** Open **More > Book Map** to see chapters and the marked reading
+  spot. Choose a chapter to preview it rather than changing your saved spot.
+- **Footnotes:** Tap a footnote marker to read supported text notes in a popup.
+  Tap outside or press Back to close it. Notes that cannot be displayed in the
+  popup still use the existing link navigation.
+- **Reading Presets:** Open **Font > Reading Presets**. Use **Save current as
+  preset** to name the current font, spacing, margins, and frontlight settings.
+  Tap a saved preset to apply it to the open book. Applying the preset also
+  adjusts the device frontlight.
+- **Wikipedia:** Open **More > Wikipedia**, tap a word, and choose **Look Up**.
+  You can edit the term before sending it. The device requests a short text
+  extract only after you confirm. Recently cached results work offline; a new
+  lookup needs Wi-Fi. Each extract includes its source and attribution.
 
 ## Substantive v2 adaptations
 

@@ -2,6 +2,8 @@
 
 ### Added
 
+- X4 Pro EPUB tools: undo the last highlight change, browse without replacing your saved Readest position, open the chapter Book Map, and read footnotes without leaving the page.
+- Save named reading presets and retrieve short Wikipedia extracts explicitly over Wi-Fi. Previously retrieved results are available offline from the bounded SD cache.
 - Home is an app launcher with large Library, File Transfer, Files, Settings, Calendar, and Workflowy icons. Settings uses a gear, and returns to the launcher use a Home icon; contextual returns retain a Back arrow.
 - The shared status bar shows Wi-Fi beside the clock for as long as the radio is enabled, across reader and app screens.
 - Highlight color choices mark the selected shade with a checkmark. Readest maps light to yellow, medium to red, and darkest to blue, including color-only edits and incoming highlights.

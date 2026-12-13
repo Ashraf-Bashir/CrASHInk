@@ -1,0 +1,1536 @@
+diff --git a/include/CrossInkHalFrontlight.h b/include/CrossInkHalFrontlight.h
+index 6a474174278ee516caee9d3fbdac0571072b0712..aaecc6fc1616594f720ad56716e2482a89f4dd57 100644
+--- a/include/CrossInkHalFrontlight.h
++++ b/include/CrossInkHalFrontlight.h
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-#ifdef SIMULATOR
++#if defined(SIMULATOR) && !__has_include(<HalFrontlight.h>)
+ 
+ #include <cstdint>
+ 
+diff --git a/lib/I18n/translations/dutch.yaml b/lib/I18n/translations/dutch.yaml
+index e8167764d1e1b0da2d2cbe6ddc5d6ad35e8614af..f3a96ba677e4407d23ac2ccbc550b90953e1b760 100644
+--- a/lib/I18n/translations/dutch.yaml
++++ b/lib/I18n/translations/dutch.yaml
+@@ -778,6 +778,7 @@ STR_THEME_MINIMAL_STATS: "Minimale statistieken"
+ STR_SEARCH: "Zoeken"
+ STR_SAVE_CLIPPING: "Uittreksel maken"
+ STR_VIEW_CLIPPINGS: "Bekijk fragmenten"
++STR_UNDO_HIGHLIGHT: "Markering ongedaan maken"
+ STR_BOOKMARKS_AND_CLIPPINGS: "Bladwijzers en uittreksels"
+ STR_NO_CLIPPINGS: "Nog geen uittreksels"
+ STR_DELETE_CLIPPINGS: "Fragmenten wissen"
+diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
+index 3ef8d3d106a1e9a12f4c7981746834701bca8679..04bd639cb493c41683f961aef3f1afe773ec6b8a 100644
+--- a/lib/I18n/translations/english.yaml
++++ b/lib/I18n/translations/english.yaml
+@@ -30,6 +30,10 @@ STR_NO_OPEN_BOOK: "No open book"
+ STR_START_READING: "Start reading below"
+ STR_NO_FILES_FOUND: "No files found"
+ STR_SELECT_CHAPTER: "Select Chapter"
++STR_BROWSE_AHEAD: "Browse Ahead"
++STR_BROWSE_RETURN: "Back to reading spot"
++STR_BROWSE_RESUME_HERE: "Resume here"
++STR_BROWSE_SYNC_FROM_READING_SPOT: "Return to your reading spot before Nearby Sync."
+ STR_NO_CHAPTERS: "No chapters"
+ STR_END_OF_BOOK: "End of book"
+ STR_EMPTY_CHAPTER: "Empty chapter"
+@@ -590,6 +594,7 @@ STR_SYNC_BOOK: "Sync Book"
+ STR_DELETE_CACHE: "Delete Book Cache"
+ STR_SAVE_CLIPPING: "Create Clipping"
+ STR_VIEW_CLIPPINGS: "View Clippings"
++STR_UNDO_HIGHLIGHT: "Undo highlight"
+ STR_CLIPPINGS: "Clippings"
+ STR_SEND_TO_WORKFLOWY: "Send to Workflowy"
+ STR_WORKFLOWY_BOTH: "Quote and note"
+diff --git a/src/ClippingStore.cpp b/src/ClippingStore.cpp
+index ffebd2d5319055f6429324d43dce4aa58b6806ff..29c924432ea7ea43327468ad61d0d15ba457f2a4 100644
+--- a/src/ClippingStore.cpp
++++ b/src/ClippingStore.cpp
+@@ -190,6 +190,10 @@ bool ClippingStore::updateClippingText(const size_t index, const std::string& te
+       (color && *color > ClippingColor::Green)) return false;
+   if (loadFailed_ || conflictsWithBackgroundWrite()) return false;
+   const Clipping previous = clippings[index];
++#if FREEINK_DEVICE_X4PRO
++  if (captureHighlightUndo && color && *color != previous.color)
++    proposedUndo = {HighlightUndo::Kind::Color, index, previous.color};
++#endif
+   const bool previousDirty = dirty;
+   Clipping& clipping = clippings[index];
+   if (color) clipping.color = *color;
+@@ -239,6 +243,10 @@ bool ClippingStore::mergeClippingText(size_t& index, const std::string& text, co
+     }
+   }
+   const Clipping previous = clippings[index];
++#if FREEINK_DEVICE_X4PRO
++  if (captureHighlightUndo && color && *color != previous.color)
++    proposedUndo = {HighlightUndo::Kind::Color, index, previous.color};
++#endif
+   const bool previousDirty = dirty;
+   auto& clipping = clippings[index];
+   if (color) clipping.color = *color;
+@@ -289,7 +297,7 @@ bool ClippingStore::conflictsWithBackgroundWrite() const {
+   return backgroundWrite && backgroundWrite != this && backgroundWrite->backgroundDestination == storeFilePath;
+ }
+ 
+-bool ClippingStore::beginBackgroundWrite(ClippingStore& snapshot, bool reserveForInsert) {
++bool ClippingStore::beginBackgroundWrite(ClippingStore& snapshot, bool reserveForInsert, bool allowUndo) {
+   if (backgroundWrite || loadFailed_ || storeFilePath.empty()) return false;
+   auto& records = snapshot.clippings;
+   // Leave the add worker's extra slot up front. Reserving only the current
+@@ -311,10 +319,42 @@ bool ClippingStore::beginBackgroundWrite(ClippingStore& snapshot, bool reserveFo
+   snapshot.prepareOnly = true;
+   snapshot.backgroundDestination = storeFilePath;
+   snapshot.backgroundDestinationVersion = fileVersion;
++#if FREEINK_DEVICE_X4PRO
++  snapshot.captureHighlightUndo = allowUndo;
++  snapshot.highlightUndo = highlightUndo;
++#else
++  (void)allowUndo;
++#endif
+   backgroundWrite = &snapshot;
+   return true;
+ }
+ 
++#if FREEINK_DEVICE_X4PRO
++bool ClippingStore::hasHighlightUndo() const {
++  return !loadFailed_ && highlightUndo.kind != HighlightUndo::Kind::None;
++}
++
++bool ClippingStore::prepareHighlightUndo() {
++  if (!prepareOnly || captureHighlightUndo || !hasHighlightUndo()) return false;
++  switch (highlightUndo.kind) {
++    case HighlightUndo::Kind::Color:
++      return setColor(highlightUndo.index, highlightUndo.color);
++    case HighlightUndo::Kind::FirstAdd:
++      return removeClippingAt(highlightUndo.index);
++    case HighlightUndo::Kind::Files: {
++      const auto core = storeFilePath + ".undo";
++      if (!readFromFile(core, clippings, &fileVersion, true) ||
++          (highlightUndo.notes && noteFilePath.empty())) return false;
++      // The restored source carries its own scoped deletion IDs and metadata.
++      // This writes exactly one prepared transaction, as for any other edit.
++      return writeToFile(nullptr, SIZE_MAX, &core, nullptr, nullptr, nullptr, true);
++    }
++    default:
++      return false;
++  }
++}
++#endif
++
+ bool ClippingStore::startBackgroundBatch() {
+   if (backgroundDestination.empty() || !prepareOnly || !backgroundBatchPath.empty()) return false;
+   backgroundBatchPath = backgroundDestination + ".readest-work";
+@@ -387,6 +427,9 @@ void ClippingStore::discardBackgroundWrite(ClippingStore& snapshot) {
+ bool ClippingStore::loadForBook(const std::string& filePath, const std::string& title, const std::string& author,
+                                 const std::string& bookType) {
+   ++contentRevision_;
++#if FREEINK_DEVICE_X4PRO
++  highlightUndo = {};
++#endif
+   if (bookType != "epub") {
+     LOG_ERR("CLIP", "Unknown clipping book type: %s", bookType.c_str());
+     return false;
+@@ -408,6 +451,13 @@ bool ClippingStore::loadForBook(const std::string& filePath, const std::string&
+   }
+ 
+   storeFilePath = storeFilePathForBook(filePath, bookType);
++#if FREEINK_DEVICE_X4PRO
++  if (this == &instance && !conflictsWithBackgroundWrite()) {
++    // Undo is intentionally session-only, including after interrupted power.
++    Storage.remove((storeFilePath + ".undo").c_str());
++    Storage.remove((storeFilePath + ".undo.notes").c_str());
++  }
++#endif
+   if (!Storage.exists(storeFilePath.c_str()) && !Storage.exists((storeFilePath + ".bak").c_str()) &&
+       !Storage.exists((storeFilePath + ".tmp").c_str()) && !importStockForBook()) {
+     clippings.clear(); loadFailed_ = true; return false;
+@@ -473,6 +523,14 @@ void ClippingStore::persistOccurrenceOrder() {
+ void ClippingStore::unload() {
+   ++contentRevision_;
+   if (dirty) saveToFile();
++#if FREEINK_DEVICE_X4PRO
++  if (this == &instance && highlightUndo.kind == HighlightUndo::Kind::Files &&
++      !conflictsWithBackgroundWrite()) {
++    Storage.remove((storeFilePath + ".undo").c_str());
++    Storage.remove((storeFilePath + ".undo.notes").c_str());
++  }
++  highlightUndo = {};
++#endif
+   clippings.release();
+   bookFilePath.clear();
+   bookTitle.clear();
+@@ -538,6 +596,9 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
+   const auto at = std::upper_bound(clippings.begin(), clippings.end(), clipping, occursBefore);
+   const size_t index = static_cast<size_t>(at - clippings.begin());
+   if (!clippings.insert(at, clipping)) return AddResult::SaveFailed;
++#if FREEINK_DEVICE_X4PRO
++  if (captureHighlightUndo) proposedUndo = {HighlightUndo::Kind::FirstAdd, index};
++#endif
+   // Highlighting forward stays an append. An out-of-order highlight uses the
+   // existing atomic writer to insert the new record in its persisted slot.
+   const bool wasDirty = dirty;
+@@ -658,14 +719,25 @@ bool ClippingStore::readChapterTitle(const size_t index, std::string& out, FsFil
+   return true;
+ }
+ 
+-bool ClippingStore::removeClippingAt(const size_t index) {
++bool ClippingStore::removeClippingAt(const size_t index, const bool allowUndo) {
+   if (loadFailed_ || conflictsWithBackgroundWrite()) return false;
+   ++contentRevision_;
+   if (index >= clippings.size()) return false;
+   Clipping clipping = std::move(clippings[index]);
+   clippings.erase(clippings.begin() + index);
+   dirty = true;
+-  if (!saveToFile()) {
++#if FREEINK_DEVICE_X4PRO
++  const auto wasCapturing = captureHighlightUndo;
++  captureHighlightUndo = allowUndo;
++  proposedUndo = {};
++#else
++  (void)allowUndo;
++#endif
++  const bool saved = saveToFile();
++#if FREEINK_DEVICE_X4PRO
++  captureHighlightUndo = wasCapturing;
++#endif
++  if (!saved) {
+     clippings.insert(clippings.begin() + index, std::move(clipping));
+     dirty = true;
+     return false;
+@@ -769,6 +841,9 @@ bool ClippingStore::setColor(const size_t index, const ClippingColor color) {
+   if (loadFailed_ || conflictsWithBackgroundWrite() || index >= clippings.size() || color > ClippingColor::Green) return false;
+   const auto previous = clippings[index].color;
+   if (previous == color) return true;
++#if FREEINK_DEVICE_X4PRO
++  if (captureHighlightUndo) proposedUndo = {HighlightUndo::Kind::Color, index, previous};
++#endif
+   if (auto fast = writePairedColor(index, color)) {
+     if (!*fast) return false;
+     clippings[index].color = color;
+@@ -815,7 +890,8 @@ bool ClippingStore::readFromFile() {
+   return false;
+ }
+ 
+-bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out, uint8_t* versionOut) const {
++bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out, uint8_t* versionOut,
++                                 bool undoCopy) const {
+   out.clear();
+   noteFilePath.clear();
+   companionAmbiguous = false;
+@@ -959,21 +1035,23 @@ bool ClippingStore::readFromFile(const std::string& path, ClippingRecords& out,
+     if (!out.push_back(clipping)) { f.close(); return false; }
+   }
+ 
+-  if (version == NATIVE_VERSION && !readCompanion(path, f, out)) { f.close(); return false; }
++  if (version == NATIVE_VERSION && !readCompanion(path, f, out, undoCopy)) { f.close(); return false; }
+   f.close();
+   return true;
+ }
+ 
+-bool ClippingStore::readCompanion(const std::string& path, HalFile& core, ClippingRecords& out) const {
++bool ClippingStore::readCompanion(const std::string& path, HalFile& core, ClippingRecords& out,
++                                  bool undoCopy) const {
+   using namespace clippingCompanion;
+   Digest coreHash{};
+   if (core.size() > UINT32_MAX || !digest(core, 0, core.size(), coreHash)) return false;
+   std::string primary = path;
+   if (std::string_view(primary).ends_with(".tmp") || std::string_view(primary).ends_with(".bak")) primary.resize(primary.size() - 4);
+-  std::string metadata = clippingCompanion::path(primary, coreHash);
++  std::string metadata = undoCopy ? primary + ".notes" : clippingCompanion::path(primary, coreHash);
+   if (!Storage.exists(metadata.c_str()) && Storage.exists((metadata + ".bak").c_str()) &&
+       !Storage.rename((metadata + ".bak").c_str(), metadata.c_str())) return false;
+   if (!Storage.exists(metadata.c_str())) {
++    if (undoCopy) return true;  // A formerly stock core may not have had a companion.
+     Digest previous{};
+     if (!readPointer(primary, previous)) {
+       // Stock CrossInk files have no companion. A damaged pointer is not an
+@@ -996,6 +1074,7 @@ bool ClippingStore::readCompanion(const std::string& path, HalFile& core, Clippi
+             serialization::tryReadPod(extra, version) && version == clippingCompanion::Version &&
+             serialization::tryReadPod(extra, count) && extra.read(savedHash.data(), savedHash.size()) == 32;
+   const bool paired = savedHash == coreHash;
++  if (undoCopy && !paired) { extra.close(); return false; }
+   const uint32_t entries = HeaderBytes + static_cast<uint32_t>(count) * sizeof(uint16_t);
+   if (!ok || (paired && count != out.size()) || entries > dataSize ||
+       static_cast<uint32_t>(count) * EntryBytes > dataSize - entries) { extra.close(); return false; }
+@@ -1077,6 +1156,9 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
+   if (count && (!offsets || !ranks)) { source.close(); return false; }
+   PreparedWrite files;
+   files.core = tmpPath;
++#if FREEINK_DEVICE_X4PRO
++  if (captureHighlightUndo) files.previousNotes = noteFilePath;
++#endif
+   const auto fail = [&]() {
+     f.close(); source.close(); notes.close();
+     removeWriteDrafts(files);
+@@ -1269,7 +1351,28 @@ void ClippingStore::removeWriteDrafts(const PreparedWrite& files) const {
+ 
+ bool ClippingStore::publishWrite(const PreparedWrite& files) {
+   if (!clippingCompanion::publish(files.companionDraft, files.companion)) return false;
+-  if (files.core.empty()) return true;  // Metadata-only; the core and its pointer are unchanged.
++#if FREEINK_DEVICE_X4PRO
++  const bool liveBook = !storeFilePath.empty() && storeFilePath == instance.storeFilePath;
++  const auto retireUndo = [&]() {
++    if (!liveBook) return;
++    if (instance.highlightUndo.kind == HighlightUndo::Kind::Files) {
++      Storage.remove((storeFilePath + ".undo").c_str());
++      Storage.remove((storeFilePath + ".undo.notes").c_str());
++    }
++    instance.highlightUndo = {};
++  };
++  const auto finishColorUndo = [&]() {
++    retireUndo();
++    if (liveBook && captureHighlightUndo && proposedUndo.kind == HighlightUndo::Kind::Color)
++      instance.highlightUndo = proposedUndo;
++  };
++#endif
++  if (files.core.empty()) {
++#if FREEINK_DEVICE_X4PRO
++    finishColorUndo();
++#endif
++    return true;  // Metadata-only; the core and its pointer are unchanged.
++  }
+   if (!files.sameCore) {
+     const auto backup = storeFilePath + ".bak";
+     const bool exists = Storage.exists(storeFilePath.c_str());
+@@ -1280,13 +1383,48 @@ bool ClippingStore::publishWrite(const PreparedWrite& files) {
+       if (files.metadataWasNew) Storage.remove(files.companion.c_str());
+       return false;
+     }
+-    if (exists) {
++#if FREEINK_DEVICE_X4PRO
++    // Record a new undo only after the canonical pair is published. Failed
++    // drafts and rollbacks must leave the previous successful undo intact.
++    retireUndo();
++    bool archived = false;
++    if (liveBook && captureHighlightUndo) {
++      if (!exists && proposedUndo.kind == HighlightUndo::Kind::FirstAdd) {
++        instance.highlightUndo = proposedUndo;
++      } else if (exists && fileVersion == NATIVE_VERSION &&
++                 (!files.hadPointer || files.previousHash != files.hash)) {
++        const auto undoCore = storeFilePath + ".undo";
++        const auto undoNotes = undoCore + ".notes";
++        // Keep only an exactly paired companion or no companion. An
++        // ambiguous legacy companion must not be presented as an exact undo.
++        const bool hasNotes = !files.previousNotes.empty();
++        const bool matchingNotes = !hasNotes || (files.hadPointer && !companionAmbiguous &&
++            files.previousNotes == clippingCompanion::path(storeFilePath, files.previousHash));
++        if (matchingNotes && Storage.rename(backup.c_str(), undoCore.c_str())) {
++          if (!hasNotes || Storage.rename(files.previousNotes.c_str(), undoNotes.c_str())) {
++            instance.highlightUndo = {HighlightUndo::Kind::Files, SIZE_MAX, ClippingColor::LightGrey, hasNotes};
++            archived = true;
++          } else {
++            Storage.remove(undoCore.c_str());
++          }
++        }
++      }
++    }
++#else
++    constexpr bool archived = false;
++#endif
++    if (exists && !archived) {
+       const auto legacyBackup = storeFilePath + ".pre-native.bak";
+       if (fileVersion && fileVersion != NATIVE_VERSION && !Storage.exists(legacyBackup.c_str()))
+         Storage.rename(backup.c_str(), legacyBackup.c_str());
+       else Storage.remove(backup.c_str());
+     }
+-  } else Storage.remove(files.core.c_str());
++  } else {
++    Storage.remove(files.core.c_str());
++#if FREEINK_DEVICE_X4PRO
++    finishColorUndo();
++#endif
++  }
+   // The core is now committed. Pointer failure cannot undo it: the exact hash
+   // companion is already durable and is found directly on the next load.
+   const bool pointerSaved = files.pointerDraft.empty() ? clippingCompanion::writePointer(storeFilePath, files.hash)
+diff --git a/src/ClippingStore.h b/src/ClippingStore.h
+index b150de36f3c41cca98e5b151cad77d8e4f14c650..c9b3288cb2f820b7b55c766050ede47e093c5966 100644
+--- a/src/ClippingStore.h
++++ b/src/ClippingStore.h
+@@ -227,7 +227,7 @@ class ClippingStore {
+                         ClippingColor color = ClippingColor::LightGrey,
+                         uint32_t sourceStart = UINT32_MAX, uint32_t sourceEnd = UINT32_MAX);
+   bool setColor(size_t index, ClippingColor color);
+-  bool removeClippingAt(size_t index);
++  bool removeClippingAt(size_t index, bool allowUndo = false);
+   // Drops every clipping whose flag is set with a single store rewrite. On a
+   // failed save nothing changes and false is returned.
+   bool removeClippings(const std::vector<bool>& remove);
+@@ -235,7 +235,11 @@ class ClippingStore {
+   // Prepare a worker-owned transaction with its own records, without changing
+   // the currently loaded book. Start/finish/discard are on the UI task under
+   // RenderLock. The worker performs the existing mutations on the snapshot.
+-  bool beginBackgroundWrite(ClippingStore& snapshot, bool reserveForInsert = false);
++  bool beginBackgroundWrite(ClippingStore& snapshot, bool reserveForInsert = false, bool allowUndo = false);
++#if FREEINK_DEVICE_X4PRO || defined(SIMULATOR_DEVICE_X4_PRO)
++  bool hasHighlightUndo() const;
++  bool prepareHighlightUndo();
++#endif
+   // Worker only: create a private writable copy, allowing more than one
+   // mutation without changing the opened book's live core or offsets.
+   bool startBackgroundBatch();
+@@ -317,6 +321,9 @@ class ClippingStore {
+   const char* pendingSyncKeys = nullptr;
+   struct PreparedWrite {
+     std::string core, companionDraft, companion, pointerDraft;
++#if FREEINK_DEVICE_X4PRO || defined(SIMULATOR_DEVICE_X4_PRO)
++    std::string previousNotes;
++#endif
+     std::array<uint8_t, 32> hash{}, previousHash{};
+     bool sameCore = false, hadPointer = false, metadataWasNew = false;
+   };
+@@ -330,11 +337,26 @@ class ClippingStore {
+   std::optional<bool> writePairedColor(size_t index, ClippingColor color);
+   void removeWriteDrafts(const PreparedWrite& files) const;
+   PreparedWrite prepared;
++#if FREEINK_DEVICE_X4PRO || defined(SIMULATOR_DEVICE_X4_PRO)
++  // Only the last local mutation for the open book. Range edits retain the
++  // existing committed files by rename, not another list or copy of its text.
++  struct HighlightUndo {
++    enum class Kind : uint8_t { None, Color, FirstAdd, Files };
++    Kind kind = Kind::None;
++    size_t index = SIZE_MAX;
++    ClippingColor color = ClippingColor::LightGrey;
++    bool notes = false;
++  };
++  HighlightUndo highlightUndo;
++  HighlightUndo proposedUndo;
++  bool captureHighlightUndo = false;
++#endif
+ 
+   bool importStockForBook();
+-  bool readCompanion(const std::string& path, HalFile& core, ClippingRecords& out) const;
++  bool readCompanion(const std::string& path, HalFile& core, ClippingRecords& out, bool undoCopy = false) const;
+   bool readFromFile();
+-  bool readFromFile(const std::string& path, ClippingRecords& out, uint8_t* versionOut = nullptr) const;
++  bool readFromFile(const std::string& path, ClippingRecords& out, uint8_t* versionOut = nullptr,
++                    bool undoCopy = false) const;
+   bool appendLastToFile(const std::string& text, const char* chapterTitle);
+   uint32_t titleOffset(const Clipping& clipping) const;
+   bool writeToFile(const std::string* replacementText = nullptr, size_t replacementIndex = SIZE_MAX,
+diff --git a/src/activities/library/LibraryActivity.h b/src/activities/library/LibraryActivity.h
+index 728a5424c5019a7f245569fae6b5f9ea0aa9fb98..b2e59d67555087cf030354853ed57eb57828c10c 100644
+--- a/src/activities/library/LibraryActivity.h
++++ b/src/activities/library/LibraryActivity.h
+@@ -45,6 +45,14 @@ class LibraryActivity final : public Activity {
+ #ifdef SIMULATOR
+   size_t simulatorPendingInputs() const { return pendingInput.size(); }
+   int simulatorSelection() const { return selection; }
++  int simulatorTopIndex() const { return topIndex; }
++  uint8_t simulatorSort() const { return static_cast<uint8_t>(sort); }
++  bool simulatorDescending() const { return descending; }
++  const std::string& simulatorQuery() const { return query; }
++  void simulatorSelectRow(int row) { selection = CONTROL_COUNT + row; }
++  void simulatorOpenContextMenu() {
++    if (selection >= CONTROL_COUNT) showBookActionMenu(selection - CONTROL_COUNT);
++  }
+   int simulatorRowCount() const { return rowCount(); }
+   bool simulatorReadBook(int row, RecentBook& book) { return readBook(row, book); }
+   void simulatorSetView(uint8_t method, bool reverse, const std::string& search = "") {
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 55d106660841120960d485067e364a8b50a423a3..9bdf74269579ac33f73cfbf8d9f0f324a5363ddf 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -2041,7 +2041,7 @@ void EpubReaderActivity::finalizeReadingStatsOnExit() {
+   commitReadingStatsSession();
+   if (!epub) return;
+   const uint32_t previousEstimate = stats.estimatedTimeLeftSeconds;
+-  refreshCachedTimeLeftEstimate();
++  if (!isBrowsingAhead()) refreshCachedTimeLeftEstimate();
+   if (statsTrackingActive || paceDirty || pendingStatsCommit || stats.estimatedTimeLeftSeconds != previousEstimate) {
+     const bool bookSaved = stats.save(epub->getCachePath());
+     if (bookSaved) RecentBookProgress::rememberEpubTimeLeft(epub->getCachePath(), stats.estimatedTimeLeftSeconds);
+@@ -2069,13 +2069,13 @@ void EpubReaderActivity::syncStatsTrackingState() {
+   statsCheckpointRevision = 0;
+   dailyReadingSession.reset();
+   readingSessionDates.reset();
+-  pageShownAtMs = section && !activeFootnotePreview ? millis() : 0UL;
++  pageShownAtMs = section && !activeFootnotePreview && !isBrowsingAhead() ? millis() : 0UL;
+   startDailyReadingInterval();
+   armReadingPaceWarmup("stats_toggle");
+ }
+ 
+ void EpubReaderActivity::resumeReadingPaceTimer(const char*) {
+-  if (activeFootnotePreview) {
++  if (activeFootnotePreview || isBrowsingAhead()) {
+     pageShownAtMs = 0UL;
+     return;
+   }
+@@ -2150,7 +2150,7 @@ void EpubReaderActivity::armReadingPaceWarmup(const char*) { paceSampleWarmupPen
+ 
+ bool EpubReaderActivity::forwardPageReadElapsed(uint32_t& seconds, const char*) const {
+   seconds = 0;
+-  if (activeFootnotePreview || pageShownAtMs == 0UL) {
++  if (activeFootnotePreview || isBrowsingAhead() || pageShownAtMs == 0UL) {
+     return false;
+   }
+ 
+@@ -2165,7 +2165,7 @@ bool EpubReaderActivity::forwardPageReadElapsed(uint32_t& seconds, const char*)
+ 
+ bool EpubReaderActivity::currentPageReadingSecondsForStats(uint32_t& seconds, const char* source) const {
+   seconds = 0;
+-  if (activeFootnotePreview || !statsTrackingActive || pageShownAtMs == 0UL) {
++  if (activeFootnotePreview || isBrowsingAhead() || !statsTrackingActive || pageShownAtMs == 0UL) {
+     return false;
+   }
+ 
+@@ -2178,7 +2178,7 @@ void EpubReaderActivity::recordCurrentPageReadingTime(const char* source, const
+   if (!RenderLock::heldByCurrentTask()) statsLock.emplace(*this);
+   // An unrendered turn must never overwrite the preceding accepted interval.
+   flushDeferredReadingStats(!deferStorage);
+-  if (activeFootnotePreview) {
++  if (activeFootnotePreview || isBrowsingAhead()) {
+     pageShownAtMs = 0UL;
+     return;
+   }
+@@ -3032,7 +3032,12 @@ void EpubReaderActivity::onExit() {
+   if (!saveReadingProgress()) {
+     LOG_ERR("ERS", "Failed to flush debounced reader progress on exit");
+   }
+-  pluginEvents.exit(getCurrentBookPath(), getScreenshotInfo().progressPercent);
++  const int exitPercent = isBrowsingAhead() && epub && browseOrigin.pageCount > 0
++                              ? clampPercent(static_cast<int>(epub->calculateProgress(
++                                    browseOrigin.spine, static_cast<float>(browseOrigin.page) / browseOrigin.pageCount) *
++                                    100.0f + 0.5f))
++                              : getScreenshotInfo().progressPercent;
++  pluginEvents.exit(getCurrentBookPath(), exitPercent);
+ 
+   // Reset orientation back to portrait for the rest of the UI
+   renderer.setOrientation(GfxRenderer::Orientation::Portrait);
+@@ -3143,6 +3148,8 @@ void EpubReaderActivity::openReaderMenu() {
+     buttonPreviewModel.reset();
+   }
+ #endif
++  auto drawerState = touchReaderDrawerState;
++  if (isBrowsingAhead() && drawerState.pane == ReaderDrawerPane::Root) drawerState.tab = ReaderDrawerTab::More;
+   auto menuActivity = makeUniqueNoThrow<EpubReaderDrawerActivity>(
+       renderer, mappedInput, epub,
+ #if CROSSINK_APP_CAP_TOUCH
+@@ -3164,7 +3171,7 @@ void EpubReaderActivity::openReaderMenu() {
+       saveGlobalSettingsForBookReader, this, beginGlobalSettingsEditForBookReader, this,
+       endGlobalSettingsEditForBookReader, this, bookSettings.dictionarySdFontFamilyName,
+       bookSettings.dictionaryFontPointSize, bookSettings.hasDictionaryFontOverride, saveDictionaryFontForBookReader,
+-      this, touchReaderDrawerState, std::move(buttonPreviewModel));
++      this, drawerState, std::move(buttonPreviewModel));
+   if (!menuActivity) {
+     LOG_ERR("ERS", "Could not allocate reader drawer");
+     resumeReadingPaceTimer("reader_menu_oom");
+@@ -3180,6 +3187,7 @@ void EpubReaderActivity::openReaderMenu() {
+     return saveBookReaderSettingsFile(cachePath, data);
+   });
+   menuActivity->setChapterTitle(std::move(chapterTitle));
++  menuActivity->setBrowseAheadAvailability(!previewActive, isBrowsingAhead());
+ #if CROSSINK_SCALABLE_FONTS
+   menuActivity->setPublisherBodyFontProbe(
+       [](void* context) -> uint32_t {
+@@ -3205,6 +3213,7 @@ void EpubReaderActivity::openReaderMenu() {
+       {
+         RenderLock lock(*this);
+         clearFootnotePreviewState();
++        retainBrowseOriginOnDisk = false;
+         currentSpineIndex = chapter->spineIndex;
+         pendingAnchor = chapter->anchor;
+         nextPageNumber = 0;
+@@ -3806,7 +3815,10 @@ void EpubReaderActivity::loop() {
+   if (goHomeAfterBuildCancel.load(std::memory_order_relaxed) && !RenderLock::peek()) {
+     goHomeAfterBuildCancel.store(false, std::memory_order_relaxed);
+     sectionBuildCancelRequested.store(false, std::memory_order_relaxed);
+-    onGoHome();
++    if (isBrowsingAhead())
++      returnToBrowseOrigin();
++    else
++      onGoHome();
+     return;
+   }
+ 
+@@ -3846,7 +3858,7 @@ void EpubReaderActivity::loop() {
+   }
+ #endif
+ 
+-  if (completionPromptQueued) {
++  if (completionPromptQueued && !isBrowsingAhead()) {
+     completionPromptQueued = false;
+     completionPromptShown = true;
+     pauseReadingPaceTimer("completion_prompt");
+@@ -4081,7 +4093,10 @@ void EpubReaderActivity::loop() {
+       if (!restoreSavedPosition(depth)) deferredFootnoteBackDepth = depth;
+       return;
+     }
+-    onGoHome();
++    if (isBrowsingAhead())
++      returnToBrowseOrigin();
++    else
++      onGoHome();
+     return;
+   }
+ 
+@@ -4103,10 +4118,14 @@ void EpubReaderActivity::loop() {
+           if (handleEndOfBookPageTurn(next)) break;
+           clearPendingManualPageTurns();
+           if (!next && isAtBookStart()) break;
++          if (isBrowsingAhead() && next && currentSpineIndex + 1 >= epub->getSpineItemsCount()) break;
+           if (!side.front && !next && section && section->currentPage > 0) {
++            RenderLock lock(*this);
++            retainBrowseOriginOnDisk = false;
+             section->currentPage = 0;
+           } else {
+             RenderLock lock(*this);
++            retainBrowseOriginOnDisk = false;
+             nextPageNumber = 0;
+             if (next)
+               currentSpineIndex++;
+@@ -4393,6 +4412,7 @@ void EpubReaderActivity::jumpToPercent(float percent) {
+   float locationSpineProgress = 0.0f;
+   if (epub->resolveLocationPercentToSpineProgress(percent, locationSpineIndex, locationSpineProgress)) {
+     clearFootnotePreviewState();
++    retainBrowseOriginOnDisk = false;
+     currentSpineIndex = locationSpineIndex;
+     pendingSpineProgress = locationSpineProgress;
+     nextPageNumber = 0;
+@@ -4433,6 +4453,7 @@ void EpubReaderActivity::jumpToPercent(float percent) {
+ 
+   // Reset state so render() reloads and repositions on the target spine.
+   clearFootnotePreviewState();
++  retainBrowseOriginOnDisk = false;
+   currentSpineIndex = targetSpineIndex;
+   nextPageNumber = 0;
+   pendingPercentJump = true;
+@@ -4459,6 +4480,7 @@ void EpubReaderActivity::jumpToStablePage(const uint32_t page) {
+   }
+ 
+   clearFootnotePreviewState();
++  retainBrowseOriginOnDisk = false;
+   currentSpineIndex = targetSpineIndex;
+   pendingSpineProgress = targetSpineProgress;
+   pendingReferenceUnitOffset = targetSpineUnitOffset;
+@@ -4475,6 +4497,7 @@ void EpubReaderActivity::handleClippingJump(const ClippingJumpResult& clipping)
+   clearPendingManualPageTurns();
+   RenderLock lock(*this);
+   clearFootnotePreviewState();
++  retainBrowseOriginOnDisk = false;
+   currentSpineIndex = clipping.spineIndex;
+   pendingPageJump = clipping.page;
+   pendingParagraphIndex = clipping.paragraphIndex;
+@@ -4669,6 +4692,16 @@ void EpubReaderActivity::openWordSelect(bool framebufferContainsPage, int initia
+ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const bool returnToReaderMenu,
+                                              const PendingOverlayResume* replacementResume) {
+   switch (action) {
++    case EpubReaderMenuAction::BROWSE_AHEAD:
++      startBrowseAhead();
++      requestUpdate();
++      break;
++    case EpubReaderMenuAction::BROWSE_RETURN:
++      returnToBrowseOrigin();
++      break;
++    case EpubReaderMenuAction::BROWSE_RESUME_HERE:
++      resumeBrowseAheadHere();
++      break;
+     case EpubReaderMenuAction::STATUS_BAR_SETTINGS: {
+       auto statusBar = makeUniqueNoThrow<StatusBarSettingsActivity>(renderer, mappedInput, true,
+                                                                     epub && epub->getReferencePageCount() > 0);
+@@ -4728,6 +4761,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+           RenderLock lock(*this);
+ 
+           clearFootnotePreviewState();
++          retainBrowseOriginOnDisk = false;
+           currentSpineIndex = chapterResult.spineIndex;
+ 
+           // If anchor is not empty, it will be used later to calculate the page number.
+@@ -5163,6 +5197,12 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+       break;
+     }
+     case EpubReaderMenuAction::NEARBY_POSITION_SYNC: {
++      if (isBrowsingAhead()) {
++        drawToast(renderer, tr(STR_BROWSE_SYNC_FROM_READING_SPOT));
++        delay(1200);
++        requestUpdate();
++        break;
++      }
+       const int currentPage = section ? section->currentPage : nextPageNumber;
+       const int totalPages = section ? section->estimatedTotalPages() : std::max(1, cachedChapterTotalPageCount);
+       std::optional<uint16_t> paragraphIndex;
+@@ -5320,6 +5360,16 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+       });
+       break;
+     }
++    case EpubReaderMenuAction::UNDO_HIGHLIGHT:
++#if FREEINK_DEVICE_X4PRO
++      if (CLIPPINGS.hasHighlightUndo()) {
++        highlightWrite::Request undo;
++        undo.kind = highlightWrite::Request::Kind::Undo;
++        undoHighlightTicket = highlightWrite::submit(std::move(undo));
++        if (!undoHighlightTicket) showHighlightError(tr(STR_CLIPPING_FAILED));
++      }
++#endif
++      break;
+     case EpubReaderMenuAction::VIEW_CLIPPINGS: {
+ #if FREEINK_DEVICE_X4PRO
+       if (highlightWrite::pendingPreparation()) break;
+@@ -6066,6 +6116,17 @@ void EpubReaderActivity::showHighlightError(const char* notice) {
+ }
+ 
+ void EpubReaderActivity::pollHighlightWrite() {
++  if (undoHighlightTicket) {
++    if (const auto undo = highlightWrite::takeResult(undoHighlightTicket)) {
++      undoHighlightTicket = 0;
++      if (undo->status == ClippingStore::AddResult::Added) {
++        LOG_INF("CLIP", "Last highlight change undone");
++        requestUpdate();
++      } else {
++        showHighlightError(tr(STR_CLIPPING_FAILED));
++      }
++    }
++  }
+   if (writeHighlightNotice && static_cast<int32_t>(millis() - writeHighlightNoticeDeadline) >= 0) {
+     RenderLock lock(*this, RenderLock::Mode::Try);
+     if (lock.ownsLock()) {
+@@ -7264,6 +7325,31 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn, const char* source) {
+     requestUpdate();
+     return;
+   }
++  if (isBrowsingAhead()) {
++    if (browseReturnPending) return;
++    if (isForwardTurn) {
++      if (section->currentPage < section->pageCount - 1 || section->isBuilding() || section->isPartial()) {
++        ++section->currentPage;
++      } else if (currentSpineIndex + 1 < epub->getSpineItemsCount()) {
++        nextPageNumber = 0;
++        ++currentSpineIndex;
++        section.reset();
++      } else {
++        return;
++      }
++    } else if (section->currentPage > 0) {
++      --section->currentPage;
++    } else if (currentSpineIndex > 0) {
++      nextPageNumber = 0;
++      pendingPageJump = std::numeric_limits<uint16_t>::max();
++      --currentSpineIndex;
++      section.reset();
++    }
++    lastPageTurnTime = millis();
++    requestUpdate();
++    return;
++  }
++  retainBrowseOriginOnDisk = false;
+   if (isForwardTurn) {
+     refreshBookPageEstimate();
+     const bool hadStablePosition =
+@@ -7432,7 +7518,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+   // the RTC token marks the resumed attempt so it proceeds through the fallbacks.
+   const auto restartForLowMemoryLayout = [this](const int targetPage, const int savedPage, const int pageCount,
+                                                 const char* stage) {
+-    if (lowMemoryPartialRestartAttempted || targetPage < 0 || targetPage >= std::numeric_limits<uint16_t>::max() ||
++    if (isBrowsingAhead() || lowMemoryPartialRestartAttempted || targetPage < 0 || targetPage >= std::numeric_limits<uint16_t>::max() ||
+         currentSpineIndex < 0 || currentSpineIndex > std::numeric_limits<uint16_t>::max()) {
+       return false;
+     }
+@@ -8199,12 +8285,14 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+     if (heapShapeRedrawStages & HEAP_SHAPE_REDRAW_DICT) {
+       MemoryBudget::logHeapShape("dict.reader_redrawn");
+     }
+-    if (!activeFootnotePreview) pluginEvents.rendered(static_cast<int>(getCurrentBookProgressPercent() * 100));
++    if (isBrowsingAhead() && browseReturnPending && !pendingRelayoutReposition) rebaseProgressAtBrowseOrigin();
++    if (!activeFootnotePreview && !isBrowsingAhead())
++      pluginEvents.rendered(static_cast<int>(getCurrentBookProgressPercent() * 100));
+     currentImageAheadPage = section->currentPage + 1;
+-    pageShownAtMs = activeFootnotePreview ? 0UL : millis();
++    pageShownAtMs = activeFootnotePreview || isBrowsingAhead() ? 0UL : millis();
+     startDailyReadingInterval();
+   }
+-  if (!activeFootnotePreview) {
++  if (!activeFootnotePreview && !isBrowsingAhead()) {
+     const int totalPages = section->estimatedTotalPages();
+     // render() also runs on menu/bookmark/screenshot re-renders. Avoid repeating
+     // the same progress.bin write unless the rendered position or estimated total changed.
+@@ -8712,9 +8800,134 @@ bool EpubReaderActivity::applyDeferredReposition() {
+   return changed;
+ }
+ 
++bool EpubReaderActivity::startBrowseAhead() {
++  RenderLock lock(*this);
++  if (isBrowsingAhead()) return !browseReturnPending && !activeFootnotePreview;
++  if (!epub || !section || activeFootnotePreview || !pendingFootnotePreviewAnchor.empty() ||
++      currentSpineIndex < 0 || currentSpineIndex >= epub->getSpineItemsCount() || section->currentPage < 0 ||
++      section->currentPage >= section->pageCount || pendingRelayoutReposition) {
++    return false;
++  }
++  clearPendingManualPageTurns();
++  const int page = section->currentPage;
++  const int pageCount = section->estimatedTotalPages();
++  // Flush only an accepted but debounced reading position. A fully saved one does not get a new timestamp.
++  if (!retainBrowseOriginOnDisk && (progressSaveDebouncer.hasPending() || lastSavedSpineIndex != currentSpineIndex ||
++                                    lastSavedPage != page || lastSavedPageCount != pageCount)) {
++    const uint32_t key = (static_cast<uint32_t>(currentSpineIndex) << 16) | static_cast<uint16_t>(page);
++    progressSaveDebouncer.observe(key, static_cast<uint32_t>(pageCount));
++    if (!saveProgress(currentSpineIndex, page, pageCount)) {
++      pendingSyncSaveError = true;
++      return false;
++    }
++  }
++  browseOrigin = {};
++  browseOrigin.spine = currentSpineIndex;
++  browseOrigin.page = page;
++  browseOrigin.pageCount = pageCount;
++  browseOrigin.toc = section->getTocIndexForPage(page);
++  browseOrigin.visibleTextOffset = section->getVisibleTextOffsetForPage(static_cast<uint16_t>(page));
++  browseOrigin.linkDepth = footnoteDepth.load(std::memory_order_relaxed);
++  std::copy_n(savedPositions, browseOrigin.linkDepth, browseOrigin.links);
++  footnoteDepth.store(0, std::memory_order_relaxed);
++  pauseReadingPaceTimer("browse_ahead");
++  automaticPageTurnActive = false;
++  pendingStableReadSeconds = 0;
++  browseAheadActive.store(true, std::memory_order_relaxed);
++  return true;
++}
++
++void EpubReaderActivity::returnToBrowseOrigin() {
++  {
++    RenderLock lock(*this);
++    if (!isBrowsingAhead() || browseReturnPending) return;
++    clearPendingManualPageTurns();
++    stopIndexAhead();
++    clearFootnotePreviewState();
++    std::copy_n(browseOrigin.links, browseOrigin.linkDepth, savedPositions);
++    footnoteDepth.store(browseOrigin.linkDepth, std::memory_order_relaxed);
++    deferredFootnoteBackDepth = 0;
++    pendingAnchor.clear();
++    pendingPercentJump = false;
++    pendingPageJump.reset();
++    pendingParagraphIndex = UINT16_MAX;
++    pendingClippingIndex = UINT16_MAX;
++    pendingReferenceUnitOffset.reset();
++    pendingReferenceUnitCount = 0;
++    pendingReferenceUnitsAreCharacters = false;
++    pendingResolvedReferencePage.reset();
++    currentSpineIndex = browseOrigin.spine;
++    nextPageNumber = browseOrigin.page;
++    cachedSpineIndex = browseOrigin.spine;
++    cachedTocIndex = browseOrigin.toc;
++    cachedChapterPageNumber = browseOrigin.page;
++    cachedChapterTotalPageCount = browseOrigin.pageCount;
++    cachedVisibleTextOffset = browseOrigin.visibleTextOffset;
++    cachedPageParagraphIndex = UINT16_MAX;
++    cachedPageParagraphOffset = 0;
++    cachedPageParagraphSpan = 0;
++    pendingRelayoutReposition = true;
++    statusBarRelayoutOffset.reset();
++    automaticPageTurnActive = false;
++    section.reset();
++    browseReturnPending = true;
++    armReadingPaceWarmup("browse_return");
++  }
++  requestUpdate();
++}
++
++void EpubReaderActivity::rebaseProgressAtBrowseOrigin() {
++  // This page can be numbered differently after a font/spacing change. Keep the durable text anchor intact
++  // while rebasing the in-memory debouncer to the newly rendered layout.
++  const int page = section->currentPage;
++  const int pageCount = section->estimatedTotalPages();
++  lastSavedSpineIndex = currentSpineIndex;
++  lastSavedPage = page;
++  lastSavedPageCount = pageCount;
++  progressSaveDebouncer = {};
++  const uint32_t key = (static_cast<uint32_t>(currentSpineIndex) << 16) | static_cast<uint16_t>(page);
++  progressSaveDebouncer.markPersisted(key, static_cast<uint32_t>(pageCount));
++  retainBrowseOriginOnDisk = true;
++  browseReturnPending = false;
++  browseAheadActive.store(false, std::memory_order_relaxed);
++}
++
++void EpubReaderActivity::resumeBrowseAheadHere() {
++  {
++    RenderLock lock(*this);
++    if (!isBrowsingAhead() || browseReturnPending || !section || activeFootnotePreview || pendingRelayoutReposition ||
++        section->currentPage < 0 || section->currentPage >= section->pageCount) {
++      return;
++    }
++    clearPendingManualPageTurns();
++    const int page = section->currentPage;
++    const int pageCount = section->estimatedTotalPages();
++    const auto previousDebouncer = progressSaveDebouncer;
++    const auto previousTimestamp = resumeProgressTimestamp;
++    const bool previouslyRetainingOrigin = retainBrowseOriginOnDisk;
++    const uint32_t key = (static_cast<uint32_t>(currentSpineIndex) << 16) | static_cast<uint16_t>(page);
++    progressSaveDebouncer.observe(key, static_cast<uint32_t>(pageCount));
++    resumeProgressTimestamp.reset();  // A deliberate relocation, including backwards, is a new Readest edit.
++    retainBrowseOriginOnDisk = false;
++    browseAheadActive.store(false, std::memory_order_relaxed);
++    if (!saveProgress(currentSpineIndex, page, pageCount)) {
++      browseAheadActive.store(true, std::memory_order_relaxed);
++      retainBrowseOriginOnDisk = previouslyRetainingOrigin;
++      progressSaveDebouncer = previousDebouncer;
++      resumeProgressTimestamp = previousTimestamp;
++      pendingSyncSaveError = true;
++    } else {
++      footnoteDepth.store(0, std::memory_order_relaxed);
++      progressSaveRequiredAfterRelayout = false;
++      armReadingPaceWarmup("browse_resume_here");
++    }
++  }
++  requestUpdate();
++}
++
+ bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount,
+                                       const bool allowDuringFootnotePreview) {
+-  if (activeFootnotePreview && !allowDuringFootnotePreview) {
++  if (isBrowsingAhead() || retainBrowseOriginOnDisk || (activeFootnotePreview && !allowDuringFootnotePreview)) {
+     return true;
+   }
+   if (!epub) {
+@@ -8749,6 +8962,7 @@ bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageC
+ }
+ 
+ bool EpubReaderActivity::saveReadingProgress() {
++  if (isBrowsingAhead() || retainBrowseOriginOnDisk) return true;
+   const bool preview = activeFootnotePreview || !pendingFootnotePreviewAnchor.empty();
+   const auto progress = EpubLinkReturnState::readingProgress(
+       savedPositions, footnoteDepth, preview, progressSaveDebouncer, lastSavedSpineIndex, lastSavedPageCount);
+@@ -8758,6 +8972,9 @@ bool EpubReaderActivity::saveReadingProgress() {
+ }
+ 
+ bool EpubReaderActivity::saveLinkStack() const {
++  if (isBrowsingAhead()) {
++    return EpubLinkReturnState::save(epub->getCachePath(), browseOrigin.links, browseOrigin.linkDepth, false);
++  }
+   return EpubLinkReturnState::save(epub->getCachePath(), savedPositions, footnoteDepth,
+                                    activeFootnotePreview || !pendingFootnotePreviewAnchor.empty());
+ }
+@@ -8770,9 +8987,7 @@ void EpubReaderActivity::loadLinkStack() {
+ 
+ bool EpubReaderActivity::queueProgressSave(const int spineIndex, const int currentPage, const int pageCount,
+                                            const bool forceSave) {
+-  if (activeFootnotePreview) {
+-    return true;
+-  }
++  if (activeFootnotePreview || isBrowsingAhead() || retainBrowseOriginOnDisk) return true;
+   const uint32_t positionKey = (static_cast<uint32_t>(spineIndex) << 16) | static_cast<uint16_t>(currentPage);
+   if (!progressSaveDebouncer.observe(positionKey, static_cast<uint32_t>(pageCount)) && !forceSave) {
+     return true;
+@@ -10222,11 +10437,11 @@ void EpubReaderActivity::renderStatusBar() const {
+   }
+   content.bookTitle = bookTitle;
+   content.chapterTitle = chapterTitle.c_str();
+-  content.timeLeftBook = !activeFootnotePreview && uses(ReaderStatusBarItem::TimeLeftBook) &&
++  content.timeLeftBook = !activeFootnotePreview && !isBrowsingAhead() && uses(ReaderStatusBarItem::TimeLeftBook) &&
+                                  formatTimeLeftLabel(bookTime, sizeof(bookTime), true)
+                              ? bookTime
+                              : nullptr;
+-  content.timeLeftChapter = !activeFootnotePreview && uses(ReaderStatusBarItem::TimeLeftChapter) &&
++  content.timeLeftChapter = !activeFootnotePreview && !isBrowsingAhead() && uses(ReaderStatusBarItem::TimeLeftChapter) &&
+                                     formatTimeLeftLabel(chapterTime, sizeof(chapterTime), false)
+                                 ? chapterTime
+                                 : nullptr;
+@@ -10250,6 +10465,10 @@ void EpubReaderActivity::renderStatusBar() const {
+     content.bookTitle = autoTurnLabel;
+     content.chapterTitle = autoTurnLabel;
+     content.autoTurnLabel = autoTurnLabel;
++  } else if (isBrowsingAhead() && !browseReturnPending && !activeFootnotePreview &&
++             ReaderUtils::bottomStatusBarHasTextLane()) {
++    content.chapterTitle = tr(STR_BROWSE_AHEAD);
++    content.autoTurnLabel = content.chapterTitle;
+   }
+ #if !CROSSINK_APP_CAP_TOUCH
+   content.edgePadding = buttonInsets[2];
+@@ -10510,6 +10729,7 @@ void EpubReaderActivity::navigateToHref(const std::string& hrefStr, const bool s
+     }
+     const bool useFootnotePreview = saveReturnPosition && !chapterDestination && !anchor.empty() &&
+                                     (preferFootnotePreview || shouldUseFootnotePreview(targetSpineIndex, anchor));
++    if (!useFootnotePreview) retainBrowseOriginOnDisk = false;
+     pendingAnchor = anchor;
+     pendingFootnotePreviewAnchor = useFootnotePreview ? anchor : std::string{};
+     activeFootnotePreview = false;
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index 3c88b8f7da3954a18a1f993feb7e1b954f8551db..8f0b67701ae3908629060a11eff9111f109024c1 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -396,7 +396,8 @@ class EpubReaderActivity final : public Activity {
+   std::optional<FreshClippingTouch> freshClippingTouch;
+   ClippingTouchPage clippingTouchPage() const;
+ #if FREEINK_DEVICE_X4PRO
+-  uint32_t writeHighlightTicket = 0;    // UI-task only
++  uint32_t writeHighlightTicket = 0;
++  uint32_t undoHighlightTicket = 0;    // UI-task only
+   std::optional<Clipping> writeHighlightPreview;  // RenderLock, never a saved index
+   static constexpr size_t pendingClippingTouchIndex = SIZE_MAX - 1;
+   ClippingTouchPage writeHighlightPage{};
+@@ -418,6 +419,23 @@ class EpubReaderActivity final : public Activity {
+   using SavedPosition = EpubLinkReturnState::Position;
+   static constexpr int MAX_FOOTNOTE_DEPTH = EpubLinkReturnState::MAX_DEPTH;
+   SavedPosition savedPositions[MAX_FOOTNOTE_DEPTH] = {};
++  struct BrowseOrigin {
++    int spine = -1;
++    int page = 0;
++    int pageCount = 0;
++    int toc = -1;
++    std::optional<uint32_t> visibleTextOffset;
++    SavedPosition links[MAX_FOOTNOTE_DEPTH] = {};
++    int linkDepth = 0;
++  } browseOrigin;  // Position and history captured once; protected by RenderLock.
++  std::atomic<bool> browseAheadActive{false};
++  bool browseReturnPending = false;          // RenderLock
++  bool retainBrowseOriginOnDisk = false;    // RenderLock; until the next deliberate reading move
++  bool startBrowseAhead();
++  void returnToBrowseOrigin();
++  void resumeBrowseAheadHere();
++  void rebaseProgressAtBrowseOrigin();
++  bool isBrowsingAhead() const { return browseAheadActive.load(std::memory_order_relaxed); }
+   // Render can pop a failed preview. Only the depth is read without RenderLock.
+   std::atomic<int> footnoteDepth{0};
+   // Main-loop input only; the saved depth prevents a second pop after render recovery.
+diff --git a/src/activities/reader/EpubReaderClippingListActivity.cpp b/src/activities/reader/EpubReaderClippingListActivity.cpp
+index ef9a48c001e10285c8895f05ffd34042267d7251..aa63963c333383179572568ab0c6b666be29861c 100644
+--- a/src/activities/reader/EpubReaderClippingListActivity.cpp
++++ b/src/activities/reader/EpubReaderClippingListActivity.cpp
+@@ -358,7 +358,7 @@ void EpubReaderClippingListActivity::deleteSelectedClipping() {
+   RenderLock lock(*this);
+   if (selectedClipping >= CLIPPINGS.clippingCount()) return;
+ 
+-  if (!CLIPPINGS.removeClippingAt(static_cast<size_t>(selectedClipping))) return;
++  if (!CLIPPINGS.removeClippingAt(static_cast<size_t>(selectedClipping), true)) return;
+ 
+   detailMode = false;
+   detailText.clear();
+diff --git a/src/activities/reader/EpubReaderDrawerActivity.cpp b/src/activities/reader/EpubReaderDrawerActivity.cpp
+index 0bffc5bcede81e57873ff644dac1ec990099ed48..9b50c569d67244e851fa9cc07b22a59e4d0a3256 100644
+--- a/src/activities/reader/EpubReaderDrawerActivity.cpp
++++ b/src/activities/reader/EpubReaderDrawerActivity.cpp
+@@ -20,6 +20,10 @@
+ #include <iterator>
+ 
+ #include "CrossPointSettings.h"
++#if FREEINK_DEVICE_X4PRO
++#include "ClippingStore.h"
++#include "clippings/HighlightWriteTask.h"
++#endif
+ #include "CrossPointState.h"
+ #include "DeviceCapabilities.h"
+ #include "FilenameFontSystem.h"
+@@ -526,9 +530,17 @@ void EpubReaderDrawerActivity::onEnter() {
+   }
+   if (mappedInput.hasTouchHardware()) mappedInput.setReaderTouchscreenOverride(true);
+ 
++  bool canUndoHighlight = false;
++#if FREEINK_DEVICE_X4PRO
++  {
++    RenderLock lock(*this);
++    canUndoHighlight = !highlightWrite::busy() && CLIPPINGS.hasHighlightUndo();
++  }
++#endif
+   const ReaderDrawerCatalog catalog = makeReaderDrawerCatalog(
+       {hasFootnotes, hasDictionary, hasBookmarks, hasClippings, showReadingPaceReset, stablePageCount > 0,
+-       !mappedInput.hasTouchHardware(), globalStatsEnabled, bookStatsEnabled});
++       !mappedInput.hasTouchHardware(), globalStatsEnabled, bookStatsEnabled, canUndoHighlight, canBrowseAhead,
++       browsingAhead});
+   for (size_t tab = 0; tab < rootRows.size(); ++tab) {
+     rootRows[tab].reserve(catalog[tab].count);
+     rootRows[tab].assign(catalog[tab].items.begin(), catalog[tab].items.begin() + catalog[tab].count);
+@@ -1900,6 +1912,15 @@ void EpubReaderDrawerActivity::activateRow(const RowId row) {
+     case RowId::Margins:
+       openPane(ReaderDrawerPane::Margins);
+       return;
++    case RowId::BrowseAhead:
++      closeAndReturn(false, EpubReaderMenuAction::BROWSE_AHEAD, false);
++      return;
++    case RowId::BrowseReturn:
++      closeAndReturn(false, EpubReaderMenuAction::BROWSE_RETURN, false);
++      return;
++    case RowId::BrowseResumeHere:
++      closeAndReturn(false, EpubReaderMenuAction::BROWSE_RESUME_HERE, false);
++      return;
+     case RowId::SelectChapter:
+       closeAndReturn(false, EpubReaderMenuAction::SELECT_CHAPTER, !mappedInput.hasTouchHardware());
+       return;
+@@ -2031,6 +2052,9 @@ void EpubReaderDrawerActivity::activateRow(const RowId row) {
+     case RowId::SaveClipping:
+       action = EpubReaderMenuAction::SAVE_CLIPPING;
+       break;
++    case RowId::UndoHighlight:
++      action = EpubReaderMenuAction::UNDO_HIGHLIGHT;
++      break;
+     case RowId::ViewClippings:
+       action = EpubReaderMenuAction::VIEW_CLIPPINGS;
+       break;
+@@ -3339,6 +3363,12 @@ const char* EpubReaderDrawerActivity::rowLabel(const RowId row) const {
+       return tr(STR_IMAGES_MONOCHROME);
+     case RowId::InvertImages:
+       return tr(STR_INVERT_IMAGES_DARK);
++    case RowId::BrowseAhead:
++      return tr(STR_BROWSE_AHEAD);
++    case RowId::BrowseReturn:
++      return tr(STR_BROWSE_RETURN);
++    case RowId::BrowseResumeHere:
++      return tr(STR_BROWSE_RESUME_HERE);
+     case RowId::SelectChapter:
+       return tr(STR_SELECT_CHAPTER);
+     case RowId::GoToPercent:
+@@ -3361,6 +3391,8 @@ const char* EpubReaderDrawerActivity::rowLabel(const RowId row) const {
+       return tr(STR_LOOKUP_HISTORY);
+     case RowId::SaveClipping:
+       return tr(STR_SAVE_CLIPPING);
++    case RowId::UndoHighlight:
++      return tr(STR_UNDO_HIGHLIGHT);
+     case RowId::ViewClippings:
+       return tr(STR_VIEW_CLIPPINGS);
+     case RowId::ReadestSync:
+@@ -3590,6 +3622,9 @@ bool EpubReaderDrawerActivity::rowShowsNavigationCaret(const RowId row) const {
+     case RowId::Screenshot:
+     case RowId::DisplayQr:
+     case RowId::Lookup:
++    case RowId::BrowseAhead:
++    case RowId::BrowseReturn:
++    case RowId::BrowseResumeHere:
+     case RowId::SaveClipping:
+     case RowId::ReadestSync:
+     case RowId::ResetReadingPace:
+diff --git a/src/activities/reader/EpubReaderDrawerActivity.h b/src/activities/reader/EpubReaderDrawerActivity.h
+index f40268479cdb2b0b195c1f1a953758fea3c5230f..43eba64cad07fda82d3ff5a498225f034dad29f9 100644
+--- a/src/activities/reader/EpubReaderDrawerActivity.h
++++ b/src/activities/reader/EpubReaderDrawerActivity.h
+@@ -63,6 +63,10 @@ class EpubReaderDrawerActivity final : public Activity {
+ 
+   // Button menu only: shown under the book title. Set before the activity starts.
+   void setChapterTitle(std::string title) { chapterTitle = std::move(title); }
++  void setBrowseAheadAvailability(bool allowed, bool active) {
++    canBrowseAhead = allowed;
++    browsingAhead = active;
++  }
+ #if CROSSINK_SCALABLE_FONTS
+   using PublisherBodyFontProbe = uint32_t (*)(void* context);
+   void setPublisherBodyFontProbe(PublisherBodyFontProbe probe, void* context) {
+@@ -141,6 +145,8 @@ class EpubReaderDrawerActivity final : public Activity {
+   const bool chapterPageCountEstimated = false;
+   const uint32_t stablePageSeed = 0;
+   std::string chapterTitle;
++  bool canBrowseAhead = false;
++  bool browsingAhead = false;
+ #if CROSSINK_SCALABLE_FONTS
+   uint32_t publisherBodyFontFamily = 0;
+   PublisherBodyFontProbe publisherBodyFontProbe = nullptr;
+diff --git a/src/activities/reader/EpubReaderMenuModel.h b/src/activities/reader/EpubReaderMenuModel.h
+index 5bb0a2e3578525248364bba391434ab7f5eea06b..6786e8e1a9984bdd6587632818f783fe1fe94228 100644
+--- a/src/activities/reader/EpubReaderMenuModel.h
++++ b/src/activities/reader/EpubReaderMenuModel.h
+@@ -37,6 +37,10 @@ enum class EpubReaderMenuAction : uint8_t {
+   RESET_BOOK_READER_SETTINGS,
+   READEST_SYNC,
+   RESET_BOOK_STATE,
++  UNDO_HIGHLIGHT,
++  BROWSE_AHEAD,
++  BROWSE_RETURN,
++  BROWSE_RESUME_HERE,
+ };
+ 
+ enum class ReaderDrawerTab : uint8_t { Font = 0, Layout = 1, More = 2, Location = 3, Settings = 4, Count };
+@@ -168,6 +172,10 @@ enum class ReaderDrawerCatalogItem : uint8_t {
+   TransparentImageBackground,
+   MonochromeImages,
+   TextWeight,
++  UndoHighlight,
++  BrowseAhead,
++  BrowseReturn,
++  BrowseResumeHere,
+ };
+ 
+ struct ReaderDrawerAvailability {
+@@ -180,6 +188,9 @@ struct ReaderDrawerAvailability {
+   bool buttonDevice = false;
+   bool globalStatsEnabled = true;
+   bool bookStatsEnabled = true;
++  bool canUndoHighlight = false;
++  bool canBrowseAhead = false;
++  bool browsingAhead = false;
+ };
+ 
+ struct ReaderDrawerTabCatalog {
+@@ -221,6 +232,12 @@ constexpr ReaderDrawerCatalog makeReaderDrawerCatalog(const ReaderDrawerAvailabi
+   layout.add(ReaderDrawerCatalogItem::EmbeddedStyle);
+ 
+   auto& more = catalog[static_cast<size_t>(ReaderDrawerTab::More)];
++  if (available.browsingAhead) {
++    more.add(ReaderDrawerCatalogItem::BrowseReturn);
++    if (available.canBrowseAhead) more.add(ReaderDrawerCatalogItem::BrowseResumeHere);
++  } else if (available.canBrowseAhead) {
++    more.add(ReaderDrawerCatalogItem::BrowseAhead);
++  }
+   if (available.hasDictionary) {
+     more.add(ReaderDrawerCatalogItem::Lookup);
+     more.add(ReaderDrawerCatalogItem::LookupHistory);
+@@ -241,6 +258,7 @@ constexpr ReaderDrawerCatalog makeReaderDrawerCatalog(const ReaderDrawerAvailabi
+   }
+   location.add(ReaderDrawerCatalogItem::SaveClipping);
+   if (available.hasClippings) location.add(ReaderDrawerCatalogItem::ViewClippings);
++  if (available.canUndoHighlight) location.add(ReaderDrawerCatalogItem::UndoHighlight);
+   location.add(ReaderDrawerCatalogItem::ReadestSync);
+   if (available.buttonDevice) {
+     location.add(ReaderDrawerCatalogItem::SyncProgress);
+diff --git a/src/activities/reader/HighlightEditActivity.cpp b/src/activities/reader/HighlightEditActivity.cpp
+index edf8278cd38943b7621bf6f541930b8c05d89cb2..8c5e73283e43a2dfc628edb9dd56d900ca0e13fd 100644
+--- a/src/activities/reader/HighlightEditActivity.cpp
++++ b/src/activities/reader/HighlightEditActivity.cpp
+@@ -354,7 +354,7 @@ void HighlightEditActivity::loop() {
+       openSavedClipping();
+     } else if (i == 4) {
+       RenderLock lock(*this);
+-      if (CLIPPINGS.removeClippingAt(index))
++      if (CLIPPINGS.removeClippingAt(index, true))
+         finish();
+       else {
+         failed = true;
+diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
+index 7c1885b0c501176d4d93a7fd199edfa591882ce6..2bf3ec0bebe6308230aec18c500f4be610679e60 100644
+--- a/src/activities/reader/OnPageHighlightActivity.cpp
++++ b/src/activities/reader/OnPageHighlightActivity.cpp
+@@ -639,7 +639,7 @@ void OnPageHighlightActivity::applyToolbarAction(const HighlightToolbar::Action
+     }
+     case HighlightToolbar::Action::Delete: {
+       RenderLock lock(*this);
+-      if (CLIPPINGS.removeClippingAt(index))
++      if (CLIPPINGS.removeClippingAt(index, true))
+         finish();
+       else {
+         failed = true;
+diff --git a/src/clippings/HighlightWriteTask.cpp b/src/clippings/HighlightWriteTask.cpp
+index 8217784551b4e14bc9dd3edc7f09527e1d5c33d2..0163e32c9b43d5fffc7c7680bc74b4ab03d0e23a 100644
+--- a/src/clippings/HighlightWriteTask.cpp
++++ b/src/clippings/HighlightWriteTask.cpp
+@@ -67,7 +67,9 @@ void prepare(void* argument) {
+   auto& result = state.result;
+   result.index = request.index;
+   result.location = request.location;
+-  if (request.kind == Kind::Color) {
++  if (request.kind == Kind::Undo) {
++    if (store.prepareHighlightUndo()) result.status = Status::Added;
++  } else if (request.kind == Kind::Color) {
+     if (request.color && store.setColor(request.index, *request.color)) result.status = Status::Added;
+   } else {
+     std::shared_ptr<Epub> book;
+@@ -109,7 +111,9 @@ bool startWrite(Request request, uint32_t ticket) {
+   {
+     std::optional<RenderLock> lock;
+     if (!RenderLock::heldByCurrentTask()) lock.emplace();
+-    if (!CLIPPINGS.beginBackgroundWrite(candidate->snapshot, candidate->request.kind == Kind::Add)) return false;
++    const auto kind = candidate->request.kind;
++    if (kind == Kind::Undo && !CLIPPINGS.hasHighlightUndo()) return false;
++    if (!CLIPPINGS.beginBackgroundWrite(candidate->snapshot, kind == Kind::Add, kind != Kind::Undo)) return false;
+   }
+   candidate->result.ticket = ticket;
+   job = std::move(candidate);
+diff --git a/src/clippings/HighlightWriteTask.h b/src/clippings/HighlightWriteTask.h
+index 463fd5892aa7ddba0bc1a85c716693256ec6a72c..11b78220481e7bb3f3586ddd98862bee040b685c 100644
+--- a/src/clippings/HighlightWriteTask.h
++++ b/src/clippings/HighlightWriteTask.h
+@@ -9,7 +9,7 @@ namespace highlightWrite {
+ 
+ #if FREEINK_DEVICE_X4PRO
+ struct Request {
+-  enum class Kind { Add, Color, Edit, AdjustOnPage };
++  enum class Kind { Add, Color, Edit, AdjustOnPage, Undo };
+   Kind kind = Kind::Add;
+   Clipping metadata{};
+   size_t index = SIZE_MAX;
+diff --git a/src/simulator/ClippingSelectionSmokeTest.cpp b/src/simulator/ClippingSelectionSmokeTest.cpp
+index a52a44546aef62327d53141e0241962ce9395e4f..4fc77bb9a72010252d01e4e466234fcc393a650a 100644
+--- a/src/simulator/ClippingSelectionSmokeTest.cpp
++++ b/src/simulator/ClippingSelectionSmokeTest.cpp
+@@ -239,7 +239,7 @@ void ClippingSelectionSmokeTest::verifyHighlightAnchoring(EpubReaderActivity& re
+ void ClippingSelectionSmokeTest::verifyStableHighlightAnchoring(EpubReaderActivity& reader) {
+   require(!CLIPPINGS.hasClippings(), "Stable anchor test requires an empty clipping store");
+   require(CLIPPINGS.addClipping(reader.currentSpineIndex, 0, 0, 1, 4, 7, 4, "", UINT16_MAX, "best in the world",
+-                                UINT16_MAX, 0, 18, 35) == ClippingStore::AddResult::Added,
++                                UINT16_MAX, 0, nullptr, ClippingColor::LightGrey, 18, 35) == ClippingStore::AddResult::Added,
+           "Could not save stable highlight");
+   // Exercise the actual saved format before reflowing the passage.
+   CLIPPINGS.unload();
+@@ -549,6 +549,19 @@ bool ClippingSelectionSmokeTest::tick() {
+     static int fromX, fromY, toX, toY, hitX, hitY, buttonX, buttonY, startPage;
+     static bool presentedBeforeSave = false, retappedWhileBusy = false, repeatVisible = false;
+     static uint32_t firstWriteRevision = 0;
++    static unsigned undoPhase = 0;
++    static Clipping original{}, other{};
++    static std::string originalText;
++    static size_t otherIndex = SIZE_MAX;
++    static uint32_t colorTicket = 0;
++    const bool runUndo = std::getenv("CROSSINK_SIMULATOR_CRASHINK_HIGHLIGHT_UNDO");
++    const auto exact = [](const Clipping& expected, const Clipping* actual) {
++      return actual && expected.sourceStart == actual->sourceStart && expected.sourceEnd == actual->sourceEnd &&
++             expected.startPage == actual->startPage && expected.endPage == actual->endPage &&
++             expected.startWordIndex == actual->startWordIndex && expected.endWordIndex == actual->endWordIndex &&
++             expected.wordCount == actual->wordCount && expected.layoutSignature == actual->layoutSignature &&
++             expected.timestamp == actual->timestamp && expected.color == actual->color;
++    };
+     auto* active = activityManager.simulatorCurrentActivity();
+     auto* reader = dynamic_cast<EpubReaderActivity*>(active);
+     auto* selection = dynamic_cast<DictionaryWordSelectActivity*>(active);
+@@ -723,6 +736,12 @@ bool ClippingSelectionSmokeTest::tick() {
+         require(!HighlightToolbar::overlaps(popup->toolbar.area, {next.x,next.y,next.width,next.height}),
+                 "Toolbar hides the adjacent word");
+         firstWriteRevision = CLIPPINGS.contentRevision();
++        if (runUndo) {
++          require(CLIPPINGS.readClippingText(0, originalText), "Cannot capture pre-edit text");
++          require(CLIPPINGS.clippingAt(0), "Cannot capture pre-edit range");
++          original = *CLIPPINGS.clippingAt(0);
++          unsetenv("CROSSINK_SIM_SLOW_HIGHLIGHT_WRITE_MS");
++        }
+         const auto button = popup->toolbar.button(8);
+         buttonX = button.x + button.width / 2;
+         buttonY = button.y + button.height / 2;
+@@ -766,9 +785,108 @@ bool ClippingSelectionSmokeTest::tick() {
+         }
+         require(CLIPPINGS.clippingCount() == seedCount + 1 && CLIPPINGS.clippingAt(0)->color == ClippingColor::Green,
+                 "Persisting the boundary changed the color or duplicated the highlight");
++        if (runUndo) {
++          reader->openReaderMenu();
++          at = millis();
++          step = 20;
++          break;
++        }
+         LOG_INF("SMOKE", "Simulator smoke test passed: %u saved highlights, two-row toolbar, live boundary preview and one write on outside tap",
+                 static_cast<unsigned>(CLIPPINGS.clippingCount()));
+         return true;
++      case 20: {
++        auto* drawer = dynamic_cast<EpubReaderDrawerActivity*>(active);
++        if (!drawer || RenderLock::peek()) {
++          require(millis() - at < 3000, "Undo drawer did not open");
++          return false;
++        }
++        drawer->changeTab(ReaderDrawerTab::Location);
++        const auto& rows = drawer->activeRows();
++        constexpr auto undo = ReaderDrawerCatalogItem::UndoHighlight;
++        require(std::find(rows.begin(), rows.end(), undo) != rows.end(), "Undo absent from Location");
++        drawer->activateRow(undo);  // Same action as tapping the published row.
++        step = 21;
++        break;
++      }
++      case 21: {
++        if (!reader || RenderLock::peek() || highlightWrite::busy() || reader->undoHighlightTicket) {
++          require(millis() - at < 10000, "Undo did not commit");
++          return false;
++        }
++        require(!CLIPPINGS.hasHighlightUndo(), "Undo offered a stale redo");
++        require(reader->section && reader->section->currentPage == startPage, "Undo moved the reading position");
++        std::string text, note;
++        if (undoPhase == 0) {
++          require(CLIPPINGS.clippingCount() == seedCount + 1 && exact(original, CLIPPINGS.clippingAt(0)) &&
++                      CLIPPINGS.readClippingText(0, text) && text == originalText, "Boundary undo lost exact record");
++          highlightWrite::Request color;
++          color.kind = highlightWrite::Request::Kind::Color;
++          color.index = 0;
++          color.color = ClippingColor::DarkGrey;
++          colorTicket = highlightWrite::submit(std::move(color));
++          require(colorTicket, "Cannot queue color fixture");
++          step = 22;
++          break;
++        }
++        require(exact(original, CLIPPINGS.clippingAt(0)), "Undo changed original metadata");
++        if (undoPhase == 1) {
++          {
++            RenderLock lock;
++            require(CLIPPINGS.setClippingNote(0, "Original highlight note"), "Cannot seed delete note");
++            require(CLIPPINGS.removeClippingAt(0, true), "Cannot delete original");
++          }
++          require(CLIPPINGS.clippingCount() == seedCount, "Delete fixture left old record");
++        } else if (undoPhase == 2) {
++          require(CLIPPINGS.clippingCount() == seedCount + 1 && CLIPPINGS.readClippingNote(0, note) &&
++                      note == "Original highlight note", "Undo delete lost the note");
++          {
++            RenderLock lock;
++            require(CLIPPINGS.addClipping(original.spineIndex, 1800, 1800, 2000, 0, 1, 3,
++                        "Other exact title", UINT16_MAX, "second exact highlight", original.tableSelection,
++                        0, &otherIndex, ClippingColor::Solid, 2000000, 2000030) == ClippingStore::AddResult::Added,
++                    "Cannot add second merge fixture");
++            require(CLIPPINGS.setClippingNote(otherIndex, "Second exact note"), "Cannot seed second note");
++            other = *CLIPPINGS.clippingAt(otherIndex);
++            ClippingStore transaction;
++            require(CLIPPINGS.beginBackgroundWrite(transaction, false, true), "Cannot prepare merge fixture");
++            auto flags = std::make_unique<uint8_t[]>(transaction.clippingCount());
++            flags[otherIndex] = 1;
++            size_t survivor = 0;
++            require(transaction.mergeClippingText(survivor, "combined fixture", flags.get(),
++                        transaction.clippingCount(), ClippingColor::LightGrey, original.sourceStart, other.sourceEnd) &&
++                        CLIPPINGS.commitBackgroundWrite(transaction), "Cannot publish merge fixture");
++          }
++          require(CLIPPINGS.clippingCount() == seedCount + 1, "Merge fixture left the absorbed record");
++        } else {
++          std::string chapter;
++          require(CLIPPINGS.clippingCount() == seedCount + 2 && exact(other, CLIPPINGS.clippingAt(otherIndex)) &&
++                      CLIPPINGS.readClippingText(0, text) && text == originalText &&
++                      CLIPPINGS.readClippingNote(0, note) && note == "Original highlight note" &&
++                      CLIPPINGS.readClippingText(otherIndex, text) && text == "second exact highlight" &&
++                      CLIPPINGS.readChapterTitle(otherIndex, chapter) && chapter == "Other exact title" &&
++                      CLIPPINGS.readClippingNote(otherIndex, note) && note == "Second exact note",
++                  "Merge undo did not restore both complete records");
++          LOG_INF("SMOKE", "Simulator smoke test passed: Undo from Location for boundary edit, recolor, delete, and merge across %u saved highlights",
++                  static_cast<unsigned>(CLIPPINGS.clippingCount()));
++          return true;
++        }
++        ++undoPhase;
++        reader->openReaderMenu();
++        at = millis();
++        step = 20;
++        break;
++      }
++      case 22: {
++        if (!reader || RenderLock::peek() || highlightWrite::busy()) return false;
++        const auto color = highlightWrite::takeResult(colorTicket);
++        require(color && color->status == ClippingStore::AddResult::Added && CLIPPINGS.clippingAt(0) &&
++                    CLIPPINGS.clippingAt(0)->color == ClippingColor::DarkGrey, "Color fixture failed");
++        undoPhase = 1;
++        reader->openReaderMenu();
++        at = millis();
++        step = 20;
++        break;
++      }
+       case 12:
+         mappedInputManager.simulatorClearInputFrame();
+         mappedInputManager.simulatorInjectTouchRelease(hitX, hitY);
+diff --git a/src/simulator/ReadingUploadSmokeTest.cpp b/src/simulator/ReadingUploadSmokeTest.cpp
+index 9ea9eb8d84176f167eb2695cb64ed55bf60b465e..0b5bcaa7d3b08a64c885f9d2a0cb592c1bc99962 100644
+--- a/src/simulator/ReadingUploadSmokeTest.cpp
++++ b/src/simulator/ReadingUploadSmokeTest.cpp
+@@ -199,7 +199,7 @@ bool prepareReadingUploadSmokeTest() {
+   }
+   require(clippingUnixTimestamp(1234) == 0 && clippingUnixTimestamp(1752300000) == 1752300000,
+           "uptime is unknown, UTC timestamps preserved");
+-  Clipping saved;
++  SyncClipping saved;
+   std::string quote;
+   bool done = false;
+   require(
+diff --git a/src/simulator/SimulatorSmokeTest.cpp b/src/simulator/SimulatorSmokeTest.cpp
+index 689c90e14df6f60cce06da97c25869fed6d65042..32121b2adba1715800236cbc80e135c547bfdc58 100644
+--- a/src/simulator/SimulatorSmokeTest.cpp
++++ b/src/simulator/SimulatorSmokeTest.cpp
+@@ -90,6 +90,7 @@
+ #include "activities/reader/DictionaryWordSelectActivity.h"
+ #include "activities/reader/EndOfBookOptions.h"
+ #include "activities/reader/EpubReaderActivity.h"
++#include "activities/reader/EpubReaderUtils.h"
+ #include "activities/reader/EpubReaderBookmarkListActivity.h"
+ #include "activities/reader/EpubReaderChapterSelectionActivity.h"
+ #include "activities/reader/EpubReaderClippingListActivity.h"
+@@ -152,6 +153,80 @@ extern CrossPointSettings::SHORT_PWRBTN getPowerButtonAction();
+ // Use a detached reader so these boundary checks cannot race its render task.
+ struct EpubReaderCompletionSmokeTest {
+   static std::optional<uint32_t> statusAnchor;
++  static const char* browseAhead(EpubReaderActivity& reader) {
++    const auto refresh = [&reader] {
++      return reader.requestUpdateAndWait() == RequestUpdateResult::Rendered && reader.section &&
++             reader.section->currentPage >= 0 && reader.section->currentPage < reader.section->pageCount;
++    };
++    const auto samePosition = [](const EpubReaderUtils::Progress& a, const EpubReaderUtils::Progress& b) {
++      return a.spineIndex == b.spineIndex && a.pageNumber == b.pageNumber && a.pageCount == b.pageCount &&
++             a.hasVisibleTextOffset == b.hasVisibleTextOffset && a.visibleTextOffset == b.visibleTextOffset &&
++             a.updatedAtMs == b.updatedAtMs;
++    };
++    if (!reader.epub || reader.epub->getSpineItemsCount() < 3) return "fixture requires three EPUB spines";
++    reader.jumpToPercent(30.0f);
++    if (!refresh()) return "reading spot did not render";
++    reader.onReaderMenuConfirm(EpubReaderMenuAction::BROWSE_AHEAD);
++    if (!refresh() || !reader.isBrowsingAhead()) return "Browse Ahead menu action did not start";
++    EpubReaderUtils::Progress origin;
++    if (!EpubReaderUtils::loadProgress(*reader.epub, origin) || !origin.hasVisibleTextOffset ||
++        origin.spineIndex != reader.currentSpineIndex || origin.pageNumber != reader.section->currentPage)
++      return "pending reading spot was not checkpointed before browsing";
++    const uint32_t pages = reader.stats.totalPagesTurned;
++    const uint32_t seconds = reader.sessionReadingSeconds;
++    reader.jumpToPercent(92.0f);
++    if (!refresh() || reader.currentSpineIndex == origin.spineIndex) return "preview did not cross chapters";
++    if (reader.section->pageCount > 1) {
++      const int before = reader.section->currentPage;
++      reader.pageTurn(before == 0, "browse_smoke");
++      if (!refresh() || reader.section->currentPage == before) return "could not turn a preview page";
++    }
++    if (reader.stats.totalPagesTurned != pages || reader.sessionReadingSeconds != seconds ||
++        reader.completionPromptQueued || reader.pageShownAtMs != 0)
++      return "preview changed reading stats or completion";
++    if (!reader.saveReadingProgress()) return "Readest progress checkpoint was rejected";
++    EpubReaderUtils::Progress afterPreview;
++    if (!EpubReaderUtils::loadProgress(*reader.epub, afterPreview) || !samePosition(origin, afterPreview))
++      return "preview or sync checkpoint wrote the preview location";
++    {
++      RenderLock lock;
++      SETTINGS.lineHeightPercent = SETTINGS.lineHeightPercent <= 110 ? 132 : 108;
++    }
++    reader.reindexCurrentSection();
++    if (!refresh() || !reader.isBrowsingAhead() || reader.currentSpineIndex == origin.spineIndex)
++      return "reflow exited Browse Ahead or jumped to origin";
++    reader.onReaderMenuConfirm(EpubReaderMenuAction::BROWSE_RETURN);
++    if (!refresh() || reader.isBrowsingAhead() || reader.currentSpineIndex != origin.spineIndex)
++      return "return did not restore the reading spine after reflow";
++    const auto page = reader.section->currentPage;
++    const auto offset = reader.section->getVisibleTextOffsetForPage(page);
++    const auto next = page + 1 < reader.section->pageCount
++                          ? reader.section->getVisibleTextOffsetForPage(page + 1)
++                          : std::nullopt;
++    if (!offset || *offset > origin.visibleTextOffset || (next && *next <= origin.visibleTextOffset))
++      return "return after reflow missed the original text anchor";
++    EpubReaderUtils::Progress afterReturn;
++    if (!reader.saveReadingProgress() || !EpubReaderUtils::loadProgress(*reader.epub, afterReturn) ||
++        !samePosition(origin, afterReturn))
++      return "return changed the saved timestamp or reading spot";
++    reader.onReaderMenuConfirm(EpubReaderMenuAction::BROWSE_AHEAD);
++    if (!refresh() || !reader.isBrowsingAhead()) return "could not reopen Browse Ahead";
++    reader.jumpToPercent(1.0f);
++    if (!refresh() || reader.currentSpineIndex >= origin.spineIndex) return "could not find an earlier chapter to resume";
++    const int acceptedSpine = reader.currentSpineIndex;
++    const int acceptedPage = reader.section->currentPage;
++    reader.onReaderMenuConfirm(EpubReaderMenuAction::BROWSE_RESUME_HERE);
++    if (!refresh() || reader.isBrowsingAhead()) return "Resume here did not exit Browse Ahead";
++    EpubReaderUtils::Progress accepted;
++    if (!EpubReaderUtils::loadProgress(*reader.epub, accepted) || accepted.spineIndex != acceptedSpine ||
++        accepted.pageNumber != acceptedPage || accepted.updatedAtMs < origin.updatedAtMs)
++      return "Resume here did not commit the earlier reading spot";
++    EpubReaderUtils::Progress repeated;
++    if (!reader.saveReadingProgress() || !EpubReaderUtils::loadProgress(*reader.epub, repeated) ||
++        !samePosition(accepted, repeated))
++      return "no-op redraw or checkpoint committed the same page again";
++    return nullptr;
++  }
+   static bool fontBrowserReturn(EpubReaderActivity& reader, const char* family) {
+     RenderLock lock;
+     const int fontId = sdFontSystem.resolveFontId(family, SETTINGS.readerFontPointSize);
+@@ -11150,6 +11225,13 @@ class SimulatorSmokeTest {
+           std::_Exit(0);
+         }
+         if (!activityManager.isCurrentActivityNamed("EpubReader")) fail("Completion test requires EPUB reader");
++        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_BROWSE_AHEAD")) {
++          auto& reader = *static_cast<EpubReaderActivity*>(activityManager.simulatorCurrentActivity());
++          if (const char* reason = EpubReaderCompletionSmokeTest::browseAhead(reader))
++            fail("Browse Ahead: %s", reason);
++          LOG_INF("SMOKE", "Simulator smoke test passed: Browse Ahead, reflow, Readest checkpoint, backward resume");
++          std::_Exit(0);
++        }
+         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_UNICODE_SPACES")) {
+           RenderLock lock;
+           captureStatusBarScreen("unicode-spaces-reader");
+diff --git a/test/clipping_store_safety/ClippingStoreSafetyTest.cpp b/test/clipping_store_safety/ClippingStoreSafetyTest.cpp
+index 932fb77ae3c4d1a42e56f1d564eb6d7dc08b335c..d08a750b213385fc8f4bc2ad2e8f5d55828eb5c2 100644
+--- a/test/clipping_store_safety/ClippingStoreSafetyTest.cpp
++++ b/test/clipping_store_safety/ClippingStoreSafetyTest.cpp
+@@ -88,7 +88,7 @@ void copyBounded(char* out, size_t size, const char* text) { std::snprintf(out,
+ int utf8SafeTruncateBuffer(const char*, int size) { return size; }
+ unsigned long millis() { return 1000; }
+ bool ClippingStore::importStockForBook() { return true; }
+-bool ClippingStore::readCompanion(const std::string&, HalFile&, ClippingRecords&) const { return true; }
++bool ClippingStore::readCompanion(const std::string&, HalFile&, ClippingRecords&, bool) const { return true; }
+ std::optional<bool> ClippingStore::writePairedColor(size_t, ClippingColor) { return std::nullopt; }
+ bool ClippingStore::writeToFile(const std::string*, size_t, const std::string*, const char*, const uint8_t*, const std::string*, bool) {
+   ++writes;
+diff --git a/test/highlight_word_edit/OnPageHighlightActionsTest.cpp b/test/highlight_word_edit/OnPageHighlightActionsTest.cpp
+index abe554115d62339911e93f13d9f8f7abd02dc00a..57a0557b837df079a3160f840129dfb8de0b8414 100644
+--- a/test/highlight_word_edit/OnPageHighlightActionsTest.cpp
++++ b/test/highlight_word_edit/OnPageHighlightActionsTest.cpp
+@@ -39,7 +39,7 @@ struct Store {
+  ClippingColor color=ClippingColor::LightGrey;
+  bool setColor(size_t,ClippingColor next) {if(ok)color=next;return ok;}
+  unsigned writes=0,deletes=0;bool ok=true;std::string text;
+- bool removeClippingAt(size_t) {++deletes;return ok;}
++ bool removeClippingAt(size_t, bool = false) {++deletes;return ok;}
+  bool updateClippingText(size_t,const std::string& value) {++writes;if(ok)text=value;return ok;}
+ } CLIPPINGS;
+ namespace HighlightMerge {
