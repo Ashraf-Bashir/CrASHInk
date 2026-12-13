@@ -2,8 +2,9 @@
 
 ### Added
 
-- X4 Pro EPUB tools: undo the last highlight change, browse without replacing your saved Readest position, open the chapter Book Map, and read footnotes without leaving the page.
-- Save named reading presets and retrieve short Wikipedia extracts explicitly over Wi-Fi. Previously retrieved results are available offline from the bounded SD cache.
+- **Book Index** combines the chapter list, expandable subchapters, reading activity, and safe page preview. Only **Resume here** saves the previewed position.
+- **Profiles** saves named page and frontlight setups. The built-in **Global defaults** entry clears the open book’s font and layout overrides.
+- Retrieve short Wikipedia extracts explicitly over Wi-Fi. Previously retrieved results are available offline from the bounded SD cache.
 - Home is an app launcher with large Library, File Transfer, Files, Settings, Calendar, and Workflowy icons. Settings uses a gear, and returns to the launcher use a Home icon; contextual returns retain a Back arrow.
 - The shared status bar shows Wi-Fi beside the clock for as long as the radio is enabled, across reader and app screens.
 - Highlight color choices mark the selected shade with a checkmark. Readest maps light to yellow, medium to red, and darkest to blue, including color-only edits and incoming highlights.
@@ -20,6 +21,10 @@
 - Workflowy compact calendar rows hide tags between the time and task title.
 
 ### Fixed
+
+- Move highlight Undo into the in-page tooltip and show a contextual Undo after deletion. Restore the previous highlight without waiting for a full clippings rewrite.
+- Open legacy EPUB footnotes in place when the publisher's link points back to the exact superscript marker.
+- Keep the cached Library view and covers on unchanged refreshes. Reconcile only detected changes and load newly visible covers before progress badges.
 
 - Pin imported EPUB highlights to verified passage boundaries so changing font size or crossing a page break does not shade neighboring words. Preserve highlight colors and existing notes.
 - Preserve compact left and right insets on publisher-styled quote blocks even when Publisher Formatting is off, without restoring large margins.

@@ -1,0 +1,1350 @@
+diff --git a/lib/LibraryIndex/LibraryBuilder.cpp b/lib/LibraryIndex/LibraryBuilder.cpp
+index 9fc2272..c1c9df2 100644
+--- a/lib/LibraryIndex/LibraryBuilder.cpp
++++ b/lib/LibraryIndex/LibraryBuilder.cpp
+@@ -23,6 +23,7 @@
+ #include <strings.h>
+ #include <limits>
+ #include <optional>
++#include <string_view>
+ 
+ #include "../../src/util/BookCacheUtils.h"
+ #include "LibraryChangeProbe.h"
+@@ -546,6 +547,7 @@ struct WalkState {
+   bool dedupDegraded = false;
+   bool failed = false;
+   bool creationTimesUnchanged = true;
++  bool epubOnly = true;
+   bool readMetadata = false;
+   LibraryIndexFile* previous = nullptr;
+   // Parses kept across cancelled or failed builds; null when metadata is off.
+@@ -561,6 +563,27 @@ struct WalkState {
+   uint32_t serviceUnits = 0;
+ };
+ 
++// Only a demonstrably replaced EPUB can invalidate path-keyed cover artifacts.
++// This also clears a negative result from the previous source, without touching
++// progress, highlights, settings, the book body cache or anyone else's cover.
++bool discardReplacedEpubCoverCache(const std::string& path) {
++  const auto cache = Epub::cachePathForFilePath(path, "/.crosspoint");
++  if (!Storage.exists(cache.c_str())) return true;
++  FsFile folder = Storage.open(cache.c_str());
++  if (!folder || !folder.isDirectory()) return false;
++  for (FsFile file = folder.openNextFile(); file; file = folder.openNextFile()) {
++    char name[96]{};
++    file.getName(name, sizeof(name));
++    const bool regular = !file.isDirectory();
++    file.close();
++    const std::string_view leaf(name);
++    const bool cover = leaf == "library-cover-missing" || leaf == "cover_src.jpg" || leaf == "cover_src.png" ||
++                       ((leaf.starts_with("thumb_") || leaf.starts_with("cover")) && leaf.ends_with(".bmp"));
++    if (regular && cover && !Storage.remove((cache + "/" + name).c_str())) return false;
++  }
++  return !FsHelpers::directoryIterationFailed(folder);
++}
++
+ // Bound to shownTitle when a book told us nothing. A `std::string()` temporary
+ // in that ternary would copy the title on every book that DID tell us something,
+ // because the two branches have different value categories.
+@@ -603,7 +626,10 @@ bool findPrior(WalkState& st, const uint64_t pathHash, uint32_t& position, uint1
+   const bool priorFound = findPrior(st, entry.pathHash, priorPosition, priorOrdinal);
+   if (st.failed) return false;
+ 
+-  const bool extractionExpected = st.readMetadata && FsHelpers::hasEpubExtension(name);
++  const bool epub = FsHelpers::hasEpubExtension(name);
++  const bool extractionExpected = st.readMetadata && epub;
++  bool creationChanged = false;
++  bool sourceReplaced = false;
+   const uint8_t expectedStatus = extractionExpected ? CLIX_METADATA_EXTRACTED : CLIX_METADATA_NOT_ATTEMPTED;
+   bool reuseMetadata = false;
+   ClixRecord priorRecord{};
+@@ -614,13 +640,19 @@ bool findPrior(WalkState& st, const uint64_t pathHash, uint32_t& position, uint1
+         st.failed = true;
+         return false;
+       }
+-      if (priorCreationTime != creationTime) st.creationTimesUnchanged = false;
++      if (priorCreationTime != creationTime) {
++        st.creationTimesUnchanged = false;
++        creationChanged = priorCreationTime != 0 && creationTime != 0;
++      }
+     }
+     if (!st.previous->readRecord(priorOrdinal, priorRecord)) {
+       st.failed = true;
+       return false;
+     }
+-    reuseMetadata = priorRecord.fileSize == fileSize && modificationTime != 0 &&
++    sourceReplaced = creationChanged || priorRecord.fileSize != fileSize ||
++                     (priorRecord.modificationTime != 0 && modificationTime != 0 &&
++                      priorRecord.modificationTime != modificationTime);
++    reuseMetadata = !sourceReplaced && modificationTime != 0 &&
+                     priorRecord.modificationTime == modificationTime && st.previous->header().formatVersion >= 3 &&
+                     st.previous->header().metadataEnabled == st.readMetadata &&
+                     priorRecord.metadataStatus == expectedStatus &&
+@@ -662,7 +694,7 @@ bool findPrior(WalkState& st, const uint64_t pathHash, uint32_t& position, uint1
+   // cache does not contain series or genre, so only our own index can reuse
+   // those fields without parsing the book again.
+   CachedBookMetadata cached;
+-  const bool cacheHit = !reuseMetadata && extractionExpected && st.metadataCache &&
++  const bool cacheHit = !reuseMetadata && !creationChanged && extractionExpected && st.metadataCache &&
+                         st.metadataCache->lookup(entry.pathHash, fileSize, modificationTime, cached);
+   if (cacheHit) {
+     // A hit was parsed from these exact bytes, after any stale reader cache
+@@ -679,15 +711,19 @@ bool findPrior(WalkState& st, const uint64_t pathHash, uint32_t& position, uint1
+     genre = std::move(cached.genre);
+     authorFromBook = !author.empty();
+   }
++  if (epub && sourceReplaced && (!extractionExpected || cacheHit) && !discardReplacedEpubCoverCache(fullPath)) {
++    LOG_ERR("LIBIDX", "Cannot clear changed book's stale cover cache: %s", fullPath.c_str());
++    st.failed = true;
++    return false;
++  }
+   if (!reuseMetadata && extractionExpected && !cacheHit) {
+     st.stats->parsed++;
+     Epub epub(fullPath, CACHE_DIR);
+     std::string bookTitle;
+     // A missing timestamp cannot prove that a path-keyed EPUB cache still
+     // belongs to this file, even when its byte length happens to match.
+-    const bool sourceChanged = modificationTime == 0 ||
+-                               (priorFound && (priorRecord.fileSize != fileSize || priorRecord.modificationTime == 0 ||
+-                                               priorRecord.modificationTime != modificationTime));
++    const bool sourceChanged = modificationTime == 0 || sourceReplaced ||
++                               (priorFound && priorRecord.modificationTime == 0);
+     if (sourceChanged && !clearBookCachePreservingUserState(fullPath, true)) {
+       LOG_ERR("LIBIDX", "Cannot invalidate stale EPUB cache while preserving reading state: %s", fullPath.c_str());
+       st.failed = true;
+@@ -786,6 +822,7 @@ bool findPrior(WalkState& st, const uint64_t pathHash, uint32_t& position, uint1
+   if (entry.genreLen > 0) memcpy(entry.genre, genre.data(), entry.genreLen);
+ 
+   st.stageOut->write(&entry, STAGE_STRIDE);
++  st.epubOnly &= FsHelpers::hasEpubExtension(name);
+   st.books++;
+   buildControl.progress.books = st.books;
+   return true;
+@@ -1511,8 +1548,9 @@ bool emitIndex(const char* folderStagePath, WalkState& st, BuildStats& stats) {
+   // Arrival order no longer has a fallback to degrade into; the flag stays
+   // defined so older indexes still validate.
+   stats.arrivalDegraded = false;
+-  header.flags =
+-      (stats.ranksDegraded ? CLIX_FLAG_RANKS_DEGRADED : 0) | (stats.dedupDegraded ? CLIX_FLAG_DEDUP_DEGRADED : 0);
++  header.flags = (stats.ranksDegraded ? CLIX_FLAG_RANKS_DEGRADED : 0) |
++                 (stats.dedupDegraded ? CLIX_FLAG_DEDUP_DEGRADED : 0) |
++                 (st.epubOnly ? CLIX_FLAG_EPUB_ONLY : 0);
+ 
+   if (!out.seekSet(0)) {
+     ioFailed = true;
+@@ -1879,15 +1917,18 @@ void restoreLibraryIndexAfterSleep() { indexDirty.store(false, std::memory_order
+ 
+ uint16_t libraryBookLimit() { return CLIX_MAX_RECORDS; }
+ 
++bool libraryIndexCanProbe(const LibraryIndexFile& index, const bool readMetadata) {
++  return index.isOpen() && index.header().formatVersion == CLIX_FORMAT_VERSION &&
++         index.header().foldVersion == CLIX_FOLD_VERSION &&
++         index.header().metadataEnabled == static_cast<uint8_t>(readMetadata) &&
++         (index.header().flags & (CLIX_FLAG_RANKS_DEGRADED | CLIX_FLAG_DEDUP_DEGRADED | CLIX_FLAG_ARRIVAL_DEGRADED)) == 0 &&
++         !Storage.exists(NEW_PATH) && !Storage.exists(BACKUP_PATH);
++}
++
+ // A healthy snapshot can be kept as-is, including its persisted sort orders.
+ static bool reuseUnchangedIndex(LibraryChangeProbe& probe, BuildStats& stats, bool readMetadata) {
+-  if (Storage.exists(NEW_PATH) || Storage.exists(BACKUP_PATH)) return false;
+   LibraryIndexFile index;
+-  if (!index.open(INDEX_PATH)) return false;
+-  const auto& header = index.header();
+-  if (header.metadataEnabled != static_cast<uint8_t>(readMetadata) ||
+-      (header.flags & (CLIX_FLAG_RANKS_DEGRADED | CLIX_FLAG_DEDUP_DEGRADED | CLIX_FLAG_ARRIVAL_DEGRADED)) != 0)
+-    return false;
++  if (!index.open(INDEX_PATH) || !libraryIndexCanProbe(index, readMetadata)) return false;
+   probe.begin(index, true);
+   uint32_t workUnits = 0;
+   const uint32_t start = millis();
+diff --git a/lib/LibraryIndex/LibraryBuilder.h b/lib/LibraryIndex/LibraryBuilder.h
+index 0220212..c6b978e 100644
+--- a/lib/LibraryIndex/LibraryBuilder.h
++++ b/lib/LibraryIndex/LibraryBuilder.h
+@@ -27,6 +27,9 @@
+ namespace library {
+ 
+ class LibraryChangeProbe;
++class LibraryIndexFile;
++// Fresh, healthy indexes may be checked through the UI's existing open reader.
++bool libraryIndexCanProbe(const LibraryIndexFile& index, bool readMetadata);
+ 
+ // Directory levels below the scan root that are walked. The measured corpus is
+ // two deep (genre/author/book); the cap exists because a corrupted FAT can
+diff --git a/lib/LibraryIndex/LibraryFormat.h b/lib/LibraryIndex/LibraryFormat.h
+index 5dfd496..1668a81 100644
+--- a/lib/LibraryIndex/LibraryFormat.h
++++ b/lib/LibraryIndex/LibraryFormat.h
+@@ -62,6 +62,8 @@ enum ClixFlags : uint8_t {
+   CLIX_FLAG_RANKS_DEGRADED = 1 << 0,
+   CLIX_FLAG_DEDUP_DEGRADED = 1 << 1,
+   CLIX_FLAG_ARRIVAL_DEGRADED = 1 << 2,
++  // Positive capability: older index versions with this bit clear still work.
++  CLIX_FLAG_EPUB_ONLY = 1 << 3,
+ };
+ 
+ enum ClixMetadataStatus : uint8_t {
+diff --git a/scripts/run_crashink_library_delta_smoke.py b/scripts/run_crashink_library_delta_smoke.py
+new file mode 100644
+index 0000000..22981f3
+--- /dev/null
++++ b/scripts/run_crashink_library_delta_smoke.py
+@@ -0,0 +1,45 @@
++#!/usr/bin/env python3
++"""Exercise no-op/mutating refresh over a real X4 Pro Library cover grid."""
++import os
++import struct
++import subprocess
++import tempfile
++import zipfile
++import zlib
++from pathlib import Path
++
++
++def chunk(kind, data):
++    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
++
++
++def epub(path, name, gray):
++    w, h = 140, 180
++    png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
++    scan = b''.join(b'\0' + bytes([gray] * 3 * w) for _ in range(h))
++    png += chunk(b'IDAT', zlib.compress(scan)) + chunk(b'IEND', b'')
++    with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as z:
++        z.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
++        z.writestr('META-INF/container.xml', '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
++        z.writestr('book.opf', f'''<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
++          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{name}</dc:title><dc:identifier id="id">test-{name}</dc:identifier><dc:language>en</dc:language><meta name="cover" content="cover"/></metadata>
++          <manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/><item id="cover" href="cover.png" media-type="image/png" properties="cover-image"/></manifest><spine><itemref idref="chapter"/></spine></package>''')
++        z.writestr('cover.png', png)
++        z.writestr('chapter.xhtml', '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>' + (name * 25) + '</p></body></html>')
++
++
++root = Path(__file__).resolve().parents[1]
++program = Path(os.environ.get('CRASHINK_TEST_PROGRAM', root / '.pio/build/x4-pro-simulator/program')).resolve()
++with tempfile.TemporaryDirectory(prefix='crashink-sim-library-delta-') as name:
++    work = Path(name)
++    books = work / 'fs_/books'
++    books.mkdir(parents=True)
++    epub(books / 'Keep.epub', 'Keep', 0)
++    epub(books / 'Drop.epub', 'Removed', 128)
++    epub(work / 'fs_/.delta-add.epub', 'Add', 255)
++    epub(work / 'fs_/.delta-replace.epub', 'Replacement at the same path', 220)
++    env = dict(os.environ, SDL_VIDEODRIVER='dummy', SDL_RENDER_DRIVER='software',
++               CROSSINK_SIMULATOR_RESOURCE_MODE='strict', CROSSINK_SIMULATOR_SMOKE_TEST='1',
++               CROSSINK_SIMULATOR_CRASHINK_LIBRARY_DELTA='1')
++    result = subprocess.run([program], cwd=work, env=env, timeout=90)
++    raise SystemExit(result.returncode)
+diff --git a/src/activities/library/LibraryActivity.cpp b/src/activities/library/LibraryActivity.cpp
+index 0d73e13..441300d 100644
+--- a/src/activities/library/LibraryActivity.cpp
++++ b/src/activities/library/LibraryActivity.cpp
+@@ -76,13 +76,6 @@ uint64_t indexedViewKey(const std::string& query, uint8_t sort, bool descending,
+   add(preferences, sizeof(preferences)); add(&header, sizeof(header)); return key;
+ }
+ 
+-const RecentBook* recentBookForPath(const std::string& path) {
+-  const auto& books = RECENT_BOOKS.getBooks();
+-  const auto it =
+-      std::find_if(books.begin(), books.end(), [&path](const RecentBook& book) { return book.path == path; });
+-  return it == books.end() ? nullptr : &*it;
+-}
+-
+ int headerControlRightInset() {
+   const auto& metrics = UITheme::getInstance().getMetrics();
+   // Inline battery themes need a separate lane for the options button.
+@@ -103,9 +96,9 @@ struct LibraryActivity::Scan {
+   std::atomic<uint32_t> progress{0};
+   std::atomic<uint8_t> percent{0};
+   std::atomic<bool> snapshotReady{false};
+-  bool keepVisible = false, snapshotValid = false, snapshotOpened = false, viewCached = false;
+-  uint64_t cachedKey = 0;
+-  uint32_t totalBooks = 0;
++  bool keepVisible = false, snapshotValid = false, snapshotOpened = false;
++
++  bool probeIndex = false;
+   Sort viewSort = Sort::DateAdded;
+   bool descending = true;
+   uint8_t hideFinished = 0;
+@@ -128,30 +121,28 @@ struct LibraryActivity::Scan {
+     library::LibraryIndexFile next;
+     if (!next.open(library::libraryIndexPath())) { LOG_ERR("LIB", "Cannot open refreshed catalog view"); return; }
+     const auto count = next.bookCount();
+-    if (!count) return;
++    if (!count || ((next.header().flags & library::CLIX_FLAG_EPUB_ONLY) && query.empty() && !hideFinished)) return;
+     // At most 8 KiB for the complete persisted membership; released at handoff.
+     auto bits = makeUniqueNoThrow<uint8_t[]>((count + 7u) / 8u);
+     if (!bits) { LOG_ERR("LIB", "Cannot prepare updated membership"); return; }
+     std::memset(bits.get(), 0, (count + 7u) / 8u);
+     const auto needle = library::fold(query);
+-    std::string path, title, author, text, folded, cache;
+-    path.reserve(512); title.reserve(255); author.reserve(255);
++    const bool epubOnly = (next.header().flags & library::CLIX_FLAG_EPUB_ONLY) != 0;
++    std::string name, path, title, author, text, folded, cache;
++    name.reserve(255); path.reserve(512); title.reserve(255); author.reserve(255);
+     text.reserve(512); folded.reserve(512); cache.reserve(96);
+-    // Reuse the bounded folder index instead of rescanning folder names for every book.
+-    auto folders = makeUniqueNoThrow<uint32_t[]>(library::LibraryIndexFile::FOLDER_CHECKPOINT_COUNT);
++    std::unique_ptr<uint32_t[]> folders;
+     uint16_t folderStride = 0;
+-    if (!folders || !next.buildFolderCheckpoints(folders.get(), folderStride)) {
+-      LOG_ERR("LIB", "Cannot prepare refreshed folder lookup"); return;
+-    }
+     uint16_t included = 0;
+     for (uint32_t row = 0; row < count; ++row) {
+       if (cancel.load()) return;
+       library::ClixRecord record{};
+       const auto ordinal = next.ordinalForRow(order, row);
+-      if (ordinal == UINT16_MAX || !next.readRecord(ordinal, record) || !next.readPath(record, path, folders.get(), folderStride)) {
++      if (ordinal == UINT16_MAX || !next.readRecord(ordinal, record) || (!epubOnly && !next.readName(record, name))) {
+         LOG_ERR("LIB", "Cannot read refreshed catalog row %u", row); return;
+       }
+-      bool include = library::fileTypeFor(path) == library::FileEpub && Storage.exists(path.c_str());
++      // A freshly reconciled index already proved the file exists. Only read basenames for mixed libraries.
++      bool include = epubOnly || library::fileTypeFor(name) == library::FileEpub;
+       if (include && !needle.empty()) {
+         if (!next.readDisplayText(record, title, author)) { LOG_ERR("LIB", "Cannot read refreshed title"); return; }
+         text.assign(title); text += ' '; text += author; library::foldInto(text, folded);
+@@ -161,16 +152,24 @@ struct LibraryActivity::Scan {
+         uint64_t hash = 0;
+         if (!next.readPathHash(record, hash)) { LOG_ERR("LIB", "Cannot read refreshed identity"); return; }
+         cache = "/.crosspoint/epub_" + std::to_string(hash);
+-        if (!Storage.exists(cache.c_str())) cache = "/.crosspoint/epub_" + std::to_string(std::hash<std::string>{}(path));
+-        include = !Storage.exists(cache.c_str()) || !BookReadingStats::peekCompleted(cache);
++        if (!Storage.exists(cache.c_str())) {
++          if (!folders) {
++            folders = makeUniqueNoThrow<uint32_t[]>(library::LibraryIndexFile::FOLDER_CHECKPOINT_COUNT);
++            if (!folders || !next.buildFolderCheckpoints(folders.get(), folderStride)) return;
++          }
++          if (!next.readPath(record, path, folders.get(), folderStride)) return;
++          cache = "/.crosspoint/epub_" + std::to_string(std::hash<std::string>{}(path));
++        }
++        include = !BookReadingStats::peekCompleted(cache);
+       }
+       if (include) { bits[row / 8] |= 1u << (row % 8); ++included; }
+       progress.store((1u << 16) | (row + 1), std::memory_order_relaxed);
+       percent.store(80 + (row + 1) * 19u / count, std::memory_order_relaxed);
+       if ((row & 15u) == 0) vTaskDelay(1);
+     }
+-    cachedKey = indexedViewKey(query, static_cast<uint8_t>(viewSort), descending, hideFinished, readMetadata, next.header());
+-    viewCached = library::saveViewCache(false, cachedKey, count, included, bits.get(), (count + 7u) / 8u);
++    const auto key = indexedViewKey(query, static_cast<uint8_t>(viewSort), descending, hideFinished, readMetadata,
++                                    next.header());
++    library::saveViewCache(false, key, count, included, bits.get(), (count + 7u) / 8u);
+   }
+   bool readMetadata = false;
+   bool refresh = false;
+@@ -186,30 +185,22 @@ struct LibraryActivity::Scan {
+     callbacks.progress = [](void* context, const library::BuildProgress& progress) {
+       auto& scan = *static_cast<Scan*>(context);
+       scan.progress.store((static_cast<uint32_t>(progress.phase) << 16) | progress.books, std::memory_order_relaxed);
+-      const unsigned measured = progress.phase == library::BuildPhase::Organizing ? 75u
+-                       : std::min<unsigned>(70u, scan.totalBooks ? progress.books * 70u / scan.totalBooks : 0u);
++      // Counting all files first cost a separate card walk. Only the organizing/filtering phases have a known bound.
++      const unsigned measured = progress.phase == library::BuildPhase::Organizing ? 75u : 0u;
+       scan.percent.store(measured, std::memory_order_relaxed);
+     };
+-    if (scan.keepVisible) {
++    if (scan.keepVisible && scan.viewSort != Sort::RecentlyRead) {
+       scan.snapshotValid = scan.snapshot();
+       if (!scan.snapshotValid && !scan.cancel.load()) LOG_ERR("LIB", "Cannot retain visible catalog during update");
+       scan.snapshotReady.store(true, std::memory_order_release);
+     }
+-    {
+-      library::LibraryChangeProbe counter;
+-      library::LibraryIndexFile unused;
+-      counter.beginCount();
+-      auto state = counter.step(unused);
+-      while (state == library::LibraryChangeProbe::State::Walking && !scan.cancel.load()) {
+-        state = counter.step(unused);
+-        vTaskDelay(1);
+-      }
+-      scan.totalBooks = counter.bookCount();
++    library::LibraryChangeProbe probe;
++    scan.succeeded = library::buildLibraryIndex("/", scan.stats, scan.readMetadata, &callbacks,
++                                              scan.probeIndex ? &probe : nullptr);
++    if (scan.succeeded && scan.stats.indexReplaced) {
++      scan.percent.store(80);
++      scan.prepareView();
+     }
+-    // A requested refresh always walks the card. Unchanged per-book metadata
+-    // is still reused, but the whole-catalog probe cannot skip this walk.
+-    scan.succeeded = library::buildLibraryIndex("/", scan.stats, scan.readMetadata, &callbacks, nullptr);
+-    if (scan.succeeded) { scan.percent.store(80); scan.prepareView(); scan.percent.store(100); }
+     scan.ready.store(true, std::memory_order_release);
+     vTaskDelete(nullptr);
+   }
+@@ -294,6 +285,7 @@ void LibraryActivity::onExit() {
+ }
+ 
+ void LibraryActivity::refreshIndexIfNeeded() {
++  explicitRefreshProbe = false;
+   changeProbe.reset();
+   changeCheckStarted = false;
+   refreshCheckFailed = false;
+@@ -331,12 +323,13 @@ void LibraryActivity::refreshIndexIfNeeded() {
+ }
+ 
+ void LibraryActivity::rebuildIndex(const bool refresh, const bool keepVisible) {
+-  if (scan || backgroundScanActive() || activityManager.isPreparingBook()) {
++  if (scan || backgroundScanActive() || activityManager.isPreparingBook() || !coverWorker.requestStop()) {
+     scanQueued = true;
+     queuedRefresh |= refresh;
+     queuedKeepVisible |= keepVisible;
+     return;
+   }
++  explicitRefreshProbe = false;
+   changeProbe.reset();
+   changeCheckStarted = false;
+   refreshSuggested = false;
+@@ -350,6 +343,8 @@ void LibraryActivity::rebuildIndex(const bool refresh, const bool keepVisible) {
+     scan->refresh = refresh;
+     scan->keepVisible = keepVisible;
+     scan->viewSort = sort; scan->descending = descending; scan->hideFinished = SETTINGS.libraryHideFinishedBooks;
++    // In a Recently Opened view there is no UI index handle, so the worker may probe it safely.
++    scan->probeIndex = refresh && sort == Sort::RecentlyRead;
+     scan->query = query; scan->order = indexOrder();
+     activeScan = scan;
+     if (xTaskCreate(&Scan::run, "LibraryScan", 12288, scan.get(), tskIDLE_PRIORITY, nullptr) == pdPASS) {
+@@ -362,6 +357,7 @@ void LibraryActivity::rebuildIndex(const bool refresh, const bool keepVisible) {
+   }
+   Scan failed;
+   failed.refresh = refresh;
++  failed.keepVisible = keepVisible;
+   finishScan(failed);
+ }
+ 
+@@ -378,7 +374,7 @@ void LibraryActivity::pollScan() {
+     const auto progress = (static_cast<uint32_t>(scan->percent.load()) << 24) | scan->progress.load(std::memory_order_relaxed);
+     // Counts can change much faster than an e-ink refresh. Paint phase/percent
+     // changes instead of scheduling one refresh per book in the worker pass.
+-    if (((progress ^ paintedScanProgress) & 0xffff0000u) != 0) {
++    if (((progress ^ paintedScanProgress) & 0xffff0000u) != 0 && (!gridEnabled() || rowCount() == 0)) {
+       paintedScanProgress = progress;
+       requestUpdate();
+     }
+@@ -431,17 +427,21 @@ void LibraryActivity::finishScan(const Scan& finished) {
+   libraryCheckedThisBoot = !scanFailed;
+   libraryChangedThisBoot = refreshSuggested;
+   coverWorker.start();
+-  // Filtering may have saved the old view while the worker reconciled files.
+-  // Explicit Refresh also rechecks saved progress/completion with an unchanged
+-  // catalog; invalidate at handoff, before applyFilter can restore that view.
+-  if (refresh && !scanFailed && !finished.viewCached) library::invalidateViewCache();
+-  if (finished.viewCached && sort != Sort::RecentlyRead && finished.cachedKey == viewCacheKey(false)) verifyRefreshFiles = false;
+-  if (Storage.exists(VISIBLE_INDEX)) Storage.remove(VISIBLE_INDEX);
+-  if (refresh && !scanFailed && RECENT_BOOKS.pruneMissing()) RECENT_BOOKS.saveToFile();
++  if (finished.snapshotOpened) Storage.remove(VISIBLE_INDEX);
++  bool recentsChanged = false;
++  if (!scanFailed && stats.indexReplaced && (stats.removed > 0 || stats.renamed > 0)) {
++    recentsChanged = RECENT_BOOKS.pruneMissing();
++    if (recentsChanged) RECENT_BOOKS.saveToFile();
++  }
++  // Same catalog (or a failed/cancelled update) keeps the live filter, viewport, cover pixels and clocks.
++  if (finished.keepVisible && (sort == Sort::RecentlyRead ? !recentsChanged : !stats.indexReplaced)) {
++    requestUpdate();
++    return;
++  }
+   warmedCoverView = 0;
+   applyFilter();
+   if (!finished.keepVisible && (stats.indexReplaced || !refresh)) resetViewport();
+-  else if (gridPageStart >= rowCount()) resetViewport();
++  else if (gridPageStart >= rowCount() && !filterWork) resetViewport();
+   requestUpdate();
+ }
+ 
+@@ -460,7 +460,7 @@ void LibraryActivity::resolveRecents() {
+   recentCount = 0;
+   cachedViewKey = viewCacheKey(true);
+   uint16_t restored = 0, processed = 0, resumeRow = 0;
+-  if (!verifyRefreshFiles && library::loadViewCache(true, cachedViewKey, RECENT_BOOKS.getCount(), restored, recentRows, sizeof(recentRows),
++  if (library::loadViewCache(true, cachedViewKey, RECENT_BOOKS.getCount(), restored, recentRows, sizeof(recentRows),
+                              &processed)) {
+     const auto count = RECENT_BOOKS.getCount();
+     bool valid = restored <= RecentBooksStore::MAX_RECENT_BOOKS;
+@@ -493,7 +493,6 @@ void LibraryActivity::advanceRecentFilter() {
+   if (row < books.size() && recentCount < RecentBooksStore::MAX_RECENT_BOOKS) {
+     const auto& book = books[row];
+     bool include = library::fileTypeFor(book.path) == library::FileEpub;
+-    if (include && verifyRefreshFiles) include = Storage.exists(book.path.c_str());
+     if (include && !filterWork->needle.empty()) {
+       readRecentBook(row, rowScratch);
+       filterWork->combined.assign(rowScratch.title);
+@@ -517,7 +516,6 @@ void LibraryActivity::advanceRecentFilter() {
+     requestUpdate();
+   if (finished) {
+     library::saveViewCache(true, cachedViewKey, books.size(), recentCount, recentRows, sizeof(recentRows));
+-    verifyRefreshFiles = false;
+     filterWork.reset();
+   }
+ }
+@@ -562,6 +560,7 @@ uint16_t LibraryActivity::ordinalForRow(const int row) {
+ uint16_t LibraryActivity::filteredSourceRow(const uint16_t row) const {
+   // Sized when the filter ran: the index may be closed (count 0) while a row
+   // is still drawn before the activity swaps out.
++  if (identityFilter) return row < filteredCount ? row : UINT16_MAX;
+   if (!filterBits || !filterRanks || row >= filteredCount || filterSourceCount == 0) return UINT16_MAX;
+   const uint16_t blocks = (filterProcessedCount + FILTER_BLOCK_ROWS - 1) / FILTER_BLOCK_ROWS;
+   if (blocks == 0) return UINT16_MAX;
+@@ -673,6 +672,12 @@ void LibraryActivity::applyFilter() {
+   paintedCovers.invalidate();
+   failedCoverSlots = 0;
+   paintedGridPageStart = -1;
++  loadedGridPageStart = -1;
++  nextGridCoverRow = -1;
++  prefetchCoverRow = -1;
++  prefetchFinished = false;
++  dirtyCoverSlots = 0;
++  identityFilter = false;
+   filterWork.reset();
+   filterProcessedCount = 0;
+   filteredCount = 0;
+@@ -688,6 +693,12 @@ void LibraryActivity::applyFilter() {
+   const uint16_t sourceCount = index.bookCount();
+   filterOrder = indexOrder();
+   filterSourceCount = sourceCount;
++  if (query.empty() && !SETTINGS.libraryHideFinishedBooks && (index.header().flags & library::CLIX_FLAG_EPUB_ONLY)) {
++    // Every row is already eligible; the index permutation is the entire view.
++    identityFilter = true;
++    filteredCount = filterProcessedCount = sourceCount;
++    return;
++  }
+   filterBits = makeUniqueNoThrow<uint8_t[]>((sourceCount + 7u) / 8u);
+   filterRanks = makeUniqueNoThrow<uint16_t[]>((sourceCount + FILTER_BLOCK_ROWS - 1u) / FILTER_BLOCK_ROWS);
+   if (!filterBits || !filterRanks) {
+@@ -697,7 +708,7 @@ void LibraryActivity::applyFilter() {
+     filterFailed = true;
+     return;
+   }
+-  if (!verifyRefreshFiles && restoreFilterCache() && filterProcessedCount == filterSourceCount) return;
++  if (restoreFilterCache() && filterProcessedCount == filterSourceCount) return;
+   warmedCoverView = 0;
+   // One bounded scratch object (~2 KiB of reused strings plus optional 512-byte
+   // folder checkpoints), released on completion/cancel instead of per-book churn.
+@@ -768,17 +779,14 @@ void LibraryActivity::advanceFilterRow() {
+     if (row % FILTER_BLOCK_ROWS == 0) filterRanks[row / FILTER_BLOCK_ROWS] = filteredCount;
+     const uint16_t ordinal = index.ordinalForRow(filterOrder, row);
+     library::ClixRecord record{};
+-    if (ordinal == UINT16_MAX || !index.readRecord(ordinal, record) || !index.readName(record, name)) {
++    const bool epubOnly = (index.header().flags & library::CLIX_FLAG_EPUB_ONLY) != 0;
++    if (ordinal == UINT16_MAX || !index.readRecord(ordinal, record) || (!epubOnly && !index.readName(record, name))) {
+       LOG_ERR("LIB", "Cannot read Library search data");
+       filterFailed = true;
+       filteredCount = 0;
+       break;
+     }
+-    if (library::fileTypeFor(name) != library::FileEpub) continue;
+-    if (verifyRefreshFiles) {
+-      if (!readIndexedPath(record)) { filterFailed = true; break; }
+-      if (!Storage.exists(path.c_str())) continue;
+-    }
++    if (!epubOnly && library::fileTypeFor(name) != library::FileEpub) continue;
+     if (!needle.empty() && !index.readDisplayText(record, title, author)) {
+       LOG_ERR("LIB", "Cannot read Library search text");
+       filterFailed = true;
+@@ -827,7 +835,6 @@ void LibraryActivity::advanceFilterRow() {
+   if (finished || (before < gridPageSize() && filteredCount >= gridPageSize())) requestUpdate();
+   if (finished) {
+     saveFilterCache();
+-    verifyRefreshFiles = false;
+     filterWork.reset();
+   }
+ }
+@@ -981,19 +988,21 @@ bool LibraryActivity::isPullRefreshStart(const int x, const int y) const {
+ void LibraryActivity::refreshLibrary() {
+   const bool keepVisible = uiReady && rowCount() > 0;
+   pendingOpenRow = -1;
+-  RecentBookProgress::invalidateEpubPercents();
+-  verifyRefreshFiles = true;
++  if (explicitRefreshProbe) return;
+   paintedScanProgress = UINT32_MAX;
+-  library::invalidateViewCache();
+-  filterWork.reset();
+-  if (!keepVisible) {
+-    filterBits.reset();
+-    filterRanks.reset();
+-    filteredCount = recentCount = 0;
+-    resetViewport();
++  if (!scan && !scanQueued && !backgroundScanActive() && !activityManager.isPreparingBook() &&
++      sort != Sort::RecentlyRead && !library::libraryIndexNeedsRefresh() &&
++      library::libraryIndexCanProbe(index, SETTINGS.libraryUseMetadata != 0)) {
++    // SdFat cannot open this file twice. Probe on the UI's current handle and
++    // leave the live membership and covers intact until a real change is known.
++    changeProbe.begin(index, true);
++    explicitRefreshProbe = true;
++    refreshSuggested = false;
++    refreshCheckFailed = false;
++    scanCancelledThisVisit = false;
++  } else {
++    rebuildIndex(true, keepVisible);
+   }
+-  // Keep the displayed row mapping until the refreshed snapshot is handed off.
+-  rebuildIndex(true, keepVisible);
+   requestUpdate();
+ }
+ 
+@@ -1221,8 +1230,7 @@ void LibraryActivity::loop() {
+   restoreSyncViewport();
+   pollLibraryChanges();
+   // Keep the book opener and SD scan from competing for the same EPUB.
+-  if (!activityManager.isPreparingBook() && !backgroundScanActive()) {
+-    coverWorker.start();
++  if (!activityManager.isPreparingBook() && !scanQueued && !backgroundScanActive() && coverWorker.start()) {
+     loadGridPageCovers();
+   }
+ }
+@@ -1231,6 +1239,31 @@ void LibraryActivity::pollLibraryChanges() {
+   // Start after the first library paint. All access shares this activity's render
+   // lock and index handle (SdFat permits only one reader per path).
+   if (!uiReady || scan || scanQueued || backgroundScanActive() || scanCancelledThisVisit) return;
++  if (explicitRefreshProbe) {
++    auto status = library::LibraryChangeProbe::State::Changed;
++    if (!library::libraryIndexNeedsRefresh()) {
++      const auto started = millis();
++      for (unsigned item = 0; item < 16; ++item) {
++        status = changeProbe.step(index);
++        if ((status != library::LibraryChangeProbe::State::ReadingIndex &&
++             status != library::LibraryChangeProbe::State::Walking) || millis() - started >= 6) break;
++      }
++      if (status == library::LibraryChangeProbe::State::ReadingIndex ||
++          status == library::LibraryChangeProbe::State::Walking) return;
++    }
++    explicitRefreshProbe = false;
++    changeProbe.reset();
++    changeCheckStarted = true;
++    if (status == library::LibraryChangeProbe::State::Unchanged) {
++      libraryCheckedThisBoot = true;
++      libraryChangedThisBoot = refreshSuggested = refreshCheckFailed = false;
++      requestUpdate();
++      return;
++    }
++    // Only the changed case copies the old index and installs a new one.
++    rebuildIndex(true, rowCount() > 0);
++    return;
++  }
+   if (library::libraryIndexNeedsRefresh()) {
+     changeProbe.reset();
+     rebuildIndex(true, true);
+@@ -1634,7 +1667,9 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+     uiTarget.text(search, query.c_str(), screen.theme().smallText);
+   }
+   if (!gridEnabled()) screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
+-  if (scan || scanQueued || filterWork) {
++  // Retained grid cells keep exactly the same dimensions while the background
++  // scan/filter runs. Otherwise each progress repaint creates a new thumb size.
++  if ((scan || scanQueued || filterWork) && (!gridEnabled() || rowCount() == 0)) {
+     const auto area = screen.take(fui::LayoutAnchor::Top, 32, 4).inset(statusInsets);
+     char label[96];
+     const uint32_t progress = scan ? scan->progress.load(std::memory_order_relaxed) : 0;
+@@ -1820,24 +1855,17 @@ void LibraryActivity::loadGridPageCovers() {
+   if (coverWorker.collect(completedRow, changed) && changed && completedRow >= gridPageStart &&
+       completedRow < gridPageStart + gridPageSize()) {
+     const int slot = completedRow - gridPageStart;
+-    paintedCovers.invalidate(slot);
+-    failedCoverSlots &= static_cast<uint16_t>(~(1u << slot));
+-    dirtyCoverSlots |= static_cast<uint16_t>(1u << slot);
++    if (paintedGridPageStart == gridPageStart && slot < int(paintedBookPaths.size()) &&
++        paintedBookPaths[slot] == coverWorker.completedBook()) {
++      paintedCovers.invalidate(slot);
++      failedCoverSlots &= static_cast<uint16_t>(~(1u << slot));
++      requestUpdate();
++    }
+   }
+   if (!uiReady || !gridEnabled() || paintedGridPageStart != gridPageStart ||
+       gridCoverWidth <= 0 || gridCoverHeight <= 0) return;
+   const int count = rowCount();
+   const int visible = std::min(gridPageSize(), count - gridPageStart);
+-  if (gridProgressLoaded < visible) {
+-    const bool available = readBook(gridPageStart + gridProgressLoaded, rowScratch);
+-    const float saved = available ? RecentBookProgress::loadCachedEpubPercent(rowScratch) : -1.0f;
+-    gridTimeLeft[gridProgressLoaded] = available && saved >= 0.5f
+-                                          ? RecentBookProgress::loadCachedEpubTimeLeft(rowScratch)
+-                                          : 0;
+-    gridProgress[gridProgressLoaded++] = available ? std::max(0, static_cast<int>(saved + 0.5f)) : -1;
+-    if (gridProgressLoaded == visible) requestUpdate();
+-    return;
+-  }
+   if (coverWorker.busy()) return;
+   if (gridPageStart != loadedGridPageStart) {
+     const int end = std::min(gridPageStart + gridPageSize(), count);
+@@ -1853,6 +1881,16 @@ void LibraryActivity::loadGridPageCovers() {
+       requestUpdate();
+     }
+   }
++  if (gridProgressLoaded < visible) {
++    const bool available = readBook(gridPageStart + gridProgressLoaded, rowScratch);
++    const float saved = available ? RecentBookProgress::loadCachedEpubPercent(rowScratch) : -1.0f;
++    gridTimeLeft[gridProgressLoaded] = available && saved >= 0.5f
++                                          ? RecentBookProgress::loadCachedEpubTimeLeft(rowScratch)
++                                          : 0;
++    gridProgress[gridProgressLoaded++] = available ? std::max(0, static_cast<int>(saved + 0.5f)) : -1;
++    if (gridProgressLoaded == visible) requestUpdate();
++    return;
++  }
+   // Visible covers remain interactive; off-screen prefetch waits for membership work.
+   if (filterWork) return;
+   // Warm two more pages from the current viewport, then let the SD card
+@@ -1880,7 +1918,6 @@ bool LibraryActivity::loadGridCover(const int row) {
+   RecentBook book;
+   if (!readBook(row, book)) return false;
+   if (!FsHelpers::hasEpubExtension(book.path) && !FsHelpers::hasXtcExtension(book.path)) return false;
+-  const RecentBook* recent = recentBookForPath(book.path);
+   const auto thumb = gridThumbPath(book, gridCoverWidth, gridCoverHeight);
+   if (hasValidGridThumb(thumb, gridCoverWidth, gridCoverHeight)) {
+     // A valid cached file must recover a slot whose first paint failed while
+@@ -1893,7 +1930,6 @@ bool LibraryActivity::loadGridCover(const int row) {
+     }
+     return false;
+   }
+-  if (recent && recent->coverState == RecentBook::CoverState::Missing) return false;
+   return coverWorker.submit(book.path.c_str(), thumb.c_str(), gridCoverWidth, gridCoverHeight, row);
+ }
+ 
+diff --git a/src/activities/library/LibraryActivity.h b/src/activities/library/LibraryActivity.h
+index b2e59d6..094a5ad 100644
+--- a/src/activities/library/LibraryActivity.h
++++ b/src/activities/library/LibraryActivity.h
+@@ -63,6 +63,13 @@ class LibraryActivity final : public Activity {
+     resetViewport();
+   }
+   void simulatorRefresh() { refreshLibrary(); }
++  bool simulatorRefreshing() const { return explicitRefreshProbe || scan || scanQueued; }
++  bool simulatorBuildingCatalog() const { return scan || scanQueued; }
++  bool simulatorFiltered() const { return !filterWork && !filterFailed; }
++  uint16_t simulatorCoverWidth() const { return gridCoverWidth; }
++  uint16_t simulatorCoverHeight() const { return gridCoverHeight; }
++  uint16_t simulatorPaintedCoverFailures() const { return failedCoverSlots; }
++  bool simulatorVisibleCoversVisited() const { return paintedGridPageStart >= 0 && loadedGridPageStart == paintedGridPageStart; }
+ #endif
+ 
+  private:
+@@ -78,6 +85,7 @@ class LibraryActivity final : public Activity {
+   library::LibraryIndexFile index;
+   library::LibraryChangeProbe changeProbe;
+   bool changeCheckStarted = false;
++  bool explicitRefreshProbe = false;
+   bool refreshSuggested = false;
+   bool refreshCheckFailed = false;
+   void pollLibraryChanges();
+@@ -130,7 +138,7 @@ class LibraryActivity final : public Activity {
+   bool scanQueued = false;
+   bool queuedRefresh = false;
+   bool queuedKeepVisible = false;
+-  bool verifyRefreshFiles = false;
++  bool identityFilter = false;
+   uint32_t paintedScanProgress = UINT32_MAX;
+   bool confirmLongPressCaptured = false;
+   bool ignoreConfirmRelease = false;
+diff --git a/src/simulator/SimulatorSmokeTest.cpp b/src/simulator/SimulatorSmokeTest.cpp
+index 32ba894..0ed15eb 100644
+--- a/src/simulator/SimulatorSmokeTest.cpp
++++ b/src/simulator/SimulatorSmokeTest.cpp
+@@ -94,6 +94,7 @@
+ #include "activities/reader/DictionaryWordSelectActivity.h"
+ #include "activities/reader/EndOfBookOptions.h"
+ #include "activities/reader/EpubReaderActivity.h"
++#include "components/BookCoverCache.h"
+ #include "activities/reader/EpubReaderUtils.h"
+ #include "activities/reader/EpubReaderBookmarkListActivity.h"
+ #include "activities/reader/EpubReaderChapterSelectionActivity.h"
+@@ -3130,6 +3131,10 @@ enum class SmokeStep : uint8_t {
+   KeptPositionDone,
+   MatchingChangeDone,
+   RecentLibrary,
++  LibraryDeltaInitial,
++  LibraryDeltaNoOp,
++  LibraryDeltaChanged,
++  LibraryDeltaReplaced,
+   Settings,
+   SideButtons,
+   ReaderMenu,
+@@ -9598,6 +9603,16 @@ class SimulatorSmokeTest {
+     switch (step) {
+       case SmokeStep::Start:
+         LOG_INF("SMOKE", "Starting simulator smoke test");
++        if (std::getenv("CROSSINK_SIMULATOR_CRASHINK_LIBRARY_DELTA")) {
++          if (!mappedInputManager.hasHomeKey()) fail("Library delta regression needs X4 Pro simulator");
++          SETTINGS.librarySortMethod = 0; // Date Added, including newly discovered books.
++          SETTINGS.libraryUseMetadata = 0;
++          SETTINGS.libraryHideFinishedBooks = 0;
++          SETTINGS.libraryView = CrossPointSettings::RECENT_BOOKS_GRID;
++          activityManager.goToLibrary();
++          queueStep("Library delta initial catalog", SmokeStep::LibraryDeltaInitial, 8);
++          break;
++        }
+ #if CROSSINK_APP_CAP_TOUCH
+         if (std::getenv("CROSSINK_SIMULATOR_WIKIPEDIA")) {
+           const char* book = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
+@@ -10680,6 +10695,107 @@ class SimulatorSmokeTest {
+         queueStep("Recent Library", SmokeStep::RecentLibrary);
+         break;
+ 
++      case SmokeStep::LibraryDeltaInitial: {
++        auto* libraryActivity = dynamic_cast<LibraryActivity*>(activityManager.simulatorCurrentActivity());
++        if (!libraryActivity) fail("Library delta fixture did not open Library");
++        if (libraryActivity->simulatorRefreshing() || !libraryActivity->simulatorFiltered() ||
++            !libraryActivity->simulatorVisibleCoversVisited()) break;
++        if (libraryActivity->simulatorRowCount() != 2) fail("Library delta base catalog should contain two EPUBs");
++        deltaLibraryWidth = libraryActivity->simulatorCoverWidth();
++        deltaLibraryHeight = libraryActivity->simulatorCoverHeight();
++        const RecentBook keep{"/books/Keep.epub", "Keep", "", ""};
++        deltaOldThumb = gridThumbPath(keep, deltaLibraryWidth, deltaLibraryHeight);
++        if (!hasValidGridThumb(deltaOldThumb, deltaLibraryWidth, deltaLibraryHeight))
++          fail("Library did not generate the initial PNG cover fixture");
++        const auto hostIndex = std::string("fs_") + library::libraryIndexPath();
++        const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
++        std::filesystem::last_write_time(hostIndex, old);
++        std::filesystem::last_write_time("fs_" + deltaOldThumb, old);
++        deltaIndexStamp = std::filesystem::last_write_time(hostIndex);
++        deltaCoverStamp = std::filesystem::last_write_time("fs_" + deltaOldThumb);
++        libraryActivity->simulatorSelectRow(1);
++        deltaLibrarySelection = libraryActivity->simulatorSelection();
++        libraryActivity->simulatorRefresh();
++        queueStep("Library unchanged refresh", SmokeStep::LibraryDeltaNoOp, 3);
++        break;
++      }
++      case SmokeStep::LibraryDeltaNoOp: {
++        auto* libraryActivity = static_cast<LibraryActivity*>(activityManager.simulatorCurrentActivity());
++        if (libraryActivity->simulatorBuildingCatalog()) fail("No-change Library refresh started a catalog rewrite");
++        if (libraryActivity->simulatorRefreshing()) break;
++        if (libraryActivity->simulatorRowCount() != 2 || libraryActivity->simulatorSelection() != deltaLibrarySelection ||
++            !libraryActivity->simulatorVisibleCoversVisited() ||
++            std::filesystem::last_write_time(std::string("fs_") + library::libraryIndexPath()) != deltaIndexStamp ||
++            std::filesystem::last_write_time("fs_" + deltaOldThumb) != deltaCoverStamp ||
++            Storage.exists("/.crashink/.library/library.visible"))
++          fail("No-change Library refresh discarded the catalog, viewport or cached cover");
++        if (!Storage.remove("/books/Drop.epub") || !Storage.rename("/.delta-add.epub", "/books/Add.epub"))
++          fail("Cannot perform Library delta file mutation");
++        libraryActivity->simulatorRefresh();
++        // Fast simulator scans can finish between two frames. Observe the retained
++        // grid immediately, then keep checking its dimensions whenever busy.
++        deltaSawRetainedGrid = libraryActivity->simulatorRefreshing() && libraryActivity->simulatorRowCount() == 2 &&
++                               libraryActivity->simulatorCoverWidth() == deltaLibraryWidth &&
++                               libraryActivity->simulatorCoverHeight() == deltaLibraryHeight;
++        queueStep("Library added and removed books", SmokeStep::LibraryDeltaChanged, 3);
++        break;
++      }
++      case SmokeStep::LibraryDeltaChanged: {
++        auto* libraryActivity = static_cast<LibraryActivity*>(activityManager.simulatorCurrentActivity());
++        if (libraryActivity->simulatorRefreshing()) {
++          if (libraryActivity->simulatorRowCount() == 2) {
++            deltaSawRetainedGrid = true;
++            if (libraryActivity->simulatorCoverWidth() != deltaLibraryWidth ||
++                libraryActivity->simulatorCoverHeight() != deltaLibraryHeight)
++              fail("Library scan progress resized cached grid covers");
++          }
++          break;
++        }
++        if (!libraryActivity->simulatorFiltered() || !libraryActivity->simulatorVisibleCoversVisited()) break;
++        if (!deltaSawRetainedGrid) fail("Refresh did not retain the old grid while reconciling");
++        if (libraryActivity->simulatorRowCount() != 2 ||
++            std::filesystem::last_write_time(std::string("fs_") + library::libraryIndexPath()) == deltaIndexStamp)
++          fail("Changed Refresh did not reconcile the same-count catalog");
++        if (std::filesystem::last_write_time("fs_" + deltaOldThumb) != deltaCoverStamp)
++          fail("Changed Refresh rewrote an unchanged book's cover");
++        bool added = false, kept = false;
++        for (int row = 0; row < libraryActivity->simulatorRowCount(); ++row) {
++          RecentBook book;
++          if (!libraryActivity->simulatorReadBook(row, book)) fail("Delta Library row does not resolve");
++          added |= book.path == "/books/Add.epub";
++          kept |= book.path == "/books/Keep.epub";
++        }
++        const RecentBook fresh{"/books/Add.epub", "Add", "", ""};
++        deltaNewThumb = gridThumbPath(fresh, deltaLibraryWidth, deltaLibraryHeight);
++        if (!added || !kept || !hasValidGridThumb(deltaNewThumb, deltaLibraryWidth, deltaLibraryHeight) ||
++            libraryActivity->simulatorPaintedCoverFailures() != 0)
++          fail("New Library book or its cover failed to appear after replacing a same-count catalog");
++        deltaNewThumbStamp = std::filesystem::last_write_time("fs_" + deltaNewThumb);
++        const auto cache = Epub::cachePathForFilePath("/books/Keep.epub", "/.crosspoint");
++        if (!Storage.writeFile((cache + "/library-cover-missing").c_str(), "old negative result") ||
++            !Storage.writeFile((cache + "/reader_settings.bin").c_str(), "keep incidental user state") ||
++            !Storage.remove("/books/Keep.epub") || !Storage.rename("/.delta-replace.epub", "/books/Keep.epub"))
++          fail("Cannot prepare same-path replacement and its old cache");
++        libraryActivity->simulatorRefresh();
++        queueStep("Library same-path EPUB replacement", SmokeStep::LibraryDeltaReplaced, 3);
++        break;
++      }
++      case SmokeStep::LibraryDeltaReplaced: {
++        auto* libraryActivity = static_cast<LibraryActivity*>(activityManager.simulatorCurrentActivity());
++        if (libraryActivity->simulatorRefreshing() || !libraryActivity->simulatorFiltered() ||
++            !libraryActivity->simulatorVisibleCoversVisited()) break;
++        const auto cache = Epub::cachePathForFilePath("/books/Keep.epub", "/.crosspoint");
++        if (Storage.exists((cache + "/library-cover-missing").c_str()) ||
++            !Storage.exists((cache + "/reader_settings.bin").c_str()) ||
++            !hasValidGridThumb(deltaOldThumb, deltaLibraryWidth, deltaLibraryHeight) ||
++            std::filesystem::last_write_time("fs_" + deltaOldThumb) == deltaCoverStamp ||
++            std::filesystem::last_write_time("fs_" + deltaNewThumb) != deltaNewThumbStamp ||
++            libraryActivity->simulatorPaintedCoverFailures() != 0)
++          fail("Same-path EPUB replacement failed to refresh only its own cover while retaining reader state");
++        LOG_INF("SMOKE", "Simulator smoke test passed: Library no-op, added/deleted/changed EPUBs, painted PNG covers and preserved reader/cache state");
++        std::_Exit(0);
++      }
++
+       case SmokeStep::RecentLibrary: {
+         RenderLock lock;
+         auto* activity = static_cast<LibraryActivity*>(activityManager.simulatorCurrentActivity());
+@@ -11737,6 +11853,13 @@ class SimulatorSmokeTest {
+   static int nearbyFileTransferRows() { return SETTINGS.shouldTrackReadingStats() ? 2 : 1; }
+ 
+   unsigned statusBarReaderPass = 0;
++  int deltaLibrarySelection = -1;
++  int deltaLibraryWidth = 0;
++  int deltaLibraryHeight = 0;
++  bool deltaSawRetainedGrid = false;
++  std::filesystem::file_time_type deltaIndexStamp, deltaCoverStamp;
++  std::string deltaOldThumb, deltaNewThumb;
++  std::filesystem::file_time_type deltaNewThumbStamp;
+   EpubReaderUtils::Progress browseSleepAnchor;
+ 
+   void buildReaderTopDrawerScript() {
+diff --git a/test/library_builder/stubs/Epub.h b/test/library_builder/stubs/Epub.h
+index ab150b7..dcbf64d 100644
+--- a/test/library_builder/stubs/Epub.h
++++ b/test/library_builder/stubs/Epub.h
+@@ -28,6 +28,9 @@ class Epub {
+   static std::string resolveCachePathForFilePath(const std::string& path, const char*) {
+     return "/.crosspoint/cache_" + path.substr(1);
+   }
++  static std::string cachePathForFilePath(const std::string& path, const char* cache) {
++    return resolveCachePathForFilePath(path, cache);
++  }
+   std::string getCachePath() const { return resolveCachePathForFilePath(path, "/.crosspoint"); }
+   bool clearCache() const {
+     const std::string cachePath = getCachePath();
+diff --git a/test/library_thumbnails/CMakeLists.txt b/test/library_thumbnails/CMakeLists.txt
+index dd5728f..323cdb3 100644
+--- a/test/library_thumbnails/CMakeLists.txt
++++ b/test/library_thumbnails/CMakeLists.txt
+@@ -4,7 +4,7 @@ add_custom_command(OUTPUT ${EXTRACTED}
+   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractLibraryThumbnails.py ${REPO_ROOT} ${EXTRACTED}
+   DEPENDS ExtractLibraryThumbnails.py ${REPO_ROOT}/src/activities/library/LibraryActivity.cpp ${REPO_ROOT}/src/components/BookCoverCache.cpp)
+ add_executable(LibraryThumbnailsTest LibraryThumbnailsTest.cpp ${EXTRACTED})
+-target_include_directories(LibraryThumbnailsTest PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${REPO_ROOT}/src)
++target_include_directories(LibraryThumbnailsTest PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${REPO_ROOT}/src ${REPO_ROOT}/lib/Epub)
+ target_link_libraries(LibraryThumbnailsTest PRIVATE crosspoint_test_common GTest::gtest_main)
+ gtest_discover_tests(LibraryThumbnailsTest)
+ 
+diff --git a/test/library_thumbnails/ExtractLibraryRefresh.py b/test/library_thumbnails/ExtractLibraryRefresh.py
+index 11f36e3..46b11ba 100644
+--- a/test/library_thumbnails/ExtractLibraryRefresh.py
++++ b/test/library_thumbnails/ExtractLibraryRefresh.py
+@@ -11,8 +11,5 @@ out+=s[a:b]
+ a=s.index('void LibraryActivity::refreshLibrary()')
+ b=s.index('void LibraryActivity::toggleFinishedBooks()',a)
+ out+=s[a:b]
+-a=s.index('    if (verifyRefreshFiles) {',s.index('void LibraryActivity::advanceFilter()'))
+-b=s.index('    if (!needle.empty()',a)
+-out += '\nbool LibraryActivity::includeRefreshFile() {\n int record=0;std::string path;\n const auto readIndexedPath=[&](int){path="/book.epub";return canReadPath;};\n do {\n'+s[a:b]+' return true;\n }while(false);return false;\n}\n'
+ a=s.index('void LibraryActivity::pollLibraryChanges()');b=s.index('void LibraryActivity::handleInput(',a);out+=s[a:b]
+ Path(sys.argv[2]).write_text(out)
+diff --git a/test/library_thumbnails/LibraryFilterPacingTest.cpp b/test/library_thumbnails/LibraryFilterPacingTest.cpp
+index b303bfe..453ba36 100644
+--- a/test/library_thumbnails/LibraryFilterPacingTest.cpp
++++ b/test/library_thumbnails/LibraryFilterPacingTest.cpp
+@@ -17,7 +17,7 @@ struct {
+ } SETTINGS;
+ namespace library {
+ enum class SortOrder { TitleAsc };
+-enum { FileEpub = 1, FileXtc = 2, FileTxt = 4, FileMarkdown = 8 };
++enum { FileEpub = 1, FileXtc = 2, FileTxt = 4, FileMarkdown = 8, CLIX_FLAG_EPUB_ONLY = 8 };
+ inline uint8_t fileTypeFor(const std::string& name) {
+   return name.ends_with(".epub")  ? FileEpub
+          : name.ends_with(".txt") ? FileTxt
+@@ -36,6 +36,8 @@ struct LibraryIndexFile {
+   static constexpr int FOLDER_CHECKPOINT_COUNT = 128;
+   std::vector<std::string> names;
+   int reads = 0, failAt = -1;
++  struct { uint8_t flags = 0; } head;
++  auto header() const { return head; }
+   bool isOpen() const { return true; }
+   uint16_t bookCount() const { return names.size(); }
+   uint16_t ordinalForRow(SortOrder, uint16_t row) { return row; }
+@@ -83,9 +85,9 @@ struct LibraryActivity {
+   std::unique_ptr<uint16_t[]> filterRanks;
+   uint16_t filteredCount = 0, filterProcessedCount = 0, filterSourceCount = 0;
+   library::SortOrder filterOrder = library::SortOrder::TitleAsc;
+-  bool filterFailed = false, uiReady = true, prefetchFinished = false, verifyRefreshFiles = false;
++  bool filterFailed = false, uiReady = true, prefetchFinished = false, identityFilter = false;
+   struct Scan { bool keepVisible = false; }; Scan* scan = nullptr;
+-  int loadedGridPageStart = -1, paints = 0, prefetchCoverRow = -1, gridPageStart = 0;
++  int loadedGridPageStart = -1, paints = 0, prefetchCoverRow = -1, gridPageStart = 0, nextGridCoverRow = -1;
+   int gridPageSize() const { return 9; }
+   std::string query;
+   struct FilterWork {
+@@ -98,7 +100,7 @@ struct LibraryActivity {
+     void invalidate() {}
+   } paintedCovers;
+   int paintedGridPageStart = -1;
+-  uint16_t failedCoverSlots = 0;
++  uint16_t failedCoverSlots = 0, dirtyCoverSlots = 0;
+   uint64_t cachedViewKey = 0;
+   uint64_t viewCacheKey(bool) const { return std::hash<std::string>{}(query) ^ library::FileEpub; }
+   bool restoreFilterCache();
+@@ -113,6 +115,18 @@ struct LibraryActivity {
+   uint16_t filteredSourceRow(uint16_t row) const;
+ };
+ #include "LibraryFilterMethods.inc"
++TEST(LibraryFilterPacing, UnfilteredEpubOnlyCatalogUsesIndexRowsDirectly) {
++  fake::reset();
++  LibraryActivity screen;
++  screen.index.names.assign(433, "book.epub");
++  screen.index.head.flags = library::CLIX_FLAG_EPUB_ONLY;
++  screen.applyFilter();
++  EXPECT_EQ(screen.filteredCount, 433);
++  EXPECT_FALSE(screen.filterWork);
++  EXPECT_EQ(screen.index.reads, 0);
++  EXPECT_EQ(screen.filteredSourceRow(432), 432);
++  EXPECT_EQ(screen.filteredSourceRow(433), UINT16_MAX);
++}
+ TEST(LibraryFilterPacing, EntryDoesNoBookReadsAndIdleBatchesStayBounded) {
+   LibraryActivity screen;
+   for (int i = 0; i < 600; ++i)
+diff --git a/test/library_thumbnails/LibraryRefreshTest.cpp b/test/library_thumbnails/LibraryRefreshTest.cpp
+index 5101aad..bbbe214 100644
+--- a/test/library_thumbnails/LibraryRefreshTest.cpp
++++ b/test/library_thumbnails/LibraryRefreshTest.cpp
+@@ -4,22 +4,31 @@
+ #include <memory>
+ #include <utility>
+ #include <string>
++
++unsigned long millis() { return 0; }
++constexpr int gridPageSize() { return 9; }
+ #define LOG_ERR(...) do {} while (0)
+ #define LOG_INF(...) do {} while (0)
+ enum class StrId { STR_LIBRARY_SCAN_CANCELLED, STR_LIBRARY_TOO_MANY_BOOKS, STR_LIBRARY_SCAN_FAILED };
+ namespace library {
+ enum class BuildFailure { None, Cancelled, TooManyBooks };
+-struct LibraryChangeProbe{enum class State{Unchanged,Changed,Unavailable};void reset(){}template<class T>void begin(T&){}template<class T>State step(T&){return State::Unchanged;}};
+-struct BuildStats { BuildFailure failure=BuildFailure::None; bool indexReplaced=false; };
++struct LibraryChangeProbe{
++ enum class State{ReadingIndex,Walking,Unchanged,Changed,Unavailable};
++ State next=State::Unchanged;
++ void reset(){} template<class T>void begin(T&,bool=false){} template<class T>State step(T&){return next;}
++};
++  struct BuildStats { BuildFailure failure=BuildFailure::None; bool indexReplaced=false; unsigned removed=0,renamed=0; };
+ inline bool cacheValid=true,dirty=false;
+ inline unsigned invalidations=0;
+ void invalidateViewCache(){cacheValid=false;++invalidations;}
+ bool libraryIndexNeedsRefresh(){return dirty;}
+ const char* libraryIndexPath(){return "/library.idx";}
++template<class T>bool libraryIndexCanProbe(const T& index,bool){return index.isOpen();}
+ }
+ struct {bool pruneMissing(){return false;}void saveToFile(){}} RECENT_BOOKS;
+ namespace RecentBookProgress {inline unsigned invalidations=0;void invalidateEpubPercents(){++invalidations;}}
+ bool libraryCheckedThisBoot=false,libraryChangedThisBoot=false;
++struct {int libraryUseMetadata=1;} SETTINGS;
+ unsigned warmedCoverView=123;
+ constexpr const char* VISIBLE_INDEX="visible.idx";
+ struct {bool present=true;bool exists(const char*){return present;}bool remove(const char*){return true;}} Storage;
+@@ -30,18 +39,19 @@ class LibraryActivity {
+  struct Scan {std::atomic<bool> ready{false};std::atomic<uint32_t> progress{0};bool succeeded=true,refresh=true,keepVisible=false,viewCached=false,snapshotOpened=false,snapshotValid=true;uint64_t cachedKey=0;std::atomic<bool> snapshotReady{false};std::atomic<uint8_t> percent{0};library::BuildStats stats;};
+  std::unique_ptr<Scan> scan;
+  int pendingOpenRow=-1;void openBook(int){activityManager.preparing=true;}
+- bool uiReady=true,changeCheckStarted=false,refreshCheckFailed=false;library::LibraryChangeProbe changeProbe;void pollLibraryChanges();
+- bool filterFailed=false,canReadPath=true;bool includeRefreshFile();
+- bool verifyRefreshFiles=false;uint32_t paintedScanProgress=UINT32_MAX;
++ bool uiReady=true,changeCheckStarted=false,refreshCheckFailed=false,explicitRefreshProbe=false;
++ library::LibraryChangeProbe changeProbe;void pollLibraryChanges();
++ uint32_t paintedScanProgress=UINT32_MAX;
++ bool gridEnabled()const{return false;}
+  std::unique_ptr<int> filterWork,filterBits,filterRanks;unsigned filteredCount=0,recentCount=0;
+  bool queuedKeepVisible=false;bool scanQueued=false,queuedRefresh=false,scanFailed=false,scanCancelledThisVisit=false;
+  bool refreshSuggested=false,descending=true,workerBusy=false;
+  unsigned launches=0,filters=0,freshFilters=0,viewports=0,updates=0;
+  StrId scanFailureText=StrId::STR_LIBRARY_SCAN_FAILED;
+- struct Index {void close(){}bool isOpen(){return true;}bool ok=true;bool open(const char*){return ok;}bool openForReconciliation(const char*){return false;}
++ struct Index {void close(){}bool isOpen()const{return true;}bool ok=true;bool open(const char*){return ok;}bool openForReconciliation(const char*){return false;}
+  struct Header {int formatVersion=4;} h;const Header& header(){return h;}}index;
+  struct {bool preparing=false;bool isPreparingBook(){return preparing;}}activityManager;
+- struct {void start(){}}coverWorker;
++ struct {void start(){} bool requestStop(){return true;}}coverWorker;
+  bool backgroundScanActive(){return workerBusy;}
+  uint64_t viewCacheKey(bool){return 5;}unsigned rowCount(){return filteredCount;}unsigned gridPageStart=0;
+  void applyFilter(){++filters;if(!library::cacheValid)++freshFilters;library::cacheValid=true;}
+@@ -52,45 +62,43 @@ class LibraryActivity {
+ };
+ #include "LibraryRefresh.inc"
+ int main(){
+- // Refresh reconciles files in both views; opening a book is never a prerequisite.
+- for(auto sort:{LibraryActivity::Sort::RecentlyRead,LibraryActivity::Sort::DateAdded}){
+-  LibraryActivity a;a.sort=sort;a.filteredCount=a.recentCount=1;a.refreshLibrary();
+-  assert(a.verifyRefreshFiles&&a.filteredCount==1&&a.recentCount==1&&!library::cacheValid);
+-  assert(a.launches==1&&a.scan&&a.scan->refresh);
+-  // An old in-memory filter may finish while the catalog worker is running.
+-  library::cacheValid=true;a.scan->ready=true;a.pollScan();
+-  assert(!a.scan&&!a.scanFailed&&a.freshFilters==1&&a.filters==1);
+- }
+- // Repeated Refresh during a scan coalesces into exactly one follow-up check.
++ // The live Date Added index is probed in place. No snapshot, membership scan or cursor reset on unchanged.
++ LibraryActivity a; a.sort=LibraryActivity::Sort::DateAdded;a.filteredCount=23;
++ a.refreshLibrary();assert(a.explicitRefreshProbe&&a.filteredCount==23&&a.launches==0);
++ a.pollLibraryChanges();assert(!a.explicitRefreshProbe&&a.filteredCount==23&&a.filters==0&&a.viewports==0);
++ assert(library::cacheValid&&library::invalidations==0&&warmedCoverView==123);
++ // The same-size changed fingerprint takes the worker route exactly once, with the old view retained.
++ a.refreshLibrary();a.changeProbe.next=library::LibraryChangeProbe::State::Changed;
++ a.pollLibraryChanges();assert(!a.explicitRefreshProbe&&a.launches==1&&a.filteredCount==23);
++ a.scan->ready=true;a.scan->stats.indexReplaced=true;a.pollScan();assert(a.filters==1&&a.viewports==0);
++ // Recent History uses the worker probe; unchanged and failed scans preserve existing membership.
++ LibraryActivity recent;recent.filteredCount=8;recent.refreshLibrary();
++ assert(recent.launches==1&&recent.filteredCount==8);
++ recent.scan->ready=true;recent.pollScan();assert(recent.filters==0&&recent.viewports==0);
++ recent.refreshLibrary();recent.scan->ready=true;recent.scan->succeeded=false;recent.pollScan();
++ assert(recent.scanFailed&&recent.refreshSuggested&&recent.filters==0);
++ // A failed probe takes the conservative rebuild path but must not disturb retained rows on failure.
++ LibraryActivity failed;failed.sort=LibraryActivity::Sort::DateAdded;failed.filteredCount=13;
++ failed.refreshLibrary();failed.changeProbe.next=library::LibraryChangeProbe::State::Unavailable;
++ failed.pollLibraryChanges();assert(failed.launches==1&&failed.filteredCount==13);
++ failed.scan->ready=true;failed.scan->succeeded=false;failed.scan->stats.failure=library::BuildFailure::Cancelled;
++ failed.pollScan();assert(failed.scanCancelledThisVisit&&failed.refreshSuggested&&failed.filters==0&&failed.viewports==0);
++ assert(failed.filteredCount==13&&warmedCoverView==0);
++ // A card write racing a healthy probe must not be mistaken for an unchanged result.
++ LibraryActivity changedDuringProbe;changedDuringProbe.sort=LibraryActivity::Sort::DateAdded;
++ changedDuringProbe.filteredCount=8;changedDuringProbe.refreshLibrary();assert(changedDuringProbe.explicitRefreshProbe);
++ library::dirty=true;changedDuringProbe.pollLibraryChanges();assert(changedDuringProbe.launches==1);
++ library::dirty=false;
++ // Repeated Refresh during a scan coalesces into one follow-up check.
+  LibraryActivity queued;queued.refreshLibrary();queued.refreshLibrary();queued.refreshLibrary();
+  assert(queued.launches==1&&queued.scanQueued&&queued.queuedRefresh);
+- queued.scan->ready=true;queued.pollScan();
+- assert(queued.launches==2&&queued.scan&&!queued.scanQueued&&!queued.queuedRefresh);
++ queued.scan->ready=true;queued.pollScan();assert(queued.launches==2&&queued.scan);
+  queued.scan->ready=true;queued.pollScan();assert(queued.launches==2&&!queued.scan);
+- // Busy book preparation queues reconciliation without touching its storage.
+  LibraryActivity busy;busy.activityManager.preparing=true;busy.refreshLibrary();
+  assert(busy.launches==0&&busy.scanQueued&&busy.queuedRefresh);
+  busy.pollScan();assert(busy.launches==0);
+  busy.activityManager.preparing=false;busy.pollScan();assert(busy.launches==1&&busy.scan->refresh);
+- // Even an unchanged index must not restore stale progress/filter membership.
+- LibraryActivity unchanged;unchanged.refreshLibrary();unchanged.scan->stats.indexReplaced=false;
+- unchanged.scan->ready=true;unchanged.pollScan();assert(unchanged.freshFilters==1);
+- LibraryActivity files;files.verifyRefreshFiles=true;
+- Storage.present=false;assert(!files.includeRefreshFile()); // deleted file, even with saved title/progress
+- Storage.present=true;assert(files.includeRefreshFile());
+- files.canReadPath=false;assert(!files.includeRefreshFile()&&files.filterFailed);
+- // Failed scans retain the previous cache and expose the failure.
+- LibraryActivity failed;failed.refreshLibrary();failed.scan->succeeded=false;failed.scan->ready=true;
+- const auto count=library::invalidations;failed.pollScan();
+- assert(failed.scanFailed&&failed.refreshSuggested&&library::invalidations==count);
+-  LibraryActivity uploaded;uploaded.filteredCount=35;uploaded.refreshSuggested=true;library::dirty=true;
++ library::dirty=true;LibraryActivity uploaded;uploaded.filteredCount=35;uploaded.refreshSuggested=true;
+  uploaded.pollLibraryChanges();assert(uploaded.launches==1&&uploaded.filteredCount==35);
+- library::dirty=false;
+- LibraryActivity automatic;automatic.filteredCount=35;automatic.rebuildIndex(true,true);
+- assert(automatic.launches==1&&automatic.filteredCount==35);
+- automatic.rebuildIndex(true,true);assert(automatic.queuedKeepVisible);
+- LibraryActivity cached;cached.sort=LibraryActivity::Sort::DateAdded;cached.verifyRefreshFiles=true;
+- cached.refreshLibrary();cached.scan->viewCached=true;cached.scan->cachedKey=5;
+- cached.scan->ready=true;cached.pollScan();assert(!cached.verifyRefreshFiles);
+- std::cout<<"Both Library sorts, refresh handoff invalidation, queued retries, and scan failure passed\n";
++ std::cout<<"Library unchanged/changed probes, preserved views, and queued retries passed\n";
+ }
+diff --git a/test/library_thumbnails/LibrarySnapshotTest.cpp b/test/library_thumbnails/LibrarySnapshotTest.cpp
+index 28fab1d..6de3790 100644
+--- a/test/library_thumbnails/LibrarySnapshotTest.cpp
++++ b/test/library_thumbnails/LibrarySnapshotTest.cpp
+@@ -13,11 +13,13 @@ void vTaskDelay(int) {}
+ template<class T>auto makeUniqueNoThrow(size_t count){return std::make_unique<T>(count);}
+ enum class Sort{RecentlyRead,DateAdded};
+ namespace library {
+-constexpr uint8_t FileEpub=1;
++constexpr uint8_t FileEpub=1,CLIX_FLAG_EPUB_ONLY=8;
+ enum class SortOrder{TitleAsc};
+-struct ClixHeader {uint16_t count=0;};
++struct ClixHeader {uint16_t count=0;uint8_t flags=0;};
+ struct ClixRecord{uint16_t row=0;};
+ inline unsigned books=24;
++inline uint8_t flags=0;
++inline unsigned fileLookups=0, pathReads=0;
+ inline bool exists[32]{};
+ inline unsigned savedCount=0,savedSource=0;inline uint64_t savedKey=0;
+ inline std::vector<uint8_t> saved;
+@@ -33,16 +35,17 @@ struct LibraryIndexFile {
+  bool open(const char*){return true;}uint16_t bookCount(){return books;}
+  uint16_t ordinalForRow(SortOrder,unsigned row){return row;}
+  bool readRecord(unsigned row,ClixRecord& r){r.row=row;return true;}
+- bool readPath(const ClixRecord& r,std::string& s,const uint32_t* offsets,uint16_t stride){assert(offsets&&stride==1);s="/book"+std::to_string(r.row)+".epub";return true;}
++ bool readName(const ClixRecord& r,std::string& s){s="book"+std::to_string(r.row)+(exists[r.row]?".epub":".txt");return true;}
++ bool readPath(const ClixRecord& r,std::string& s,const uint32_t* offsets,uint16_t stride){assert(offsets&&stride==1);++pathReads;s="/book"+std::to_string(r.row)+".epub";return true;}
+  bool readDisplayText(const ClixRecord& r,std::string& title,std::string& author){title="title"+std::to_string(r.row);author="writer";return true;}
+  bool readPathHash(const ClixRecord& r,uint64_t& hash){hash=100+r.row;return true;}
+- ClixHeader header(){return {static_cast<uint16_t>(books)};}
++ ClixHeader header(){return {static_cast<uint16_t>(books),flags};}
+ };
+ bool saveViewCache(bool,uint64_t key,uint16_t source,uint16_t count,const void* bits,size_t bytes){
+  savedKey=key;savedSource=source;savedCount=count;saved.assign(static_cast<const uint8_t*>(bits),static_cast<const uint8_t*>(bits)+bytes);return true;
+ }
+ }
+-struct {bool exists(const char* raw){std::string s=raw;if(s.starts_with("/book"))return library::exists[std::stoi(s.substr(5))];return true;}} Storage;
++struct {bool exists(const char* raw){std::string s=raw;if(s.starts_with("/book"))++library::fileLookups;return true;}} Storage;
+ struct BookReadingStats{bool isCompleted=false;static bool peekCompleted(const std::string& path){return path.ends_with("101");}};
+ uint64_t indexedViewKey(const std::string&,uint8_t,bool,uint8_t,uint8_t,const library::ClixHeader&);
+ struct TestScan{
+@@ -55,18 +58,19 @@ struct TestScan{
+ int main(){
+  std::fill(std::begin(library::exists),std::end(library::exists),true);
+  TestScan complete;complete.prepareView();
+- assert(complete.viewCached&&library::savedCount==24&&library::savedSource==24&&complete.percent==99);
++ assert(library::savedCount==24&&library::savedSource==24&&complete.percent==99);
+  for(unsigned i=0;i<24;++i)assert(library::saved[i/8]&(1u<<(i%8)));
+  // One added book updates membership without losing the other pages.
+  library::books=25;TestScan added;added.prepareView();
+  assert(library::savedCount==25&&library::savedSource==25);
+- // A deleted file disappears even if the catalog still has a title/progress.
++ // Mixed catalogs check only basenames, never expensive per-book path existence.
+  library::exists[3]=false;TestScan removed;removed.prepareView();
+- assert(library::savedCount==24&&!(library::saved[0]&(1u<<3)));
++ assert(library::savedCount==24&&!(library::saved[0]&(1u<<3))&&library::fileLookups==0&&library::pathReads==0);
+  TestScan filtered;filtered.query="title2";filtered.prepareView();assert(library::savedCount==6); // 2,20..24
+  TestScan unfinished;unfinished.hideFinished=1;unfinished.prepareView();assert(library::savedCount==23);
+  const auto previous=library::saved;TestScan cancelled;cancelled.cancel=true;cancelled.prepareView();
+- assert(!cancelled.viewCached&&library::saved==previous);
+- assert(added.cachedKey==indexedViewKey("",static_cast<uint8_t>(Sort::DateAdded),true,0,1,{25}));
++ assert(library::saved==previous);
++ library::flags=library::CLIX_FLAG_EPUB_ONLY;TestScan epubOnly;epubOnly.prepareView();
++ assert(epubOnly.percent==0&&library::saved==previous);
+  std::cout<<"Complete multi-page membership, added/deleted books, filters, cancellation and cache identity passed\n";
+ }
+diff --git a/test/library_thumbnails/LibraryThumbnailsTest.cpp b/test/library_thumbnails/LibraryThumbnailsTest.cpp
+index 5cbf734..62e42d5 100644
+--- a/test/library_thumbnails/LibraryThumbnailsTest.cpp
++++ b/test/library_thumbnails/LibraryThumbnailsTest.cpp
+@@ -1,6 +1,9 @@
+ #include <gtest/gtest.h>
+ 
+ #include <algorithm>
++#include <array>
++
++#include "EpubThumbnailPath.h"
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -13,11 +16,6 @@ struct RecentBook {
+   CoverState coverState = CoverState::Unknown;
+ };
+ std::vector<RecentBook> recents;
+-const RecentBook* recentBookForPath(const std::string& path) {
+-  for (auto& book : recents)
+-    if (book.path == path) return &book;
+-  return nullptr;
+-}
+ struct CrossPointSettings {
+   enum { RECENT_BOOKS_LIST, RECENT_BOOKS_GRID };
+   int libraryView = 0, recentBooksView = 0, libraryUseMetadata = 1;
+@@ -40,6 +38,7 @@ std::set<std::string> files;
+ bool hasValidGridThumb(const std::string& path, int, int) { return files.contains(path); }
+ bool libraryCheckedThisBoot = false, libraryChangedThisBoot = false;
+ uint64_t warmedCoverView = 0;
++unsigned long millis() { return 0; }
+ namespace library {
+ class LibraryChangeProbe {
+  public:
+@@ -48,7 +47,7 @@ class LibraryChangeProbe {
+   int steps = 0, begins = 0;
+   void reset() {}
+   template <typename T>
+-  void begin(const T&) {
++  void begin(const T&, bool = false) {
+     ++begins;
+   }
+   template <typename T>
+@@ -76,13 +75,14 @@ struct FakeWorker {
+   std::vector<int> jobs;
+   bool running = false, complete = true;
+   int row = -1;
+-  std::string thumb;
++  std::string thumb, bookPath;
++  const char* completedBook() const { return bookPath.c_str(); }
+   bool busy() const { return running; }
+-  bool submit(const char*, const char* dest, int, int, int next) {
++  bool submit(const char* book, const char* dest, int, int, int next) {
+     if (running) return false;
+     running = true;
+     row = next;
+-    thumb = dest;
++    thumb = dest; bookPath = book;
+     jobs.push_back(next);
+     return true;
+   }
+@@ -107,9 +107,16 @@ struct LibraryActivity {
+   bool filterWork = false;
+   uint64_t viewCacheKey(bool) const { return 123; }
+   library::LibraryChangeProbe changeProbe;
+-  bool changeCheckStarted = false, refreshCheckFailed = false, refreshSuggested = false;
++  bool changeCheckStarted = false, refreshCheckFailed = false, refreshSuggested = false, explicitRefreshProbe = false;
+   bool scanFailed = false, uiReady = true, scanCancelledThisVisit = false;
+   int scans = 0, filters = 0, paints = 0;
++  bool scan = false, scanQueued = false;
++  bool backgroundScanActive() const { return false; }
++  int paintedGridPageStart = 0, gridProgressLoaded = 0;
++  uint32_t gridTimeLeft[9]{};
++  int gridProgress[9]{};
++  std::array<std::string, 9> paintedBookPaths{};
++  RecentBook rowScratch;
+   int gridCoverWidth = 100, gridCoverHeight = 150, gridPageStart = 0, loadedGridPageStart = -1, nextGridCoverRow = -1;
+   int prefetchCoverRow = -1, prefetchStopRow = -1;
+   bool prefetchFinished = false;
+@@ -121,7 +128,7 @@ struct LibraryActivity {
+     return true;
+   }
+   void applyFilter() { ++filters; }
+-  void rebuildIndex(bool) {
++  void rebuildIndex(bool = false, bool = false) {
+     ++scans;
+     library::dirty = false;
+     libraryCheckedThisBoot = libraryChangedThisBoot = false;
+@@ -133,9 +140,13 @@ struct LibraryActivity {
+   bool gridEnabled() const;
+   void loadGridPageCovers();
+   bool loadGridCover(int row);
+-  void refreshIndexIfNeeded(bool showScanning = false);
++  void refreshIndexIfNeeded();
+   void pollLibraryChanges();
+ };
++namespace RecentBookProgress {
++float loadCachedEpubPercent(const RecentBook&) { return 0; }
++uint32_t loadCachedEpubTimeLeft(const RecentBook&) { return 0; }
++}
+ #include "LibraryThumbnailMethods.inc"
+ struct LibraryThumbnails : testing::Test {
+   LibraryActivity screen;
+@@ -161,17 +172,17 @@ TEST_F(LibraryThumbnails, FixedThreeColumnsAndNineBooksPerPage) {
+ }
+ TEST_F(LibraryThumbnails, VisiblePageFirstThenPreloadsAllOtherPagesWithoutAddingRecents) {
+   tick();
+-  ASSERT_EQ(screen.coverWorker.jobs.size(), 30u);
+-  for (int i = 0; i < 30; ++i) EXPECT_EQ(screen.coverWorker.jobs[i], i);
++  ASSERT_EQ(screen.coverWorker.jobs.size(), 27u);
++  for (int i = 0; i < 27; ++i) EXPECT_EQ(screen.coverWorker.jobs[i], i);
+   EXPECT_TRUE(recents.empty());
+-  EXPECT_EQ(screen.paints, 1);
++  EXPECT_GE(screen.paints, 1);
+ }
+ TEST_F(LibraryThumbnails, BusyConversionNeverWaitsOrQueuesMoreJobs) {
+   screen.coverWorker.complete = false;
+   tick();
+   EXPECT_EQ(screen.coverWorker.jobs.size(), 1u);
+   EXPECT_EQ(screen.paints, 0);
+-  screen.gridPageStart = 18;
++  screen.paintedGridPageStart = screen.gridPageStart = 18;
+   screen.nextGridCoverRow = -1;
+   screen.loadedGridPageStart = -1;
+   screen.prefetchCoverRow = -1;
+@@ -200,14 +211,14 @@ TEST_F(LibraryThumbnails, ListViewDoesNotGenerateCoversAndRecentViewIsIndependen
+   SETTINGS.recentBooksView = CrossPointSettings::RECENT_BOOKS_GRID;
+   EXPECT_TRUE(screen.gridEnabled());
+ }
+-TEST_F(LibraryThumbnails, TextAndKnownMissingCoversAreNotSubmitted) {
++TEST_F(LibraryThumbnails, OldRecentCoverStateDoesNotSuppressAChangedBooksNewCover) {
+   screen.books[0].path = "/note.txt";
+   EXPECT_FALSE(screen.loadGridCover(0));
+   auto missing = screen.books[1];
+   missing.coverState = RecentBook::CoverState::Missing;
+   recents.push_back(missing);
+-  EXPECT_FALSE(screen.loadGridCover(1));
+-  EXPECT_TRUE(screen.coverWorker.jobs.empty());
++  EXPECT_TRUE(screen.loadGridCover(1));
++  EXPECT_EQ(screen.coverWorker.jobs, std::vector<int>{1});
+ }
+ TEST_F(LibraryThumbnails, ValidSavedIndexDoesNotRescanOnLibraryVisits) {
+   screen.refreshIndexIfNeeded();

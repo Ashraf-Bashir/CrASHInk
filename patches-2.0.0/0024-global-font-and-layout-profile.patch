@@ -1,0 +1,471 @@
+diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
+index 56637a0..84dc69b 100644
+--- a/lib/I18n/translations/english.yaml
++++ b/lib/I18n/translations/english.yaml
+@@ -270,6 +270,7 @@ STR_LIGHT_MODE: "Light Mode"
+ STR_SAFE_MODE: "Safe Mode"
+ STR_LINE_SPACING: "Line Spacing"
+ STR_READER_FONT: "Reader Font"
++STR_READING_GLOBAL_DEFAULTS: "Global defaults"
+ STR_READING_PRESETS: "Profiles"
+ STR_SAVE_READING_PRESET: "Save as profile"
+ STR_MANAGE_READING_PRESETS: "Manage profiles"
+diff --git a/scripts/run_crashink_reading_presets_smoke.py b/scripts/run_crashink_reading_presets_smoke.py
+index 417f206..d2b81ed 100644
+--- a/scripts/run_crashink_reading_presets_smoke.py
++++ b/scripts/run_crashink_reading_presets_smoke.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Exercise the actual X4 Pro Font drawer, preset chooser, and naming keyboard."""
++"""Exercise X4 Pro Profiles, inherited settings, and book-only persistence."""
+ 
+ import argparse
+ import json
+@@ -15,6 +15,12 @@ DEFAULT_BOOK = ROOT / "test" / "epubs" / "test_reader_rendering_matrix.epub"
+ # Open the Font drawer, scroll its list, and tap the final row.
+ PRESET_MENU = ("CONFIRM", "SWIPE:0.54,0.83,0.54,0.60,130", "TAP:0.50,0.85,75")
+ PRESET_FIELDS = ("family", "size", "line", "word", "character", "vertical", "horizontal", "paragraphGap")
++# Versioned reader_settings.v2.bin markers; see writeBookReaderSettings() and
++# the per-field override bits in EpubReaderActivity.cpp.
++BOOK_AUTO_TURN, BOOK_RENDER_MODE, BOOK_DICTIONARY = 2, 4, 8
++IMAGE_DISPLAY, INDEXING, IMAGE_CONTRAST = 1 << 12, 1 << 17, 1 << 27
++MASK_OFFSET = 153
++GLOBAL_DEFAULTS = "TAP:0.50,0.433,75"  # Four rows once a custom profile exists.
+ 
+ 
+ def exercise_presets(program: Path, work: Path) -> None:
+@@ -30,7 +36,7 @@ def exercise_presets(program: Path, work: Path) -> None:
+         "extraParagraphSpacing": 0, "frontlightOn": 1, "frontlightBrightness": 27, "frontlightWarmth": 63,
+     }))
+ 
+-    def run(name: str, inputs: tuple[str, ...], *expected: str) -> str:
++    def run(name: str, inputs: tuple[str, ...], *expected: str, failure: bool = False) -> str:
+         # QUIT preserves simulated flash/SD, but is not a normal reader-exit
+         # gesture. Set an ordinary wake route and clear boot loop detection.
+         state = json.loads(state_path.read_text()) if state_path.exists() else {}
+@@ -41,16 +47,22 @@ def exercise_presets(program: Path, work: Path) -> None:
+         events = [f"{1000 + i * 325}:{entry}" if ":" in entry else f"{1000 + i * 325}:{entry}:75"
+                   for i, entry in enumerate(inputs)]
+         events.append(f"{1600 + len(inputs) * 325}:QUIT")
+-        env.update(SDL_VIDEODRIVER="dummy", CROSSPOINT_SIM_WAKE_REASON="power",
++        env.update(SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software", CROSSPOINT_SIM_WAKE_REASON="power",
+                    CROSSPOINT_SIM_INPUT_SCRIPT=";".join(events))
+         result = subprocess.run([str(program)], cwd=work, env=env, text=True, capture_output=True, timeout=30)
+         log = result.stdout + result.stderr
+         missing = [line for line in expected if line not in log]
+-        if result.returncode or missing or "[ERR] [PRST]" in log:
++        if result.returncode or missing or ("[ERR] [PRST]" in log) != failure:
+             raise AssertionError(f"{name}: return={result.returncode} missing={missing}\n{log}")
+         return log
+ 
+-    run("create", (*PRESET_MENU, "TAP:0.50,0.532,75", "TAP:0.065,0.638,75", "TAP:0.91,0.944,75"),
++    run("inherited_noop", (*PRESET_MENU, "TAP:0.50,0.499,75"),
++        "Entering activity: ReadingPresets", "Exiting activity: ReadingPresets")
++    assert not list(config.glob("epub_*/reader_settings.v2.bin"))
++    assert not preset_path.exists()
++    print("PASS: built-in entry is first and usable before any custom profile")
++
++    run("create", (*PRESET_MENU, "TAP:0.50,0.565,75", "TAP:0.065,0.638,75", "TAP:0.91,0.944,75"),
+         "Entering activity: EpubReaderDrawer", "Entering activity: ReadingPresets",
+         "Entering activity: KeyboardEntry", "Exiting activity: KeyboardEntry")
+     saved_presets = json.loads(preset_path.read_text())["presets"]
+@@ -69,7 +81,7 @@ def exercise_presets(program: Path, work: Path) -> None:
+                    screenMarginVertical=5, screenMarginHorizontal=8,
+                    frontlightOn=0, frontlightBrightness=69, frontlightWarmth=12)
+     settings_path.write_text(json.dumps(changed))
+-    log = run("apply", ("SWIPE:0.82,0.61,0.25,0.61,125", *PRESET_MENU, "TAP:0.50,0.466,75"),
++    log = run("apply", ("SWIPE:0.82,0.61,0.25,0.61,125", *PRESET_MENU, "TAP:0.50,0.499,75"),
+               "Entering activity: ReadingPresets", "Exiting activity: ReadingPresets", "Resolved visible text offset")
+     offsets = re.findall(r"Resolved visible text offset (\d+) to page (\d+)", log)
+     assert offsets and int(offsets[-1][0]) > 0, offsets
+@@ -86,11 +98,85 @@ def exercise_presets(program: Path, work: Path) -> None:
+     assert tuple(layout) == (1, 14, 115, 6, 0, 13, 17), tuple(layout)
+     print(f"PASS: restart and apply; retained source offset {offsets[-1][0]}, saved book style and device frontlight")
+ 
+-    run("delete", (*PRESET_MENU, "TAP:0.50,0.597,75", "TAP:0.50,0.532,75",
++    # Put independent overrides in the same file. A destructive unlink or
++    # whole-file reset would lose these even if the rendered font looked fixed.
++    book_path = saved[0]
++    book = bytearray(book_path.read_bytes())
++    original_mask = int.from_bytes(book[MASK_OFFSET:MASK_OFFSET + 4], "little")
++    assert original_mask != 0
++    book[1] |= BOOK_AUTO_TURN | BOOK_DICTIONARY | BOOK_RENDER_MODE
++    book[2:4] = (44).to_bytes(2, "little")
++    book[4] = 1
++    book[17] = 1
++    book[23] = 0
++    book[88:98] = b"Dictionary"
++    book[152] = 11
++    unrelated_mask = IMAGE_DISPLAY | INDEXING | IMAGE_CONTRAST
++    book[MASK_OFFSET:MASK_OFFSET + 4] = (original_mask | unrelated_mask).to_bytes(4, "little")
++    # Emit the real v18 layout: add word-hold action before the former v16
++    # trailing font weight/invert-image fields, followed by image appearance.
++    assert book[0] == 16 and len(book) == 168, (book[0], len(book))
++    book[0] = 18
++    book[163:163] = bytes([1])
++    book[166] = 147
++    book_path.write_bytes(book)
++
++    before_reset_global = settings_path.read_bytes()
++    before_reset_profiles = preset_path.read_bytes()
++    temporary = book_path.with_name(book_path.name + ".tmp")
++    backup = book_path.with_name(book_path.name + ".bak")
++    temporary.mkdir()
++    run("blocked_reset", (*PRESET_MENU, GLOBAL_DEFAULTS),
++        "Could not restore the global reading profile", failure=True)
++    assert book_path.read_bytes() == book
++    assert settings_path.read_bytes() == before_reset_global
++    if temporary.exists():
++        temporary.rmdir()
++    # Simulate reboot in the middle of swapping the records, with only the old
++    # file in its backup slot. The next valid reset must be able to recover it.
++    book_path.rename(backup)
++
++    log = run("reset", ("SWIPE:0.82,0.61,0.25,0.61,125", *PRESET_MENU, GLOBAL_DEFAULTS),
++              "Entering activity: ReadingPresets", "Exiting activity: ReadingPresets", "Resolved visible text offset")
++    offsets = re.findall(r"Resolved visible text offset (\d+) to page (\d+)", log)
++    assert len(offsets) >= 2 and int(offsets[-1][0]) > 0, log
++    reset_record = book_path.read_bytes()
++    assert int.from_bytes(reset_record[MASK_OFFSET:MASK_OFFSET + 4], "little") == unrelated_mask
++    assert tuple(reset_record[5:12]) == (0, 16, 104, 0, 0, 5, 8)
++    assert reset_record[1:5] == book[1:5]
++    assert reset_record[17] == book[17] and reset_record[23] == book[23]
++    assert reset_record[88:153] == book[88:153]
++    assert reset_record[163] == 1 and reset_record[166] == 147
++    assert not backup.exists() and not temporary.exists()
++    assert settings_path.read_bytes() == before_reset_global
++    assert preset_path.read_bytes() == before_reset_profiles
++    print(f"PASS: restored current defaults at {offsets[-1][0]}; rollback and unrelated data preserved")
++
++    # A later edit to global defaults must show up after restarting; copying
++    # today's defaults into the override file is not inheritance. The saved
++    # custom profile exposes the new live reader values for independent checking.
++    changed = json.loads(settings_path.read_text())
++    changed.update(fontFamily=0, fontSize=20, lineHeightPercent=119, wordSpacing=5, characterSpacing=9,
++                   screenMarginVertical=11, screenMarginHorizontal=15)
++    settings_path.write_text(json.dumps(changed))
++    run("inherit_after_restart", (*PRESET_MENU, "TAP:0.50,0.565,75",
++              "TAP:0.155,0.638,75", "TAP:0.91,0.944,75"),
++        "Entering activity: KeyboardEntry", "Exiting activity: KeyboardEntry")
++    saved_presets = json.loads(preset_path.read_text())["presets"]
++    assert len(saved_presets) == 2, saved_presets
++    second = saved_presets[1]
++    assert second["name"] == "2", second
++    assert tuple(second[key] for key in PRESET_FIELDS) == (0, 20, 119, 5, 9, 11, 15, 0), second
++    assert book_path.read_bytes() == reset_record
++    print("PASS: restart follows later global font and spacing changes without rewriting book settings")
++
++    # Only the two saved profiles appear in Manage; the first row is the first
++    # custom profile, not the built-in row. Deleting it leaves the second intact.
++    run("delete", (*PRESET_MENU, "TAP:0.50,0.664,75", "TAP:0.50,0.499,75",
+                    "TAP:0.50,0.597,75", "TAP:0.50,0.50,75"),
+         "Entering activity: Confirmation", "Exiting activity: Confirmation")
+-    assert json.loads(preset_path.read_text())["presets"] == []
+-    print("PASS: manage and delete confirmed preset")
++    assert [item["name"] for item in json.loads(preset_path.read_text())["presets"]] == ["2"]
++    print("PASS: Manage lists only custom presets; built-in defaults cannot be deleted")
+ 
+ 
+ def main() -> None:
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index b35cdce..4437fc3 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -11,6 +11,7 @@
+ #include "BookImageViewerActivity.h"
+ 
+ #include <Arduino.h>
++#include <AtomicFile.h>
+ #include <BidiUtils.h>
+ #include <BookKey.h>
+ #if FREEINK_DEVICE_X4PRO
+@@ -1594,6 +1595,10 @@ constexpr uint32_t readerSettingBit(size_t index) { return 1U << (index < 19 ? i
+ constexpr uint32_t READER_FONT_OVERRIDES = (1U << 0) | (1U << 1) | SD_FONT_FAMILY_OVERRIDE;
+ constexpr uint32_t IMAGE_GRAYSCALE_OVERRIDE = 1U << 18;
+ constexpr uint32_t READER_LAYOUT_SETTING_OVERRIDES = ((1U << 25) - 1) & ~((1U << 11) | IMAGE_GRAYSCALE_OVERRIDE | TEXT_DARKNESS_OVERRIDE | TWO_TONE_TEXT_AA_OVERRIDE);
++// All text and page layout settings, but not the image, parsing or indexing policy.
++constexpr uint32_t READER_LAYOUT_RESET_OVERRIDES =
++    (READER_LAYOUT_SETTING_OVERRIDES & ~(readerSettingBit(12) | readerSettingBit(17))) |
++    readerSettingBit(11) | TEXT_WEIGHT_OVERRIDE | TEXT_DARKNESS_OVERRIDE | TWO_TONE_TEXT_AA_OVERRIDE;
+ constexpr uint32_t SAFE_MODE_SETTING_OVERRIDES = (1U << 9) | (1U << 15) | (1U << 16);
+ 
+ uint32_t changedReaderSettingsMask(const ReaderSettingsSnapshot& current, const ReaderSettingsSnapshot& global) {
+@@ -1685,6 +1690,19 @@ bool writeReaderSettingsSnapshot(FsFile& file, const EpubReaderActivity::ReaderS
+          writeExact(file, in.sdFontFamilyName, sizeof(in.sdFontFamilyName));
+ }
+ 
++const atomic_file::Operations BOOK_READER_FILE_OPS{
++    nullptr,
++    [](void*, const char* path) { return Storage.exists(path); },
++    [](void*, const char* path) { return Storage.remove(path); },
++    [](void*, const char* from, const char* to) { return Storage.rename(from, to); },
++};
++
++bool recoverBookReaderSettings(const std::string& path, const std::string& backup) {
++  if (atomic_file::recover(BOOK_READER_FILE_OPS, path.c_str(), backup.c_str())) return true;
++  LOG_ERR("ERS", "Could not recover previous book settings");
++  return false;
++}
++
+ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
+                                                   EpubReaderActivity::BookSettingsReadStatus* status = nullptr) {
+   using ReadStatus = EpubReaderActivity::BookSettingsReadStatus;
+@@ -1696,9 +1714,11 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
+   data.dictionarySdFontFamilyName[sizeof(data.dictionarySdFontFamilyName) - 1] = '\0';
+   data.dictionaryFontPointSize = SETTINGS.dictionaryFontPointSize;
+ 
++  const std::string path = cachePath + READER_SETTINGS_FILE_NAME;
++  if (!recoverBookReaderSettings(path, path + ".bak")) return data;
+   FsFile file;
+-  if (!Storage.openFileForRead("ERS", cachePath + READER_SETTINGS_FILE_NAME, file)) {
+-    if (status && !Storage.exists((cachePath + READER_SETTINGS_FILE_NAME).c_str())) *status = ReadStatus::Missing;
++  if (!Storage.openFileForRead("ERS", path, file)) {
++    if (status && !Storage.exists(path.c_str())) *status = ReadStatus::Missing;
+     return data;
+   }
+ 
+@@ -1866,13 +1886,7 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
+   return data;
+ }
+ 
+-bool saveBookReaderSettingsFile(const std::string& cachePath, const BookReaderSettingsData& data) {
+-  FsFile file;
+-  if (!Storage.openFileForWrite("ERS", cachePath + READER_SETTINGS_FILE_NAME, file)) {
+-    LOG_ERR("ERS", "Could not open reader settings file for write");
+-    return false;
+-  }
+-
++bool writeBookReaderSettings(FsFile& file, const BookReaderSettingsData& data, const bool writeCurrentVersion) {
+   uint8_t flags = 0;
+   if (data.readerSettingsOverrideMask != 0) flags |= READER_SETTINGS_FLAG_CUSTOM;
+   if (data.hasSafeModeOverride) flags |= READER_SETTINGS_FLAG_SAFE_MODE;
+@@ -1886,10 +1900,10 @@ bool saveBookReaderSettingsFile(const std::string& cachePath, const BookReaderSe
+   normalizedReaderSettings.epubRenderMode = normalizeRenderModeRaw(data.renderMode);
+   // Keep version 16 readable by older firmware when the book has no long-press override.
+   const bool hasWordHoldOverride = data.wordHoldAction <= CrossPointSettings::WORD_HOLD_ASK;
++  const bool currentVersion = hasWordHoldOverride || writeCurrentVersion;
+   const uint8_t version =
+-      hasWordHoldOverride ? READER_SETTINGS_FILE_VERSION : PRE_WORD_HOLD_ACTION_READER_SETTINGS_FILE_VERSION;
+-  const bool ok =
+-      writeU8(file, version) && writeU8(file, flags) && writeU16(file, clampedSeconds) &&
++      currentVersion ? READER_SETTINGS_FILE_VERSION : PRE_WORD_HOLD_ACTION_READER_SETTINGS_FILE_VERSION;
++  return writeU8(file, version) && writeU8(file, flags) && writeU16(file, clampedSeconds) &&
+       writeU8(file, normalizeRenderModeRaw(data.renderMode)) &&
+       writeReaderSettingsSnapshot(file, normalizedReaderSettings) &&
+       writeExact(file, data.dictionarySdFontFamilyName, sizeof(data.dictionarySdFontFamilyName)) &&
+@@ -1902,15 +1916,36 @@ bool saveBookReaderSettingsFile(const std::string& cachePath, const BookReaderSe
+       writeU8(file, normalizedReaderSettings.textDarkness <= 2 ? normalizedReaderSettings.textDarkness : 0) &&
+       writeU8(file, normalizedReaderSettings.twoToneTextAA != 0) &&
+       writeU8(file, normalizedReaderSettings.ruledLines <= 3 ? normalizedReaderSettings.ruledLines : 0) &&
+-      (!hasWordHoldOverride || writeU8(file, data.wordHoldAction)) &&
++      (!currentVersion || writeU8(file, data.wordHoldAction)) &&
+       writeU8(file, normalizedReaderSettings.textWeight) && writeU8(file, normalizedReaderSettings.invertImagesDark) &&
+       writeU8(file, normalizedReaderSettings.imageContrast) && writeU8(file, normalizedReaderSettings.transparentImageBackground) &&
+       writeU8(file, normalizedReaderSettings.monochromeImages);
+-  file.close();
+-  if (!ok) {
+-    LOG_ERR("ERS", "Short write saving reader settings");
++}
++
++enum class BookReaderSettingsWrite { Compatible, AtomicLayoutReset };
++
++bool saveBookReaderSettingsFile(const std::string& cachePath, const BookReaderSettingsData& data,
++                                const BookReaderSettingsWrite mode = BookReaderSettingsWrite::Compatible) {
++  const std::string path = cachePath + READER_SETTINGS_FILE_NAME;
++  const bool atomic = mode == BookReaderSettingsWrite::AtomicLayoutReset;
++  const std::string backup = path + ".bak";
++  if (!recoverBookReaderSettings(path, backup)) return false;
++  const std::string writePath = atomic ? path + ".tmp" : path;
++  FsFile file;
++  if (!Storage.openFileForWrite("ERS", writePath, file)) {
++    LOG_ERR("ERS", "Could not open reader settings file for write");
++    return false;
+   }
+-  return ok;
++  const bool ok = writeBookReaderSettings(file, data, /*writeCurrentVersion=*/atomic);
++  const bool synced = ok && (!atomic || file.sync());
++  const bool closed = file.close();
++  if (synced && closed && (!atomic || atomic_file::publish(BOOK_READER_FILE_OPS, path.c_str(), writePath.c_str(),
++                                                          backup.c_str()))) {
++    return true;
++  }
++  if (atomic) Storage.remove(writePath.c_str());
++  LOG_ERR("ERS", "Could not save reader settings");
++  return false;
+ }
+ 
+ bool saveBookRenderModeForCache(const std::string& cachePath, const uint8_t renderMode) {
+@@ -2002,6 +2037,7 @@ bool EpubReaderActivity::saveBookRenderMode(const std::string& filePath, const u
+ bool EpubReaderActivity::resetBookReaderSettings(const std::string& filePath) {
+   Epub epub(filePath, "/.crosspoint");
+   const std::string settingsPath = epub.getCachePath() + READER_SETTINGS_FILE_NAME;
++  if (!recoverBookReaderSettings(settingsPath, settingsPath + ".bak")) return false;
+   if (!Storage.exists(settingsPath.c_str())) {
+     return true;
+   }
+@@ -2658,6 +2694,51 @@ void EpubReaderActivity::saveCurrentBookReaderSettings() {
+   initialBookReaderSettings.readerSettings = currentSettings;
+ }
+ 
++bool EpubReaderActivity::useGlobalReadingProfile() {
++  RenderLock lock(*this);
++  // Even a currently matching override must be removed so this book follows later edits.
++  if (!(initialBookReaderSettings.readerSettingsOverrideMask & READER_LAYOUT_RESET_OVERRIDES)) return true;
++
++  if (section && section->isBuilding()) section->releaseBuildFile();
++  auto status = BookSettingsReadStatus::Invalid;
++  auto stored = loadBookReaderSettingsFile(epub->getCachePath(), &status);
++  if (status != BookSettingsReadStatus::Loaded) return false;
++
++  stored.readerSettingsOverrideMask &= ~READER_LAYOUT_RESET_OVERRIDES;
++  stored.hasCustomReaderSettings = stored.readerSettingsOverrideMask != 0;
++  applyReaderSettingsOverrides(stored.readerSettings, globalReaderSettingsBeforeBook, READER_LAYOUT_RESET_OVERRIDES);
++  if (!saveBookReaderSettingsFile(epub->getCachePath(), stored, BookReaderSettingsWrite::AtomicLayoutReset)) return false;
++
++  ReaderSettingsSnapshot before;
++  captureReaderSettings(before);
++  ReaderSettingsSnapshot inherited = before;
++  applyReaderSettingsOverrides(inherited, globalReaderSettingsBeforeBook, READER_LAYOUT_RESET_OVERRIDES);
++  applyReaderSettings(inherited);
++  if (stored.hasSafeModeOverride) applySafeModeReaderSettings();
++
++  bookHasCustomReaderSettings = stored.hasCustomReaderSettings;
++  initialBookReaderSettings.hasCustomReaderSettings = stored.hasCustomReaderSettings;
++  initialBookReaderSettings.readerSettingsOverrideMask = stored.readerSettingsOverrideMask;
++
++  captureReaderSettings(inherited);
++  const auto changed = changedReaderSettingsMask(inherited, before) & READER_LAYOUT_RESET_OVERRIDES;
++  if (changed & (READER_FONT_OVERRIDES | SAFE_MODE_SETTING_OVERRIDES)) {
++    // A missing inherited SD family may fall back on this device, but this
++    // action must never rewrite the global font choice or add a new book override.
++    sdFontSystem.setSettingsPersistenceCallback([](void*) {}, nullptr);
++    ensureReaderSdFontLoaded(renderer, epub.get());
++    sdFontSystem.setSettingsPersistenceCallback(persistReaderSdFontSettingsForBook, this);
++    captureReaderSettings(inherited);
++  }
++  applyReaderSettingsOverrides(initialBookReaderSettings.readerSettings, inherited, READER_LAYOUT_RESET_OVERRIDES);
++  if (changed & (READER_LAYOUT_SETTING_OVERRIDES | TEXT_WEIGHT_OVERRIDE)) {
++    prepareCurrentSectionForRelayout();
++    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
++    section.reset();
++  }
++  return true;
++}
++
+ void EpubReaderActivity::saveDictionaryFontForBook(const char* familyName, const uint8_t pointSize) {
+   if (!epub) return;
+ 
+@@ -4776,11 +4857,21 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+       pauseReadingPaceTimer("reading_presets");
+       startActivityForResult(std::move(activity), [this, selected, returnToReaderMenu](const ActivityResult& result) {
+         resumeReadingPaceTimer("reading_presets_return");
+-        if (result.isCancelled || !std::holds_alternative<OptionSelectionResult>(result.data)) {
++        const auto* choice = std::get_if<OptionSelectionResult>(&result.data);
++        if (result.isCancelled || !choice) {
+           if (returnToReaderMenu) openReaderMenu();
+           else requestUpdate();
+           return;
+         }
++        if (choice->index == readingPresets::GLOBAL_DEFAULTS_SELECTION) {
++          if (!useGlobalReadingProfile()) {
++            LOG_ERR("PRST", "Could not restore the global reading profile");
++            drawToast(renderer, tr(STR_READING_PRESET_APPLY_FAILED));
++            delay(900);
++          }
++          requestUpdate();
++          return;
++        }
+         StrId error = StrId::STR_NONE_OPT;
+         {
+           RenderLock lock(*this);
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index 6b32d52..359c726 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -662,6 +662,7 @@ class EpubReaderActivity final : public Activity {
+   void startClipSelection(const DictionaryClippingRequest* dictionaryRequest = nullptr,
+                           bool ignoreInitialBackRelease = false);
+   void resetReadingPaceData();
++  bool useGlobalReadingProfile();
+   void captureGlobalReaderSettings();
+   void restoreGlobalReaderSettings();
+   void loadBookReaderSettings();
+diff --git a/src/activities/reader/ReadingPresetsActivity.cpp b/src/activities/reader/ReadingPresetsActivity.cpp
+index 03cd951..df43a63 100644
+--- a/src/activities/reader/ReadingPresetsActivity.cpp
++++ b/src/activities/reader/ReadingPresetsActivity.cpp
+@@ -129,8 +129,10 @@ ReadingPresetsActivity::ReadingPresetsActivity(GfxRenderer& renderer, MappedInpu
+ void ReadingPresetsActivity::onEnter() {
+   Activity::onEnter();
+   popup.setDismissOnOutsideTouchDown(true);
+-  if (!readingPresets::load(presets)) {
+-    showError(StrId::STR_READING_PRESETS_LOAD_FAILED, true);
++  canManagePresets = readingPresets::load(presets);
++  if (!canManagePresets) {
++    // The built-in profile needs no JSON data and remains usable.
++    showError(StrId::STR_READING_PRESETS_LOAD_FAILED);
+     return;
+   }
+   showOverview();
+@@ -138,18 +140,25 @@ void ReadingPresetsActivity::onEnter() {
+ 
+ void ReadingPresetsActivity::showOverview() {
+   std::vector<std::string> rows;
+-  rows.reserve(presets.size() + 2);
++  rows.reserve(presets.size() + 3);
++  rows.emplace_back(tr(STR_READING_GLOBAL_DEFAULTS));
+   for (const auto& preset : presets) rows.push_back(preset.name);
+-  const bool canAdd = presets.size() < readingPresets::MAX_PRESETS;
++  const bool canAdd = canManagePresets && presets.size() < readingPresets::MAX_PRESETS;
+   if (canAdd) rows.emplace_back(tr(STR_SAVE_READING_PRESET));
+   if (!presets.empty()) rows.emplace_back(tr(STR_MANAGE_READING_PRESETS));
+   popup.show(StrId::STR_READING_PRESETS, rows, 0, [this, canAdd](const int row) {
+     if (row < 0) return;
+-    if (static_cast<size_t>(row) < presets.size()) {
+-      selected = presets[row].style;
+-      setResult(OptionSelectionResult{static_cast<uint8_t>(row)});
++    if (row == 0) {
++      setResult(OptionSelectionResult{readingPresets::GLOBAL_DEFAULTS_SELECTION});
+       finish();
+-    } else if (canAdd && static_cast<size_t>(row) == presets.size()) {
++      return;
++    }
++    const auto index = static_cast<size_t>(row - 1);
++    if (index < presets.size()) {
++      selected = presets[index].style;
++      setResult(OptionSelectionResult{static_cast<uint8_t>(index)});
++      finish();
++    } else if (canAdd && index == presets.size()) {
+       editName(-1);
+     } else {
+       showManage();
+@@ -203,6 +212,10 @@ void ReadingPresetsActivity::editName(const int index) {
+       return;
+     }
+     name = name.substr(first, last - first + 1);
++    if (name == tr(STR_READING_GLOBAL_DEFAULTS)) {
++      showError(StrId::STR_READING_PRESET_NAME_USED);
++      return;
++    }
+     for (size_t i = 0; i < presets.size(); ++i) {
+       if (static_cast<int>(i) != index && presets[i].name == name) {
+         showError(StrId::STR_READING_PRESET_NAME_USED);
+diff --git a/src/activities/reader/ReadingPresetsActivity.h b/src/activities/reader/ReadingPresetsActivity.h
+index f2e370c..1e73f1f 100644
+--- a/src/activities/reader/ReadingPresetsActivity.h
++++ b/src/activities/reader/ReadingPresetsActivity.h
+@@ -13,6 +13,7 @@ namespace readingPresets {
+ 
+ constexpr size_t MAX_PRESETS = 6;
+ constexpr size_t MAX_NAME_BYTES = 48;
++constexpr uint8_t GLOBAL_DEFAULTS_SELECTION = UINT8_MAX;
+ 
+ struct Snapshot {
+   std::array<char, 64> sdFont{};
+@@ -71,5 +72,6 @@ class ReadingPresetsActivity final : public Activity {
+   // Owned by the caller's result closure for the lifetime of this activity.
+   readingPresets::Snapshot& selected;
+   readingPresets::List presets;
++  bool canManagePresets = false;
+   OptionPopup popup;
+ };

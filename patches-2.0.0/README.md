@@ -3,7 +3,7 @@
 Pinned upstream: `2cdd6117568c8877c3180d5fac8d5b20e55d1ac7` (`v2.0.0`).
 Pinned SDK: `f7fa9b6871192ea27d8aa37a03beaa749462c3ab`.
 
-Apply all 21 firmware patches in filename order, then the three patches inside
+Apply all 25 firmware patches in filename order, then the three patches inside
 the FreeInk SDK checkout. Never mix these with `patches-1.6.1`. See the
 [domain map](../docs/development/crashink-patch-domains.md).
 
@@ -25,23 +25,24 @@ All three groups ship in the same X4 Pro firmware image.
 
 These controls are available while reading an EPUB.
 
-- **Undo highlight:** In the reader menu, open **Location > Undo highlight**. It
-  reverses the latest eligible highlight change in this reading session. Undoing
-  a merge restores the original highlights. It does not recall Workflowy exports.
-- **Browse Ahead:** Open **More > Browse Ahead** and turn pages or select a
-  chapter without changing the saved reading spot. Choose **Back to reading
-  spot** to return, or **Resume here** to make the visible page your saved spot.
-  A preview is not sent to Readest as reading progress.
-- **Book Map:** Open **More > Book Map** to see chapters and the marked reading
-  spot. Choose a chapter to preview it rather than changing your saved spot.
+- **Undo highlight:** Tap a highlight and use **Undo** in its tooltip. If a
+  deletion leaves nothing to tap, use the temporary **Undo** button on the
+  page. Undo restores the latest eligible change, including the original
+  highlights after a merge. It does not recall Workflowy exports.
+- **Book Index:** Tap **⋯ > Book Index**. Expand a chapter with its chevron, or
+  tap its title to preview that section without moving the saved spot.
+  **Read here** and **Skipped** show tracked activity; untracked reading is
+  left unmarked. In preview, **Back to reading spot** cancels the detour and
+  **Resume here** saves the visible page.
 - **Footnotes:** Tap a footnote marker to read supported text notes in a popup.
-  Tap outside or press Back to close it. Notes that cannot be displayed in the
-  popup still use the existing link navigation.
-- **Reading Presets:** Open **Font > Reading Presets**. Use **Save current as
-  preset** to name the current font, spacing, margins, and frontlight settings.
-  Tap a saved preset to apply it to the open book. Applying the preset also
-  adjusts the device frontlight.
-- **Wikipedia:** Open **More > Wikipedia**, tap a word, and choose **Look Up**.
+  Tap outside or press Back to close it. Untagged publisher notes are supported
+  when the note’s numbered link points back to the exact superscript marker.
+  Notes the reader cannot verify still use existing link navigation.
+- **Profiles:** Tap **Aa > Profiles**. **Save as profile** names the current
+  typography, spacing, margins, and frontlight. Tap a saved profile to apply
+  it. Choose the built-in **Global defaults** entry to clear this book's font
+  and layout overrides without changing its reading position or device light.
+- **Wikipedia:** Open **⋯ > Wikipedia**, tap a word, and choose **Look Up**.
   You can edit the term before sending it. The device requests a short text
   extract only after you confirm. Recently cached results work offline; a new
   lookup needs Wi-Fi. Each extract includes its source and attribution.
@@ -86,6 +87,9 @@ These controls are available while reading an EPUB.
   contours. A checked, render-lifetime PSRAM mask protects finished reversed
   glyphs in overlay/absolute gray planes, including tiled and fallback passes.
   A failed optional mask allocation retains the previous readable BW fallback.
+- Library refresh keeps the current index, filters, and cached covers when
+  file metadata is unchanged. Actual changes reconcile added, removed, and
+  replaced books, reusing unchanged metadata. Visible new covers take priority.
 - Library Sync Book uses the shared sync flow and restores the chosen sort,
   search and viewport, waiting for incremental filtering to reach that page.
 - Multiword touch selections save on release without a Lookup/Clip prompt.

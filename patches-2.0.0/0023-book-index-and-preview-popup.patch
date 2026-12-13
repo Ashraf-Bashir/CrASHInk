@@ -1,0 +1,1482 @@
+diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
+index 2fe015f..3d59444 100644
+--- a/lib/Epub/Epub/Section.cpp
++++ b/lib/Epub/Epub/Section.cpp
+@@ -1185,9 +1185,12 @@ std::optional<uint16_t> Section::findAnchor(const std::string& anchor) const {
+   return getPageForAnchor(anchor);
+ }
+ 
+-int Section::getTocIndexForPage(const int page) const {
++int Section::getTocIndexForPage(const int page, int* readFirst, int* readEnd) const {
+   int selected = epub->getTocIndexForSpineIndex(spineIndex);
+   int latestPage = -1;
++  int nextPage = pageCount;
++  if (readFirst) *readFirst = page;
++  if (readEnd) *readEnd = page;
+   struct TocAnchor {
+     size_t hash;
+     int index;
+@@ -1216,6 +1219,7 @@ int Section::getTocIndexForPage(const int page) const {
+     for (size_t i = 0; i < count; ++i) {
+       if (targets[i].hash != hash || epub->getTocItem(targets[i].index).anchor != anchor) continue;
+       const int resolvedPage = fromDisk ? findAnchorDuringBuild(anchor).value_or(anchorPage) : anchorPage;
++      if (resolvedPage > page) nextPage = std::min(nextPage, resolvedPage);
+       if (resolvedPage <= page &&
+           (resolvedPage > latestPage || (resolvedPage == latestPage && targets[i].index > selected))) {
+         selected = targets[i].index;
+@@ -1265,6 +1269,22 @@ int Section::getTocIndexForPage(const int page) const {
+     }
+   }
+   if (count > 0) resolveBatch();
++  if (!readFirst && !readEnd) return selected;
++  if (latestPage < 0 && selected >= 0) {
++    const auto base = epub->getTocItem(selected);
++    // A previous spine's TOC is a real continuation; an unresolved anchor in
++    // this spine is not evidence that the earlier text belongs to it.
++    if (base.spineIndex >= 0 && (base.spineIndex < spineIndex || base.anchor.empty())) latestPage = 0;
++  }
++  if (latestPage >= 0 && selected >= 0) {
++    if (readFirst) *readFirst = latestPage;
++    if (readEnd) *readEnd = nextPage;
++  } else if (readEnd) {
++    // Cache the unknown leading interval too so it isn't re-scanned per turn.
++    if (readFirst) *readFirst = 0;
++    *readEnd = nextPage;
++    return -1;
++  }
+   return selected;
+ }
+ 
+diff --git a/lib/Epub/Epub/Section.h b/lib/Epub/Epub/Section.h
+index 449e792..db694fa 100644
+--- a/lib/Epub/Epub/Section.h
++++ b/lib/Epub/Epub/Section.h
+@@ -168,7 +168,9 @@ class Section {
+   // Resolve an anchor from the in-progress build first, then the on-disk anchor map
+   // (covers finalized sections and partials from a previous session).
+   std::optional<uint16_t> findAnchor(const std::string& anchor) const;
+-  int getTocIndexForPage(int page) const;
++  // Optional exact tracking range, invalid if the page precedes the first
++  // resolved anchor in this spine or metadata could not be inspected.
++  int getTocIndexForPage(int page, int* readFirst = nullptr, int* readEnd = nullptr) const;
+ 
+   // True if this spine's unzipped HTML is already cached, so a build won't pay the (multi-second on a
+   // giant spine) zip inflation. Lets the reader skip the indexing popup on a fast reopen/rebuild.
+diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
+index d80afab..56637a0 100644
+--- a/lib/I18n/translations/english.yaml
++++ b/lib/I18n/translations/english.yaml
+@@ -37,6 +37,14 @@ STR_BOOK_MAP: "Book Map"
+ STR_BOOK_MAP_HERE: "Reading spot"
+ STR_BOOK_MAP_PREVIEW: "Browsing here"
+ STR_BOOK_MAP_BOTH: "Reading spot and preview"
++STR_BOOK_MAP_READ: "Read here"
++STR_BOOK_MAP_SKIPPED: "Skipped"
++STR_BOOK_MAP_UNKNOWN: "Unknown"
++STR_BOOK_MAP_PREVIEW_MARKER: "Preview"
++STR_BOOK_MAP_RETURN_TO_PREVIEW: "Back to preview"
++STR_BROWSE_PAGE_PROMPT: "Preview · tap page for actions"
++STR_CHAPTER_INDEX: "Book Index"
++STR_INDEX_PREVIEW_PAGES: "Preview pages"
+ STR_BROWSE_SYNC_FROM_READING_SPOT: "Return to your reading spot before Nearby Sync."
+ STR_NO_CHAPTERS: "No chapters"
+ STR_END_OF_BOOK: "End of book"
+diff --git a/scripts/test_crashink_book_index.py b/scripts/test_crashink_book_index.py
+new file mode 100644
+index 0000000..cd4febb
+--- /dev/null
++++ b/scripts/test_crashink_book_index.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python3
++"""Exercise the X4 Pro Book Index with a nested synthetic EPUB."""
++from __future__ import annotations
++
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++import zipfile
++
++ROOT = Path(__file__).resolve().parents[1]
++XHTML = 'xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"'
++TITLES = ("First light", "The Coast", "Across the dunes", "The Old Lighthouse", "Across the bay")
++
++
++def write_fixture(book: Path, empty_index: bool) -> None:
++    with zipfile.ZipFile(book, 'w') as archive:
++        archive.writestr('mimetype', 'application/epub+zip', zipfile.ZIP_STORED)
++        archive.writestr('META-INF/container.xml', '''<?xml version="1.0"?>
++<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>
++<rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>''')
++        manifest = ''.join(f'<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>' for i in range(5))
++        spine = ''.join(f'<itemref idref="c{i}"/>' for i in range(5))
++        archive.writestr('book.opf', f'''<?xml version="1.0"?>
++<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
++<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">book-index-smoke</dc:identifier>
++<dc:title>Walking the East Coast</dc:title><dc:language>en</dc:language></metadata>
++<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>{manifest}</manifest>
++<spine>{spine}</spine></package>''')
++        nav = ''.join(f'<li><a href="c{i}.xhtml">{title}</a>' +
++                      ('<ol><li><a href="c1.xhtml#tides">Tide pools</a></li></ol>' if i == 1 else '') + '</li>'
++                      for i, title in enumerate(TITLES))
++        archive.writestr('nav.xhtml', f'<html {XHTML}><head><title>Contents</title></head>'
++                         f'<body><nav epub:type="toc"><ol>{"" if empty_index else nav}</ol></nav></body></html>')
++        text = ("The coastline curved quietly beyond the path. On a clear morning the hills stood above the water, "
++                "and the wind pushed a ribbon of cloud towards the bay. This line is synthetic test content. ")
++        for i, title in enumerate(TITLES):
++            early = ''.join(f'<p>{text}</p>' for _ in range(24))
++            later = '<h2 id="tides">Tide pools</h2>' + early if i == 1 else ''
++            archive.writestr(f'c{i}.xhtml', f'<html {XHTML}><head><title>{title}</title></head>'
++                             f'<body><h1>{title}</h1>{early}{later}</body></html>')
++
++
++if __name__ == '__main__':
++    with tempfile.TemporaryDirectory(prefix='book-index-fixture-') as directory:
++        book = Path(directory) / 'walking-the-east-coast.epub'
++        empty_index = '--empty-index' in sys.argv
++        write_fixture(book, empty_index)
++        env = dict(os.environ, CROSSINK_SIMULATOR_BOOK_INDEX='empty' if empty_index else 'nested')
++        args = [arg for arg in sys.argv[1:] if arg != '--empty-index']
++        sys.exit(subprocess.call([sys.executable, str(ROOT / 'scripts' / 'run_simulator_smoke_test.py'),
++                                  '--env', 'x4-pro-simulator', '--book', str(book), *args], cwd=ROOT, env=env))
+diff --git a/src/activities/reader/BookMapProgress.cpp b/src/activities/reader/BookMapProgress.cpp
+new file mode 100644
+index 0000000..8f9f2e3
+--- /dev/null
++++ b/src/activities/reader/BookMapProgress.cpp
+@@ -0,0 +1,75 @@
++#include "BookMapProgress.h"
++
++#include <Epub.h>
++
++#include <algorithm>
++#include <cstring>
++#include <string>
++
++#include "TwoSlotFile.h"
++
++namespace {
++constexpr char TAG[] = "BMAP";
++constexpr size_t HEADER_BYTES = 12;
++constexpr size_t PAYLOAD_BYTES = HEADER_BYTES + BookMapProgress::MARK_BYTES;
++static_assert(PAYLOAD_BYTES <= two_slot::MAX_PAYLOAD_BYTES);
++
++bool accepts(const uint8_t* bytes, const size_t size) {
++  return size == PAYLOAD_BYTES && memcmp(bytes, "BMP1", 4) == 0;
++}
++}  // namespace
++
++void BookMapProgress::load(const Epub& epub) {
++  if (loaded) return;
++  loaded = true;
++  entries = epub.getTocItemsCount();
++  if (!entries) return;
++  spines = epub.getSpineItemsCount();
++  bookSize = epub.getBookSize();
++  const std::string file = epub.getCachePath() + "/book-map.bin";
++  std::array<uint8_t, PAYLOAD_BYTES> data{};
++  if (two_slot::read(TAG, file.c_str(), (file + ".bak").c_str(), PAYLOAD_BYTES, accepts, data.data(), /*versionedOnly=*/true) != PAYLOAD_BYTES ||
++      progress_record::readU32(data.data() + 4) != bookSize ||
++      progress_record::readU16(data.data() + 8) != entries || progress_record::readU16(data.data() + 10) != spines) {
++    return;
++  }
++  std::copy(data.begin() + HEADER_BYTES, data.end(), marks.begin());
++}
++
++bool BookMapProgress::set(const int toc, const Mark mark) {
++  if (toc < 0 || toc >= entries || toc >= MAX_ENTRIES) return false;
++  const Mark prior = at(marks, toc);
++  if (prior == mark || prior == Mark::Read) return false;
++  const unsigned shift = 2 * (toc % 4);
++  marks[toc / 4] = (marks[toc / 4] & ~(3 << shift)) | (static_cast<uint8_t>(mark) << shift);
++  dirty = true;
++  return true;
++}
++
++bool BookMapProgress::noteJump(const Epub& epub, const int fromToc, const int fromSpine, const int toToc,
++                               const int toSpine) {
++  // Only a committed forward jump counts, never reversing, imported sync or a preview.
++  if (fromToc < 0 || toToc <= fromToc + 1 || fromSpine < 0 || toSpine < fromSpine) return false;
++  load(epub);
++  bool changed = false;
++  for (int toc = fromToc + 1; toc < std::min({toToc, static_cast<int>(entries), MAX_ENTRIES}); ++toc) {
++    if (at(marks, toc) != Mark::Unknown) continue;
++    const auto item = epub.getTocItem(toc);
++    // Do not guess whether a same-file parent or sibling shares the start of
++    // either endpoint. Exclude source/destination spines and structural headings.
++    if (item.spineIndex > fromSpine && item.spineIndex < toSpine) changed |= set(toc, Mark::Skipped);
++  }
++  return changed;
++}
++
++void BookMapProgress::save(const Epub& epub) {
++  if (!dirty) return;
++  const std::string file = epub.getCachePath() + "/book-map.bin";
++  std::array<uint8_t, PAYLOAD_BYTES> data{};
++  memcpy(data.data(), "BMP1", 4);
++  progress_record::writeU32(data.data() + 4, bookSize);
++  progress_record::writeU16(data.data() + 8, entries);
++  progress_record::writeU16(data.data() + 10, spines);
++  std::copy(marks.begin(), marks.end(), data.begin() + HEADER_BYTES);
++  if (two_slot::write(TAG, file.c_str(), (file + ".bak").c_str(), data.data(), data.size(), accepts, 0, /*versionedOnly=*/true)) dirty = false;
++}
+diff --git a/src/activities/reader/BookMapProgress.h b/src/activities/reader/BookMapProgress.h
+new file mode 100644
+index 0000000..59c2c2f
+--- /dev/null
++++ b/src/activities/reader/BookMapProgress.h
+@@ -0,0 +1,51 @@
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++class Epub;
++
++struct ChapterIndexViewState {
++  static constexpr int MAX_BRANCHES = 640;
++  std::array<uint8_t, MAX_BRANCHES / 8> expanded{};
++  int focusedToc = -1;
++  int topToc = -1;
++  int previewToc = -1;
++  bool isExpanded(const int toc) const {
++    return toc >= 0 && toc < MAX_BRANCHES && (expanded[toc / 8] & (1 << (toc % 8)));
++  }
++  void expand(const int toc) {
++    if (toc >= 0 && toc < MAX_BRANCHES) expanded[toc / 8] |= 1 << (toc % 8);
++  }
++};
++
++// Evidence about individual TOC entries, not estimated reading completion.
++// A real forward turn after normal reading dwell counts; a preview never does.
++class BookMapProgress {
++ public:
++  enum class Mark : uint8_t { Unknown = 0, Read = 1, Skipped = 2 };
++  static constexpr int MAX_ENTRIES = 640;
++  static constexpr size_t MARK_BYTES = MAX_ENTRIES / 4;
++  using Snapshot = std::array<uint8_t, MARK_BYTES>;
++
++  static Mark at(const Snapshot& marks, int toc) {
++    if (toc < 0 || toc >= MAX_ENTRIES) return Mark::Unknown;
++    return static_cast<Mark>((marks[toc / 4] >> (2 * (toc % 4))) & 3);
++  }
++  const Snapshot& snapshot() const { return marks; }
++  void load(const Epub& epub);
++  bool noteRead(int toc) { return set(toc, Mark::Read); }
++  bool noteJump(const Epub& epub, int fromToc, int fromSpine, int toToc, int toSpine);
++  bool needsSave() const { return dirty; }
++  void save(const Epub& epub);
++
++ private:
++  Snapshot marks{};
++  uint32_t bookSize = 0;
++  uint16_t entries = 0;
++  uint16_t spines = 0;
++  bool loaded = false;
++  bool dirty = false;
++  bool set(int toc, Mark mark);
++};
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 9bc97d3..b35cdce 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -3051,6 +3051,9 @@ void EpubReaderActivity::onExit() {
+   APP_STATE.saveToFile();
+ 
+   finalizeReadingStatsOnExit();
++#if FREEINK_DEVICE_X4PRO
++  if (epub) bookMapProgress.save(*epub);
++#endif
+   flushPendingSyncMark();  // before a Read-folder move below renames the entry
+ 
+   BOOKMARKS.unload();
+@@ -3351,7 +3354,7 @@ bool EpubReaderActivity::backgroundBuildCanUsePageBuffer() const {
+   // Drawers are child activities and suspend this loop. In-reader popups and
+   // toast region restores paint in place and must retain their composed base.
+ #if FREEINK_DEVICE_X4PRO
+-  if (footnotePopup) return false;
++  if (footnotePopup || browseActionPopup.isActive()) return false;
+ #endif
+   return !pageBufferStale.load(std::memory_order_relaxed) && !quickActionsPopup.isActive() && !pendingRenderModeToast &&
+          !pendingSafeModeToast && !pendingFontDamagedToast;
+@@ -3691,6 +3694,9 @@ void EpubReaderActivity::loop() {
+   if (mappedInput.hasPendingActivity() || RenderLock::peek()) statsSaveDelay.defer(millis());
+   pluginEvents.pollWhenIdle(getCurrentBookPath());
+   flushPendingSyncMark();
++#if FREEINK_DEVICE_X4PRO
++  saveBookMapWhenIdle();
++#endif
+   if (keptOffer && !keptOfferShown && offerKeptPosition()) return;
+   if (!hyphenationPackChecked && checkHyphenationPack()) return;
+   syncStatsTrackingState();
+@@ -3712,6 +3718,9 @@ void EpubReaderActivity::loop() {
+   }
+ 
+   if (quickActionsPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
++#if FREEINK_DEVICE_X4PRO
++  if (browseActionPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
++#endif
+   if (!epub) {
+     // Should never happen
+     finish();
+@@ -3794,6 +3803,15 @@ void EpubReaderActivity::loop() {
+           ? std::max(UITheme::getStatusBarHeight(renderer),
+                      UITheme::getProgressBarHeight() + UITheme::getReaderStatusBarTextHeight(renderer))
+           : UITheme::getStatusBarHeight(renderer);
++#if FREEINK_DEVICE_X4PRO
++  if (touch.tapped && isBrowsingAhead() && !browseReturnPending && !activeFootnotePreview &&
++      touch.x > renderer.getScreenWidth() / 4 && touch.x < renderer.getScreenWidth() * 3 / 4 &&
++      touch.y > renderer.getScreenHeight() / 4 && touch.y < renderer.getScreenHeight() * 3 / 4) {
++    RenderLock lock(*this);
++    showBrowseActions();
++    return;
++  }
++#endif
+   if (SETTINGS.tapToHideStatusBar && touch.tapped &&
+       (ReaderUtils::isBottomStatusBarTap(renderer, touch.y, bottomTapHeight) ||
+        ReaderUtils::isTopStatusBarTap(renderer, touch.y,
+@@ -4883,26 +4901,45 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+     }
+     case EpubReaderMenuAction::BOOK_MAP:
+     case EpubReaderMenuAction::SELECT_CHAPTER: {
+-      const bool bookMap = action == EpubReaderMenuAction::BOOK_MAP;
+-      int tocIndex = epub->getTocIndexForSpineIndex(currentSpineIndex);
++      const bool bookMap = action == EpubReaderMenuAction::BOOK_MAP ||
++#if FREEINK_DEVICE_X4PRO
++                           (!activeFootnotePreview && pendingFootnotePreviewAnchor.empty());
++#else
++                           false;
++#endif
++      int tocIndex = -1;
++      BookMapProgress::Snapshot mapMarks{};
+       {
+         RenderLock lock(*this);
++        tocIndex = epub->getTocIndexForSpineIndex(currentSpineIndex);
+         if (section)
+           tocIndex = section->getTocIndexForPage(section->currentPage);
+         else if (pendingRelayoutReposition && cachedSpineIndex == currentSpineIndex && cachedTocIndex >= 0)
+           tocIndex = cachedTocIndex;
++#if FREEINK_DEVICE_X4PRO
++        if (bookMap) {
++          bookMapProgress.load(*epub);
++          mapMarks = bookMapProgress.snapshot();
++        }
++#endif
+       }
+       const std::string path = epub->getPath();
+-      const int mapReadingToc = isBrowsingAhead() ? browseOrigin.toc : tocIndex;
++      const bool wasBrowsing = isBrowsingAhead();
++      const int mapReadingToc = wasBrowsing ? browseOrigin.toc : tocIndex;
++      ChapterIndexViewState* indexState = nullptr;
++#if FREEINK_DEVICE_X4PRO
++      if (bookMap) indexState = &chapterIndexState;
++#endif
+       auto chapterSelection = makeUniqueNoThrow<EpubReaderChapterSelectionActivity>(
+-          renderer, mappedInput, epub, path, tocIndex, bookMap, mapReadingToc, isBrowsingAhead());
++          renderer, mappedInput, epub, path, tocIndex, bookMap, mapReadingToc, isBrowsingAhead(), mapMarks, indexState);
+       if (!chapterSelection) {
+         LOG_ERR("ERE", "OOM: chapter selection activity");
+         requestUpdate();
+         break;
+       }
+       pauseReadingPaceTimer("chapter_selection");
+-      startActivityForResult(std::move(chapterSelection), [this, returnToReaderMenu, bookMap](const ActivityResult& result) {
++      startActivityForResult(std::move(chapterSelection),
++                             [this, returnToReaderMenu, bookMap, wasBrowsing](const ActivityResult& result) {
+         if (!result.isCancelled) {
+           const auto& chapterResult = std::get<ChapterResult>(result.data);
+           if (bookMap && !startBrowseAhead()) {
+@@ -4910,8 +4947,17 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+             requestUpdate();
+             return;
+           }
++          if (chapterResult.spineIndex < 0) {
++#if FREEINK_DEVICE_X4PRO
++            if (!wasBrowsing) {
++              RenderLock lock(*this);
++              showBrowseActions();
++            }
++#endif
++            requestUpdate();  // Browse pages from the unchanged, currently displayed position.
++            return;
++          }
+           RenderLock lock(*this);
+-
+           clearFootnotePreviewState();
+           retainBrowseOriginOnDisk = false;
+           currentSpineIndex = chapterResult.spineIndex;
+@@ -4925,6 +4971,9 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuAction action, const
+           section.reset();
+           armReadingPaceWarmup("chapter_jump");
+           pauseReadingPaceTimer("chapter_jump");
++#if FREEINK_DEVICE_X4PRO
++          if (bookMap && !wasBrowsing) showBrowseActions();
++#endif
+         } else if (returnToReaderMenu) {
+           openReaderMenu();
+         } else {
+@@ -7646,6 +7695,16 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn, const char* source) {
+     const bool paceWarmup = paceSampleWarmupPending;
+     uint32_t forwardReadSeconds = 0;
+     const bool shouldRecordForwardRead = forwardPageReadElapsed(forwardReadSeconds, source);
++#if FREEINK_DEVICE_X4PRO
++    if (shouldRecordForwardRead && forwardReadSeconds <= SETTINGS.getReadingIdleTimeThresholdSeconds() &&
++        source && strcmp(source, "auto") != 0 && epub->getTocItemsCount() > 0) {
++      const int toc = bookMapTocForCurrentPage();
++      if (toc >= 0) {
++        bookMapProgress.load(*epub);
++        bookMapProgress.noteRead(toc);
++      }
++    }
++#endif
+     recordCurrentPageReadingTime(source, /*deferStorage=*/true);
+     const bool exitingChapter =
+         section && !section->isBuilding() && section->pageCount > 0 && section->currentPage >= section->pageCount - 1;
+@@ -9093,6 +9152,48 @@ bool EpubReaderActivity::applyDeferredReposition() {
+   return changed;
+ }
+ 
++#if FREEINK_DEVICE_X4PRO
++int EpubReaderActivity::bookMapTocForCurrentPage() {
++  if (!section || !epub || section->currentPage < 0 || section->currentPage >= section->pageCount) return -1;
++  const int page = section->currentPage;
++  const uint32_t signature = section->layoutSignature();
++  if (mapTocRange.spine == currentSpineIndex && mapTocRange.signature == signature && page >= mapTocRange.first &&
++      page < mapTocRange.end) return mapTocRange.toc;
++  mapTocRange = {currentSpineIndex, page, page, -1, signature};
++  mapTocRange.toc = section->getTocIndexForPage(page, &mapTocRange.first, &mapTocRange.end);
++  if (mapTocRange.end <= page) mapTocRange.toc = -1;  // Resolver could not inspect the metadata.
++  return mapTocRange.toc;
++}
++
++void EpubReaderActivity::saveBookMapWhenIdle() {
++  if (!epub || mappedInput.hasPendingActivity()) return;
++  const uint32_t now = millis();
++  constexpr uint32_t MIN_QUIET_MS = 1500;
++  if (now - bookMapLastPersistAttempt < MIN_QUIET_MS) return;
++  RenderLock lock(*this, RenderLock::Mode::Try);
++  if (!lock.ownsLock()) return;
++  bookMapLastPersistAttempt = now;
++  if (!bookMapProgress.needsSave() || now - static_cast<uint32_t>(lastRenderCompleteMs) < MIN_QUIET_MS ||
++      (section && section->isBuilding())) return;
++  bookMapProgress.save(*epub);
++}
++#endif
++
++#if FREEINK_DEVICE_X4PRO
++void EpubReaderActivity::showBrowseActions() {
++  static constexpr StrId options[] = {StrId::STR_BROWSE_RESUME_HERE, StrId::STR_BROWSE_RETURN,
++                                      StrId::STR_CHAPTER_INDEX};
++  browseActionPopup.show(StrId::STR_BROWSE_AHEAD, options, std::size(options), 0, [this](const int index) {
++    if (index == 0) resumeBrowseAheadHere();
++    else if (index == 1) returnToBrowseOrigin();
++    else onReaderMenuConfirm(EpubReaderMenuAction::SELECT_CHAPTER);
++  });
++  browseActionPopup.setPrimaryOptionIndex(0);
++  browseActionPopup.setDismissOnOutsideTouchDown(true);
++  requestUpdate();
++}
++#endif
++
+ bool EpubReaderActivity::startBrowseAhead() {
+   RenderLock lock(*this);
+   if (isBrowsingAhead()) return !browseReturnPending && !activeFootnotePreview;
+@@ -9142,6 +9243,9 @@ void EpubReaderActivity::returnToBrowseOrigin() {
+     RenderLock lock(*this);
+     // Back can cancel an indexing operation during the return itself. Rebuild A again if needed.
+     if (!isBrowsingAhead()) return;
++#if FREEINK_DEVICE_X4PRO
++    if (browseActionPopup.isActive()) browseActionPopup.clear();
++#endif
+     clearPendingManualPageTurns();
+     stopIndexAhead();
+     clearFootnotePreviewState();
+@@ -9220,6 +9324,10 @@ void EpubReaderActivity::resumeBrowseAheadHere() {
+     } else {
+       footnoteDepth.store(0, std::memory_order_relaxed);
+       progressSaveRequiredAfterRelayout = false;
++#if FREEINK_DEVICE_X4PRO
++      bookMapProgress.noteJump(*epub, browseOrigin.toc, browseOrigin.spine, bookMapTocForCurrentPage(),
++                               currentSpineIndex);
++#endif
+       armReadingPaceWarmup("browse_resume_here");
+     }
+   }
+@@ -10897,6 +11005,9 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+ 
+ void EpubReaderActivity::renderStatusBar() const {
+   if (!statusBarVisible) {
++#if FREEINK_DEVICE_X4PRO
++    if (isBrowsingAhead()) browseActionPopup.render(renderer);
++#endif
+     return;
+   }
+ 
+@@ -11008,13 +11119,20 @@ void EpubReaderActivity::renderStatusBar() const {
+     content.autoTurnLabel = autoTurnLabel;
+   } else if (isBrowsingAhead() && !browseReturnPending && !activeFootnotePreview &&
+              ReaderUtils::bottomStatusBarHasTextLane()) {
++#if FREEINK_DEVICE_X4PRO
++    content.chapterTitle = tr(STR_BROWSE_PAGE_PROMPT);
++#else
+     content.chapterTitle = tr(STR_BROWSE_AHEAD);
++#endif
+     content.autoTurnLabel = content.chapterTitle;
+   }
+ #if !CROSSINK_APP_CAP_TOUCH
+   content.edgePadding = buttonInsets[2];
+ #endif
+   GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Bottom, content);
++#if FREEINK_DEVICE_X4PRO
++  if (isBrowsingAhead()) browseActionPopup.render(renderer);
++#endif
+ }
+ 
+ void EpubReaderActivity::refreshChapterGroupEstimate(const uint16_t viewportWidth, const uint16_t viewportHeight) {
+@@ -11545,6 +11663,9 @@ bool EpubReaderActivity::saveProgressBeforeRestart() {
+   // Silent network-mode restarts skip onExit(); coordinate with the render task.
+   RenderLock lock(*this);
+   bool saved = checkpointReadingStatsBeforeRestart();
++#if FREEINK_DEVICE_X4PRO
++  if (epub) bookMapProgress.save(*epub);
++#endif
+   if (!CLIPPINGS.saveToFile()) {
+     LOG_ERR("CLIP", "Failed to save source anchors before restart");
+     saved = false;
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index cb51f27..6b32d52 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -18,6 +18,7 @@
+ #include <string>
+ 
+ #include "BookLoadingFeedback.h"
++#include "BookMapProgress.h"
+ #include "BookPageEstimate.h"
+ #include "BookReadingStats.h"
+ #include "BookmarkStore.h"
+@@ -64,6 +65,7 @@ class EpubReaderActivity final : public Activity {
+   friend struct ClippingSelectionSmokeTest;
+   friend struct FootnotePopupSmokeTest;
+   friend struct WikipediaSmokeTest;
++  friend struct ChapterIndexSmokeTest;
+ #endif
+  public:
+ #if CROSSINK_SCALABLE_FONTS
+@@ -465,6 +467,19 @@ class EpubReaderActivity final : public Activity {
+   std::atomic<bool> browseAheadActive{false};
+   bool browseReturnPending = false;          // RenderLock
+   bool retainBrowseOriginOnDisk = false;    // RenderLock; until the next deliberate reading move
++#if FREEINK_DEVICE_X4PRO
++  BookMapProgress bookMapProgress;  // RenderLock
++  ChapterIndexViewState chapterIndexState;
++  struct MapTocRange {
++    int spine = -1, first = 0, end = 0, toc = -1;
++    uint32_t signature = 0;
++  } mapTocRange;  // RenderLock, one resolved interval at a time
++  uint32_t bookMapLastPersistAttempt = 0;
++  int bookMapTocForCurrentPage();
++  void saveBookMapWhenIdle();
++  OptionPopup browseActionPopup;
++  void showBrowseActions();
++#endif
+   bool startBrowseAhead();
+   void returnToBrowseOrigin();
+   void resumeBrowseAheadHere();
+@@ -797,10 +812,15 @@ class EpubReaderActivity final : public Activity {
+   void onUserInput() override;
+   bool handleQuickLockUnlock(QuickLockTrigger trigger) override;
+   bool canSnapshotForSleepOverlay() const override { return true; }
+-  bool allowPowerAsConfirmInReaderMode() const override { return quickActionsPopup.isActive(); }
++  bool allowPowerAsConfirmInReaderMode() const override {
++#if FREEINK_DEVICE_X4PRO
++    if (browseActionPopup.isActive()) return true;
++#endif
++    return quickActionsPopup.isActive();
++  }
+   bool blocksGlobalInput() const override {
+ #if FREEINK_DEVICE_X4PRO
+-    if (footnotePopup) return true;
++    if (footnotePopup || browseActionPopup.isActive()) return true;
+ #endif
+     return quickActionsPopup.isActive();
+   }
+diff --git a/src/activities/reader/EpubReaderChapterSelectionActivity.cpp b/src/activities/reader/EpubReaderChapterSelectionActivity.cpp
+index 3e09388..ecc9586 100644
+--- a/src/activities/reader/EpubReaderChapterSelectionActivity.cpp
++++ b/src/activities/reader/EpubReaderChapterSelectionActivity.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "FilenameFontSystem.h"
+ #include "MappedInputManager.h"
++#include "fontIds.h"
+ #include "components/TouchHeaderBackButton.h"
+ #include "components/UITheme.h"
+ #include "components/UIThemeTokens.h"
+@@ -19,7 +20,35 @@ namespace fui = freeink::ui;
+ 
+ namespace {
+ constexpr fui::ActionId ACTION_ROW = 1;
+-constexpr int BOOK_MAP_RAIL_HEIGHT = 18;
++constexpr fui::ActionId ACTION_PREVIEW = 2;
++constexpr int BOOK_MAP_RAIL_HEIGHT = 26;
++constexpr int RAIL_MARK_HEIGHT = 9;
++using Mark = BookMapProgress::Mark;
++
++void drawSectionMark(const GfxRenderer& renderer, Mark mark, const int x, const int y, const int w) {
++  if (mark == Mark::Read) {
++    renderer.fillRect(x, y, w, RAIL_MARK_HEIGHT);
++    return;
++  }
++  renderer.drawRect(x, y, w, RAIL_MARK_HEIGHT);
++  if (mark == Mark::Skipped) {
++    for (int d = 2; d < w + RAIL_MARK_HEIGHT - 2; d += 4) {
++      const int start = std::max(1, d - RAIL_MARK_HEIGHT + 2);
++      const int end = std::min(w - 2, d - 1);
++      if (start <= end) renderer.drawLine(x + start, y + d - start, x + end, y + d - end);
++    }
++  }
++}
++
++void drawMapCursor(const GfxRenderer& renderer, bool saved, const int x, const int y) {
++  if (saved) {
++    for (int r = 0; r < 5; ++r) renderer.drawLine(x - 4 + r, y + r, x + 4 - r, y + r);
++  } else {
++    renderer.drawLine(x - 4, y + 4, x, y);
++    renderer.drawLine(x, y, x + 4, y + 4);
++    renderer.drawLine(x - 4, y + 4, x + 4, y + 4);
++  }
++}
+ }
+ 
+ EpubReaderChapterSelectionActivity::EpubReaderChapterSelectionActivity(GfxRenderer& renderer,
+@@ -28,7 +57,9 @@ EpubReaderChapterSelectionActivity::EpubReaderChapterSelectionActivity(GfxRender
+                                                                        const std::string& epubPath,
+                                                                        const int currentTocIndex,
+                                                                        const bool bookMap, const int mapReadingToc,
+-                                                                       const bool mapHasPreview)
++                                                                       const bool mapHasPreview,
++                                                                       const BookMapProgress::Snapshot& marks,
++                                                                       ChapterIndexViewState* indexState)
+     : Activity("EpubReaderChapterSelection", renderer, mappedInput),
+       epub(epub),
+       epubPath(epubPath),
+@@ -36,6 +67,8 @@ EpubReaderChapterSelectionActivity::EpubReaderChapterSelectionActivity(GfxRender
+       bookMap(bookMap),
+       mapReadingToc(mapReadingToc),
+       mapHasPreview(mapHasPreview),
++      mapMarks(marks),
++      indexState(indexState),
+       uiTarget(makeUiTarget(renderer)),
+       app(uiTarget, uiTarget.deviceContext()) {}
+ 
+@@ -57,16 +90,55 @@ void EpubReaderChapterSelectionActivity::onEnter() {
+   levels.reserve(mapTocCount);
+   for (int i = 0; i < mapTocCount; ++i) levels.push_back(epub->getTocItem(i).level);
+   tree.reset(std::move(levels), current);
+-  nav.reset(tree.rowFor(current));
++  if (indexState) {
++    for (int i = 0; i < std::min(mapTocCount, ChapterIndexViewState::MAX_BRANCHES); ++i) {
++      if (indexState->isExpanded(i) && tree.hasChildren(i)) tree.expanded[i] = 1;
++    }
++    expandAncestors(mapReadingToc);
++    expandAncestors(currentTocIndex);
++    tree.rebuild();
++  }
++  const bool samePreview = indexState && indexState->previewToc == currentTocIndex;
++  nav.reset(tree.rowFor(samePreview && indexState->focusedToc >= 0 ? indexState->focusedToc : current));
++  if (samePreview && indexState->topToc >= 0) nav.top = tree.rowFor(indexState->topToc);
+   visibleRows = 1;
+   uiReady = false;
+   applySharedUiTheme(app, uiTarget);
+   app.on(ACTION_ROW, &EpubReaderChapterSelectionActivity::onRowEvent, this);
++  app.on(ACTION_PREVIEW, &EpubReaderChapterSelectionActivity::onPreviewEvent, this);
+   app.setScreen(&EpubReaderChapterSelectionActivity::chapterScreen, this);
+   requestUpdate();
+ }
+ 
++void EpubReaderChapterSelectionActivity::expandAncestors(const int toc) {
++  if (toc < 0 || toc >= mapTocCount) return;
++  int level = tree.levels[toc];
++  for (int i = toc - 1; i >= 0 && level > 0; --i) {
++    if (tree.levels[i] >= level) continue;
++    tree.expanded[i] = 1;
++    level = tree.levels[i];
++  }
++}
++
++bool EpubReaderChapterSelectionActivity::tappedDisclosure(const int toc) const {
++  if (releaseX < 0 || releaseY < 0 || !tree.hasChildren(toc)) return false;
++  fui::Interaction row;
++  if (!app.hitPublished(releaseX, releaseY, ACTION_ROW, row)) return false;
++  const unsigned depth = tree.levels[toc] > 0 ? tree.levels[toc] - 1 : 0;
++  const int iconWidth = disclosureIcon::bitmap(depth, true, tree.expanded[toc], disclosureRowHeight).width;
++  return releaseX <= row.rect.x + disclosureSidePadding + iconWidth + 4;
++}
++
+ void EpubReaderChapterSelectionActivity::onExit() {
++  if (indexState) {
++    *indexState = {};
++    for (int i = 0; i < std::min(mapTocCount, ChapterIndexViewState::MAX_BRANCHES); ++i) {
++      if (tree.expanded[i]) indexState->expand(i);
++    }
++    if (nav.selected >= 0 && nav.selected < getTotalItems()) indexState->focusedToc = tree.visible[nav.selected];
++    if (nav.top >= 0 && nav.top < getTotalItems()) indexState->topToc = tree.visible[nav.top];
++    indexState->previewToc = currentTocIndex;
++  }
+   mappedInput.setReaderTouchscreenOverride(false);
+   Activity::onExit();
+ }
+@@ -99,7 +171,15 @@ void EpubReaderChapterSelectionActivity::onRowEvent(const fui::ActionEvent& even
+   if (event.value < 0 || event.value >= self->getTotalItems()) return;
+   self->nav.selected = event.value;
+   self->app.clearTapFlash();
+-  self->activateChapter(event.longPress);
++  const int toc = self->tree.visible[self->nav.selected];
++  const bool structural = self->epub->getTocItem(toc).spineIndex < 0;
++  self->activateChapter(self->indexState ? !structural && !self->tappedDisclosure(toc) : event.longPress);
++}
++
++void EpubReaderChapterSelectionActivity::onPreviewEvent(const fui::ActionEvent&, void* user) {
++  auto* self = static_cast<EpubReaderChapterSelectionActivity*>(user);
++  self->setResult(ChapterResult{-1, {}});
++  self->finish();
+ }
+ 
+ void EpubReaderChapterSelectionActivity::loop() {
+@@ -124,17 +204,24 @@ void EpubReaderChapterSelectionActivity::loop() {
+     return;
+   }
+ 
+-  if (totalItems == 0) return;
+-
+   if (uiReady) {
+     const fui::InputSnapshot snap = touchSnapshotFrom(mappedInput);
+     if (snap.touchPressed || snap.touchReleased) {
++      if (snap.touchReleased) {
++        releaseX = snap.touchX;
++        releaseY = snap.touchY;
++      }
+       const auto event = app.route(snap);
+       if (app.invalidated()) requestUpdate();
+       if (event) return;
+     }
+   }
+ 
++  if (totalItems == 0) {
++    if (indexState && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) onPreviewEvent({}, this);
++    return;
++  }
++
+   const auto swipe = mappedInput.wasSwipe();
+   if (swipe == MappedInputManager::SwipeDir::Up || swipe == MappedInputManager::SwipeDir::Down) {
+     if (nav.scrollBy(swipe == MappedInputManager::SwipeDir::Up ? visibleRows : -visibleRows, totalItems))
+@@ -186,7 +273,23 @@ void EpubReaderChapterSelectionActivity::buildChapterScreen(UiApp::ScreenType& s
+                                  static_cast<int16_t>(renderer.getScreenHeight() - safe.y - safe.height),
+                                  static_cast<int16_t>(safe.x)});
+   screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
+-  if (bookMap && mapTocCount > 0) screen.spacer(BOOK_MAP_RAIL_HEIGHT);
++  if (bookMap && mapTocCount > 0) screen.spacer(bookMapHeaderHeight());
++  if (indexState && mappedInput.hasTouchHardware()) {
++    const int16_t buttonHeight = std::max<int16_t>(screen.theme().minTouchSize, screen.theme().rowHeight);
++    auto buttonRect = screen.takeBottom(buttonHeight, screen.theme().spaceSm);
++    if (buttonRect.width > 64) {
++      buttonRect.x += 16;
++      buttonRect.width -= 32;
++    }
++    fui::ButtonProps button;
++    button.label = mapHasPreview ? tr(STR_BOOK_MAP_RETURN_TO_PREVIEW) : tr(STR_INDEX_PREVIEW_PAGES);
++    button.action = ACTION_PREVIEW;
++    button.inputMask = fui::InputTouch;
++    button.styles = fui::outlinedButtonStyles();
++    button.text = screen.theme().bodyText;
++    button.text.align = fui::TextAlign::Center;
++    screen.button(button, buttonRect);
++  }
+ 
+   const int totalItems = getTotalItems();
+   FilenameUiFontScope fonts(uiTarget, renderer);
+@@ -198,6 +301,22 @@ void EpubReaderChapterSelectionActivity::buildChapterScreen(UiApp::ScreenType& s
+   props.labelText = screen.theme().bodyText;
+   configureUiList(props, screen.theme(), screen.body(), UiListRowType::WithSubtitle);
+   props.labelText.bold = true;
++  props = screen.resolveListProps(props);
++  if (indexState) {
++    // Use a clean outline, not the theme's full-row dither, so selection is
++    // visible on E Ink without adding dots behind the chapter text.
++    fui::BoxStyle outline = props.rowStyles.normal;
++    outline.background = fui::Paint::none();
++    outline.border = fui::Paint::solid(fui::Color::Black);
++    outline.borderWidth = 1;
++    props.rowStyles.explicitlySet = true;
++    props.rowStyles.selected = outline;
++    props.rowStyles.focused = outline;
++    outline.borderWidth = 2;
++    props.rowStyles.active = outline;
++  }
++  disclosureSidePadding = std::max<int>(0, props.sidePadding);
++  disclosureRowHeight = props.rowHeight;
+   nav.syncToProps(screen.body(), props.rowHeight, props.rowGap, totalItems, props);
+   visibleRows = std::min(static_cast<int>(CHAPTER_WINDOW_SIZE), std::max(1, nav.visibleRows));
+ 
+@@ -211,12 +330,23 @@ void EpubReaderChapterSelectionActivity::buildChapterScreen(UiApp::ScreenType& s
+     itemWindow[i] = fui::ListItem{};
+     itemWindow[i].icon = disclosureIcon::bitmap(depth, tree.hasChildren(index), tree.expanded[index], props.rowHeight);
+     itemWindow[i].label = labelWindow[i].c_str();
++    const char* cursor = nullptr;
+     if (bookMap && index == mapReadingToc)
+-      itemWindow[i].subtitle = mapHasPreview && index == currentTocIndex ? tr(STR_BOOK_MAP_BOTH) : tr(STR_BOOK_MAP_HERE);
++      cursor = mapHasPreview && index == currentTocIndex ? tr(STR_BOOK_MAP_BOTH) : tr(STR_BOOK_MAP_HERE);
+     else if (bookMap && mapHasPreview && index == currentTocIndex)
+-      itemWindow[i].subtitle = tr(STR_BOOK_MAP_PREVIEW);
+-    else if (tree.hasChildren(index) && item.spineIndex >= 0)
++      cursor = tr(STR_BOOK_MAP_PREVIEW);
++    const Mark mark = BookMapProgress::at(mapMarks, index);
++    const char* status = mark == Mark::Read ? tr(STR_BOOK_MAP_READ)
++                       : mark == Mark::Skipped ? tr(STR_BOOK_MAP_SKIPPED) : nullptr;
++    if (cursor && status) {
++      auto& subtitle = subtitleWindow[i];
++      subtitle.assign(cursor).append(" / ").append(status);
++      itemWindow[i].subtitle = subtitle.c_str();
++    } else if (cursor || status) {
++      itemWindow[i].subtitle = cursor ? cursor : status;
++    } else if (tree.hasChildren(index) && item.spineIndex >= 0 && !indexState) {
+       itemWindow[i].subtitle = tr(STR_HOLD_TO_OPEN_CHAPTER);
++    }
+     itemWindow[i].actionValue = static_cast<int16_t>(nav.top + static_cast<int>(i));
+   }
+ 
+@@ -232,29 +362,79 @@ void EpubReaderChapterSelectionActivity::buildChapterScreen(UiApp::ScreenType& s
+   visibleRows = std::max(1, nav.pageRowsFor(totalItems));
+ }
+ 
++int EpubReaderChapterSelectionActivity::bookMapHeaderHeight() const {
++  return indexState ? BOOK_MAP_RAIL_HEIGHT + 2 * renderer.getLineHeight(SMALL_FONT_ID) + 10 : 18;
++}
++
+ void EpubReaderChapterSelectionActivity::drawBookMapRail(const Rect& safe) const {
+-  if (!bookMap || mapTocCount <= 0 || safe.width < 40) return;
++  if (!bookMap || mapTocCount <= 0 || safe.width < 80) return;
+   const auto& metrics = UITheme::getInstance().getMetrics();
+   const int left = safe.x + 14;
+-  const int right = safe.x + safe.width - 15;
+-  const int railY = TouchHeaderBackButton::contentTop(renderer, mappedInput, safe.y) +
+-                    metrics.verticalSpacing + BOOK_MAP_RAIL_HEIGHT / 2;
+-  const auto xAt = [&](int index) {
+-    if (mapTocCount == 1) return (left + right) / 2;
+-    return left + std::clamp(index, 0, mapTocCount - 1) * (right - left) / (mapTocCount - 1);
++  const int width = safe.width - 28;
++  const int y = TouchHeaderBackButton::contentTop(renderer, mappedInput, safe.y) + metrics.verticalSpacing;
++  if (!indexState) {
++    const int rail = y + 9;
++    const auto xAt = [&](int i) {
++      return mapTocCount == 1 ? left + width / 2 : left + i * (width - 1) / (mapTocCount - 1);
++    };
++    renderer.drawLine(left, rail, left + width - 1, rail);
++    const int ticks = std::min(mapTocCount, 48);
++    for (int i = 0; i < ticks; ++i) {
++      const int x = xAt(ticks == 1 ? 0 : i * (mapTocCount - 1) / (ticks - 1));
++      renderer.drawLine(x, rail - 2, x, rail + 2);
++    }
++    if (mapReadingToc >= 0 && mapReadingToc < mapTocCount) renderer.fillRect(xAt(mapReadingToc) - 3, rail - 4, 7, 9);
++    if (mapHasPreview && currentTocIndex >= 0 && currentTocIndex < mapTocCount)
++      renderer.drawRect(xAt(currentTocIndex) - 4, rail - 6, 9, 13);
++    return;
++  }
++  const int cells = std::min({mapTocCount, width / 5, 64});
++  const auto cellX = [&](int cell) { return left + cell * width / cells; };
++  const auto markerX = [&](int toc) {
++    const int cell = std::min(cells - 1, ((toc + 1) * cells - 1) / mapTocCount);
++    return (cellX(cell) + cellX(cell + 1) - 1) / 2;
+   };
+-  // Tick order comes from the cached EPUB TOC; it represents chapter order, not pages read.
+-  renderer.drawLine(left, railY, right, railY);
+-  constexpr int MAX_TICKS = 48;
+-  const int ticks = std::min(mapTocCount, MAX_TICKS);
+-  for (int i = 0; i < ticks; ++i) {
+-    const int index = ticks == 1 ? 0 : i * (mapTocCount - 1) / (ticks - 1);
+-    const int x = xAt(index);
+-    renderer.drawLine(x, railY - 2, x, railY + 2);
++  for (int i = 0; i < cells; ++i) {
++    const int begin = i * mapTocCount / cells;
++    const int end = (i + 1) * mapTocCount / cells;
++    const int x = cellX(i);
++    const int cellWidth = cellX(i + 1) - x - 1;
++    const Mark first = BookMapProgress::at(mapMarks, begin);
++    drawSectionMark(renderer, first, x, y + 8, cellWidth);
++    if (end - begin <= 1) continue;
++    // Large TOCs share a cell. On a mixed cell draw independent top Read and
++    // bottom Skipped strokes instead of claiming the entire cell is one state.
++    bool mismatch = false, read = first == Mark::Read, skipped = first == Mark::Skipped;
++    for (int toc = begin + 1; toc < std::min(end, BookMapProgress::MAX_ENTRIES); ++toc) {
++      const Mark mark = BookMapProgress::at(mapMarks, toc);
++      mismatch |= mark != first;
++      read |= mark == Mark::Read;
++      skipped |= mark == Mark::Skipped;
++    }
++    if (mismatch || (end > BookMapProgress::MAX_ENTRIES && first != Mark::Unknown)) {
++      renderer.fillRect(x, y + 8, cellWidth, RAIL_MARK_HEIGHT, false);
++      drawSectionMark(renderer, Mark::Unknown, x, y + 8, cellWidth);
++      if (read) renderer.fillRect(x + 1, y + 9, cellWidth - 2, 2);
++      if (skipped) for (int d = 1; d < cellWidth - 1; d += 3) renderer.fillRect(x + d, y + 13, 1, 2);
++    }
+   }
+-  if (mapReadingToc >= 0 && mapReadingToc < mapTocCount) renderer.fillRect(xAt(mapReadingToc) - 3, railY - 4, 7, 9);
++  if (mapReadingToc >= 0 && mapReadingToc < mapTocCount) drawMapCursor(renderer, true, markerX(mapReadingToc), y + 1);
+   if (mapHasPreview && currentTocIndex >= 0 && currentTocIndex < mapTocCount)
+-    renderer.drawRect(xAt(currentTocIndex) - 4, railY - 6, 9, 13);
++    drawMapCursor(renderer, false, markerX(currentTocIndex), y + 18);
++
++  const auto label = [&](const int columns, const int column, const int lineY, const char* text) {
++    const int x = left + column * width / columns;
++    const auto clipped = renderer.truncatedText(SMALL_FONT_ID, text, width / columns - 19);
++    renderer.drawText(SMALL_FONT_ID, x + 16, lineY, clipped.c_str());
++    return x;
++  };
++  const int legendY = y + BOOK_MAP_RAIL_HEIGHT;
++  const int cursorsY = legendY + renderer.getLineHeight(SMALL_FONT_ID) + 4;
++  drawSectionMark(renderer, Mark::Read, label(3, 0, legendY, tr(STR_BOOK_MAP_READ)), legendY + 2, 11);
++  drawSectionMark(renderer, Mark::Skipped, label(3, 1, legendY, tr(STR_BOOK_MAP_SKIPPED)), legendY + 2, 11);
++  drawSectionMark(renderer, Mark::Unknown, label(3, 2, legendY, tr(STR_BOOK_MAP_UNKNOWN)), legendY + 2, 11);
++  drawMapCursor(renderer, true, label(2, 0, cursorsY, tr(STR_BOOK_MAP_HERE)) + 5, cursorsY + 4);
++  drawMapCursor(renderer, false, label(2, 1, cursorsY, tr(STR_BOOK_MAP_PREVIEW_MARKER)) + 5, cursorsY + 4);
+ }
+ 
+ void EpubReaderChapterSelectionActivity::render(RenderLock&&) {
+@@ -262,7 +442,7 @@ void EpubReaderChapterSelectionActivity::render(RenderLock&&) {
+   const auto& metrics = UITheme::getInstance().getMetrics();
+   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+   const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput, safe);
+-  const char* heading = bookMap ? tr(STR_BOOK_MAP) : tr(STR_SELECT_CHAPTER);
++  const char* heading = indexState ? tr(STR_CHAPTER_INDEX) : bookMap ? tr(STR_BOOK_MAP) : tr(STR_SELECT_CHAPTER);
+   uiReady = false;
+   do {
+     renderer.clearScreen();
+diff --git a/src/activities/reader/EpubReaderChapterSelectionActivity.h b/src/activities/reader/EpubReaderChapterSelectionActivity.h
+index a3f8af1..eb07ead 100644
+--- a/src/activities/reader/EpubReaderChapterSelectionActivity.h
++++ b/src/activities/reader/EpubReaderChapterSelectionActivity.h
+@@ -8,6 +8,7 @@
+ #include <memory>
+ #include <string>
+ 
++#include "BookMapProgress.h"
+ #include "CollapsibleToc.h"
+ #include "activities/Activity.h"
+ #include "util/ButtonNavigator.h"
+@@ -15,6 +16,9 @@
+ struct Rect;
+ 
+ class EpubReaderChapterSelectionActivity final : public Activity {
++#ifdef SIMULATOR
++  friend struct ChapterIndexSmokeTest;
++#endif
+   using UiApp = freeink::ui::FreeInkApp<20, 4>;
+   static constexpr size_t CHAPTER_WINDOW_SIZE = 20;
+ 
+@@ -28,6 +32,15 @@ class EpubReaderChapterSelectionActivity final : public Activity {
+   int mapReadingToc = -1;
+   bool mapHasPreview = false;
+   int mapTocCount = 0;
++  BookMapProgress::Snapshot mapMarks{};
++  ChapterIndexViewState* indexState = nullptr;
++  int releaseX = -1;
++  int releaseY = -1;
++  int disclosureSidePadding = 0;
++  int disclosureRowHeight = 0;
++  int bookMapHeaderHeight() const;
++  void expandAncestors(int toc);
++  bool tappedDisclosure(int toc) const;
+   void drawBookMapRail(const Rect& safe) const;
+   freeink::ui::ListNav nav;
+   CollapsibleToc tree;
+@@ -37,10 +50,12 @@ class EpubReaderChapterSelectionActivity final : public Activity {
+   std::atomic<bool> uiReady{false};
+   int visibleRows = 1;
+   std::array<std::string, CHAPTER_WINDOW_SIZE> labelWindow{};
++  std::array<std::string, CHAPTER_WINDOW_SIZE> subtitleWindow{};
+   std::array<freeink::ui::ListItem, CHAPTER_WINDOW_SIZE> itemWindow{};
+ 
+   static void chapterScreen(UiApp::ScreenType& screen, void* user);
+   static void onRowEvent(const freeink::ui::ActionEvent& event, void* user);
++  static void onPreviewEvent(const freeink::ui::ActionEvent& event, void* user);
+   void buildChapterScreen(UiApp::ScreenType& screen);
+   void selectChapter();
+   void activateChapter(bool openParent = false);
+@@ -52,7 +67,8 @@ class EpubReaderChapterSelectionActivity final : public Activity {
+   EpubReaderChapterSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                                      const std::shared_ptr<Epub>& epub, const std::string& epubPath,
+                                      int currentTocIndex, bool bookMap = false, int mapReadingToc = -1,
+-                                     bool mapHasPreview = false);
++                                     bool mapHasPreview = false, const BookMapProgress::Snapshot& marks = {},
++                                     ChapterIndexViewState* indexState = nullptr);
+   void onEnter() override;
+   void onExit() override;
+   void loop() override;
+diff --git a/src/activities/reader/EpubReaderDrawerActivity.cpp b/src/activities/reader/EpubReaderDrawerActivity.cpp
+index 924df47..5714aeb 100644
+--- a/src/activities/reader/EpubReaderDrawerActivity.cpp
++++ b/src/activities/reader/EpubReaderDrawerActivity.cpp
+@@ -529,7 +529,13 @@ void EpubReaderDrawerActivity::onEnter() {
+   const ReaderDrawerCatalog catalog = makeReaderDrawerCatalog(
+       {hasFootnotes, hasDictionary, hasBookmarks, hasClippings, showReadingPaceReset, stablePageCount > 0,
+        !mappedInput.hasTouchHardware(), globalStatsEnabled, bookStatsEnabled, canBrowseAhead,
+-       browsingAhead, hasBookMap});
++       browsingAhead, hasBookMap,
++#if FREEINK_DEVICE_X4PRO
++       true
++#else
++       false
++#endif
++      });
+   for (size_t tab = 0; tab < rootRows.size(); ++tab) {
+     rootRows[tab].reserve(catalog[tab].count);
+     rootRows[tab].assign(catalog[tab].items.begin(), catalog[tab].items.begin() + catalog[tab].count);
+@@ -3369,7 +3375,11 @@ const char* EpubReaderDrawerActivity::rowLabel(const RowId row) const {
+     case RowId::BookMap:
+       return tr(STR_BOOK_MAP);
+     case RowId::SelectChapter:
++#if FREEINK_DEVICE_X4PRO
++      return tr(STR_CHAPTER_INDEX);
++#else
+       return tr(STR_SELECT_CHAPTER);
++#endif
+     case RowId::GoToPercent:
+       return tr(STR_GO_TO_PERCENT);
+     case RowId::GoToStablePage:
+diff --git a/src/activities/reader/EpubReaderMenuModel.h b/src/activities/reader/EpubReaderMenuModel.h
+index 6443f33..33e974d 100644
+--- a/src/activities/reader/EpubReaderMenuModel.h
++++ b/src/activities/reader/EpubReaderMenuModel.h
+@@ -195,6 +195,7 @@ struct ReaderDrawerAvailability {
+   bool canBrowseAhead = false;
+   bool browsingAhead = false;
+   bool hasBookMap = false;
++  bool unifiedChapterIndex = false;
+ };
+ 
+ struct ReaderDrawerTabCatalog {
+@@ -237,18 +238,20 @@ constexpr ReaderDrawerCatalog makeReaderDrawerCatalog(const ReaderDrawerAvailabi
+   layout.add(ReaderDrawerCatalogItem::EmbeddedStyle);
+ 
+   auto& more = catalog[static_cast<size_t>(ReaderDrawerTab::More)];
++  const bool unifiedIndex = available.unifiedChapterIndex;
++  if (unifiedIndex) more.add(ReaderDrawerCatalogItem::SelectChapter);
+   if (available.browsingAhead) {
+     more.add(ReaderDrawerCatalogItem::BrowseReturn);
+     if (available.canBrowseAhead) more.add(ReaderDrawerCatalogItem::BrowseResumeHere);
+-  } else if (available.canBrowseAhead) {
++  } else if (!unifiedIndex && available.canBrowseAhead) {
+     more.add(ReaderDrawerCatalogItem::BrowseAhead);
+   }
+-  if (available.hasBookMap) more.add(ReaderDrawerCatalogItem::BookMap);
++  if (!unifiedIndex && available.hasBookMap) more.add(ReaderDrawerCatalogItem::BookMap);
+   if (available.hasDictionary) {
+     more.add(ReaderDrawerCatalogItem::Lookup);
+     more.add(ReaderDrawerCatalogItem::LookupHistory);
+   }
+-  more.add(ReaderDrawerCatalogItem::SelectChapter);
++  if (!unifiedIndex) more.add(ReaderDrawerCatalogItem::SelectChapter);
+   more.add(ReaderDrawerCatalogItem::GoToPercent);
+   if (available.hasStablePageNumbers) more.add(ReaderDrawerCatalogItem::GoToStablePage);
+   more.add(ReaderDrawerCatalogItem::AutoPageTurn);
+diff --git a/src/activities/reader/TwoSlotFile.h b/src/activities/reader/TwoSlotFile.h
+index 1389525..4099c77 100644
+--- a/src/activities/reader/TwoSlotFile.h
++++ b/src/activities/reader/TwoSlotFile.h
+@@ -76,13 +76,15 @@ inline SlotRead readSlot(const char* tag, const char* path, size_t payloadSize,
+ // Two bounded 184-byte buffers avoid heap churn; 368 bytes is intentional on
+ // the main/render tasks and independent of book/file size.
+ inline size_t read(const char* tag, const char* path, const char* backupPath, const size_t payloadSize,
+-                   bool (*accept)(const uint8_t* data, size_t size), uint8_t* out) {
++                   bool (*accept)(const uint8_t* data, size_t size), uint8_t* out, const bool versionedOnly = false) {
+   uint8_t primaryBuf[MAX_FILE_BYTES] = {};
+   uint8_t backupBuf[MAX_FILE_BYTES] = {};
+   SlotRead primary = readSlot(tag, path, payloadSize, primaryBuf);
+   SlotRead backup = readSlot(tag, backupPath, payloadSize, backupBuf);
+-  if (accept && !accept(primaryBuf, primary.size)) primary.slot.kind = progress_record::SlotKind::Invalid;
+-  if (accept && !accept(backupBuf, backup.size)) backup.slot.kind = progress_record::SlotKind::Invalid;
++  if ((versionedOnly && primary.slot.kind != progress_record::SlotKind::Versioned) ||
++      (accept && !accept(primaryBuf, primary.size))) primary.slot.kind = progress_record::SlotKind::Invalid;
++  if ((versionedOnly && backup.slot.kind != progress_record::SlotKind::Versioned) ||
++      (accept && !accept(backupBuf, backup.size))) backup.slot.kind = progress_record::SlotKind::Invalid;
+   const bool backupFirst = progress_record::newest(primary.slot, backup.slot) == progress_record::BACKUP;
+   for (const bool useBackup : {backupFirst, !backupFirst}) {
+     const SlotRead& slot = useBackup ? backup : primary;
+@@ -98,7 +100,7 @@ inline size_t read(const char* tag, const char* path, const char* backupPath, co
+ // the newest slot already holds these bytes.
+ inline bool write(const char* tag, const char* path, const char* backupPath, const uint8_t* payload,
+                   const size_t payloadSize, bool (*accept)(const uint8_t*, size_t) = nullptr,
+-                  const size_t previousPayloadSize = 0) {
++                  const size_t previousPayloadSize = 0, const bool versionedOnly = false) {
+   if (payloadSize > MAX_PAYLOAD_BYTES) {
+     LOG_ERR(tag, "Slot payload too large: %u", static_cast<unsigned>(payloadSize));
+     return false;
+@@ -107,8 +109,10 @@ inline bool write(const char* tag, const char* path, const char* backupPath, con
+   uint8_t backupBuf[MAX_FILE_BYTES] = {};
+   SlotRead primary = readSlot(tag, path, payloadSize, primaryBuf, previousPayloadSize);
+   SlotRead backup = readSlot(tag, backupPath, payloadSize, backupBuf, previousPayloadSize);
+-  if (accept && !accept(primaryBuf, primary.size)) primary.slot.kind = progress_record::SlotKind::Invalid;
+-  if (accept && !accept(backupBuf, backup.size)) backup.slot.kind = progress_record::SlotKind::Invalid;
++  if ((versionedOnly && primary.slot.kind != progress_record::SlotKind::Versioned) ||
++      (accept && !accept(primaryBuf, primary.size))) primary.slot.kind = progress_record::SlotKind::Invalid;
++  if ((versionedOnly && backup.slot.kind != progress_record::SlotKind::Versioned) ||
++      (accept && !accept(backupBuf, backup.size))) backup.slot.kind = progress_record::SlotKind::Invalid;
+   const progress_record::SlotIndex newest = progress_record::newest(primary.slot, backup.slot);
+   if (newest != progress_record::NONE) {
+     const SlotRead& current = newest == progress_record::PRIMARY ? primary : backup;
+diff --git a/src/simulator/ChapterIndexSmokeTest.cpp b/src/simulator/ChapterIndexSmokeTest.cpp
+new file mode 100644
+index 0000000..495c207
+--- /dev/null
++++ b/src/simulator/ChapterIndexSmokeTest.cpp
+@@ -0,0 +1,295 @@
++#if defined(SIMULATOR) && defined(SIMULATOR_DEVICE_X4_PRO)
++#include "ChapterIndexSmokeTest.h"
++
++#include <Arduino.h>
++#include <Logging.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++
++#include "MappedInputManager.h"
++#include "activities/ActivityManager.h"
++#include "activities/reader/EpubReaderActivity.h"
++#include "activities/reader/EpubReaderChapterSelectionActivity.h"
++#include "activities/reader/EpubReaderUtils.h"
++
++extern ActivityManager activityManager;
++extern GfxRenderer renderer;
++extern MappedInputManager mappedInputManager;
++
++namespace {
++using Mark = BookMapProgress::Mark;
++void require(bool ok, const char* message, int step = -1) {
++  if (!ok) {
++    LOG_ERR("SMOKE", "Book Index [%d]: %s", step, message);
++    std::_Exit(1);
++  }
++}
++void capture(const char* name) {
++  const char* directory = std::getenv("CROSSINK_SIMULATOR_SMOKE_STATUS_BAR_CAPTURES");
++  if (!directory) return;
++  std::filesystem::create_directories(directory);
++  const auto path = std::filesystem::path(directory) / (std::string(name) + ".pgm");
++  FILE* output = std::fopen(path.c_str(), "wb");
++  require(output, "cannot create screenshot");
++  RenderLock lock;
++  const int width = renderer.getScreenWidth(), height = renderer.getScreenHeight();
++  std::fprintf(output, "P5\n%d %d\n255\n", width, height);
++  for (int y = 0; y < height; ++y)
++    for (int x = 0; x < width; ++x) std::fputc(renderer.isPixelBlack(x, y) ? 0 : 255, output);
++  std::fclose(output);
++}
++bool samePosition(const EpubReaderUtils::Progress& a, const EpubReaderUtils::Progress& b) {
++  return a.spineIndex == b.spineIndex && a.pageNumber == b.pageNumber && a.visibleTextOffset == b.visibleTextOffset &&
++         a.updatedAtMs == b.updatedAtMs;
++}
++}  // namespace
++
++bool ChapterIndexSmokeTest::tick() {
++  static unsigned long deadline = millis() + 35000, after = 0;
++  static int step = 0;
++  static bool releasePending = false;
++  static int tapX, tapY;
++  static int previewSpine = -1, previewPage = -1;
++  static EpubReaderUtils::Progress origin;
++  require(millis() < deadline, "timed out", step);
++  if (millis() < after || RenderLock::peek()) return false;
++  if (releasePending) {
++    mappedInputManager.simulatorInjectTouchRelease(tapX, tapY);
++    releasePending = false;
++    after = millis() + 85;
++    return false;
++  }
++  auto* active = activityManager.simulatorCurrentActivity();
++  auto* reader = dynamic_cast<EpubReaderActivity*>(active);
++  auto* index = dynamic_cast<EpubReaderChapterSelectionActivity*>(active);
++  const auto renderedReader = [&] { return reader && reader->section && reader->section->currentPage < reader->section->pageCount; };
++  const auto clearTransitionContact = [] {
++    mappedInputManager.simulatorInjectTouchDown(0, 0);
++    mappedInputManager.suppressCurrentTouchContact();
++    mappedInputManager.simulatorInjectTouchRelease(0, 0);
++    mappedInputManager.simulatorClearInputFrame();
++  };
++  const auto tap = [&](int x, int y) {
++    tapX = x;
++    tapY = y;
++    mappedInputManager.simulatorInjectTouchDown(x, y);
++    releasePending = true;
++    after = millis() + 30;
++    ++step;
++  };
++  const auto tapIndex = [&](int toc, bool chevron) {
++    const int row = index->tree.rowFor(toc);
++    const int center = renderer.getScreenWidth() / 2;
++    for (int y = 60; y < renderer.getScreenHeight() - 50; y += 3) {
++      freeink::ui::Interaction hit;
++      if (index->app.hitPublished(center, y, 1, hit) && hit.value == row) {
++        const int x = chevron ? hit.rect.x + index->disclosureSidePadding + 8 : center;
++        tap(x, hit.rect.y + hit.rect.height / 2);
++        return;
++      }
++    }
++    require(false, "no visible touch target for requested chapter", step);
++  };
++  const auto tapPopup = [&](int row) {
++    const Rect r = reader->browseActionPopup.simulatorOptionRect(row);
++    require(r.width > 0 && r.height > 0, "popup button has no rect", step);
++    tap(r.x + r.width / 2, r.y + r.height / 2);
++  };
++  const auto assertUncommitted = [&] {
++    EpubReaderUtils::Progress saved;
++    require(EpubReaderUtils::loadProgress(*reader->epub, saved) && samePosition(origin, saved),
++            "preview changed the saved reading/Readest checkpoint", step);
++    require(BookMapProgress::at(reader->bookMapProgress.snapshot(), 3) == Mark::Unknown,
++            "preview stamped a skipped state", step);
++  };
++  const auto tapPreview = [&] {
++    int x = renderer.getScreenWidth() / 2;
++    for (int y = 70; y < renderer.getScreenHeight(); ++y) {
++      freeink::ui::Interaction hit;
++      if (index->app.hitPublished(x, y, 2, hit)) {
++        tap(hit.rect.x + hit.rect.width / 2, hit.rect.y + hit.rect.height / 2);
++        return;
++      }
++    }
++    require(false, "Preview pages control missing", step);
++  };
++  if (const char* mode = std::getenv("CROSSINK_SIMULATOR_BOOK_INDEX"); mode && strcmp(mode, "empty") == 0) {
++    switch (step) {
++      case 0: {
++        if (!renderedReader()) return false;
++        require(reader->epub->getTocItemsCount() == 0, "empty fixture unexpectedly has TOC entries", step);
++        SETTINGS.disableReaderTouchscreen = 0;
++        require(reader->saveReadingProgress() && EpubReaderUtils::loadProgress(*reader->epub, origin),
++                "cannot checkpoint an EPUB without a TOC", step);
++        ReaderDrawerAvailability flags{};
++        flags.canBrowseAhead = true;
++        flags.unifiedChapterIndex = true;
++        const auto catalog = makeReaderDrawerCatalog(flags);
++        const auto& more = catalog[static_cast<size_t>(ReaderDrawerTab::More)];
++        require(more.items[0] == ReaderDrawerCatalogItem::SelectChapter, "Book Index is not the first navigation control", step);
++        for (size_t i = 0; i < more.count; ++i)
++          require(more.items[i] != ReaderDrawerCatalogItem::BookMap && more.items[i] != ReaderDrawerCatalogItem::BrowseAhead,
++                  "empty EPUB reintroduced a separate navigation control", step);
++        reader->onReaderMenuConfirm(EpubReaderMenuAction::SELECT_CHAPTER);
++        ++step;
++        break;
++      }
++      case 1:
++        if (!index || !index->uiReady) return false;
++        clearTransitionContact();
++        tapPreview();
++        break;
++      case 2:
++        if (!renderedReader() || !reader->isBrowsingAhead() || !reader->browseActionPopup.isActive()) return false;
++        assertUncommitted();
++        clearTransitionContact();
++        tapPopup(1);
++        break;
++      case 3:
++        if (!renderedReader() || reader->isBrowsingAhead()) return false;
++        assertUncommitted();
++        LOG_INF("SMOKE", "Simulator smoke test passed: Book Index with no TOC still previews and restores the reading spot");
++        return true;
++    }
++    return false;
++  }
++  switch (step) {
++    case 0:
++      if (!renderedReader() || reader->section->pageCount < 2) return false;
++      require(reader->epub->getTocItemsCount() == 6, "test needs the nested fixture", step);
++      SETTINGS.disableReaderTouchscreen = 0;
++      after = millis() + 2150;
++      ++step;
++      break;
++    case 1:
++      if (!renderedReader()) return false;
++      reader->pageTurn(true, "book_index_smoke");
++      ++step;
++      after = millis() + 120;
++      break;
++    case 2:
++      if (!renderedReader() || reader->section->currentPage == 0) return false;
++      require(BookMapProgress::at(reader->bookMapProgress.snapshot(), 0) == Mark::Read,
++              "normal dwell and page turn did not mark Read here", step);
++      require(reader->saveReadingProgress() && EpubReaderUtils::loadProgress(*reader->epub, origin),
++              "cannot checkpoint original position", step);
++      reader->onReaderMenuConfirm(EpubReaderMenuAction::SELECT_CHAPTER);
++      ++step;
++      break;
++    case 3:
++      if (!index || !index->uiReady) return false;
++      require(index->indexState && index->tree.hasChildren(1) && !index->tree.expanded[1],
++              "parent should start collapsed in the Book Index", step);
++      capture("book-index-collapsed");
++      clearTransitionContact();
++      tapIndex(1, true);
++      break;
++    case 4:
++      if (!index || !index->uiReady || !index->tree.expanded[1]) return false;
++      capture("book-index-expanded");
++      tapIndex(2, false);
++      break;
++    case 5:
++      if (!renderedReader() || !reader->isBrowsingAhead() || !reader->browseActionPopup.isActive()) return false;
++      require(reader->currentSpineIndex == 1, "subchapter did not preview on tap", step);
++      assertUncommitted();
++      previewSpine = reader->currentSpineIndex;
++      previewPage = reader->section->currentPage;
++      capture("book-index-preview-popup");
++      clearTransitionContact();
++      tap(8, renderer.getScreenHeight() / 2);
++      break;
++    case 6:
++      if (!renderedReader() || reader->browseActionPopup.isActive()) return false;
++      require(reader->isBrowsingAhead() && reader->currentSpineIndex == previewSpine &&
++                  reader->section->currentPage == previewPage,
++              "outside tap navigated instead of dismissing the popup", step);
++      tap(renderer.getScreenWidth() / 2, renderer.getScreenHeight() / 2);
++      break;
++    case 7:
++      if (!renderedReader() || !reader->browseActionPopup.isActive()) return false;
++      tapPopup(2);  // Book Index in the on-page popup.
++      break;
++    case 8:
++      if (!index || !index->uiReady) return false;
++      require(index->tree.expanded[1] && index->mapHasPreview && index->currentTocIndex == 2,
++              "the nested selection or preview cursor was lost", step);
++      clearTransitionContact();
++      tapPreview();
++      break;
++    case 9:
++      if (!renderedReader() || !reader->isBrowsingAhead()) return false;
++      require(reader->currentSpineIndex == previewSpine && reader->section->currentPage == previewPage,
++              "Back to preview changed the offset", step);
++      assertUncommitted();
++      reader->onReaderMenuConfirm(EpubReaderMenuAction::SELECT_CHAPTER);
++      ++step;
++      break;
++    case 10:
++      if (!index || !index->uiReady) return false;
++      clearTransitionContact();
++      tapIndex(4, false);
++      break;
++    case 11:
++      if (!renderedReader() || reader->currentSpineIndex != 3 || !reader->isBrowsingAhead()) return false;
++      assertUncommitted();
++      clearTransitionContact();
++      tap(renderer.getScreenWidth() / 2, renderer.getScreenHeight() / 2);
++      break;
++    case 12:
++      if (!renderedReader() || !reader->browseActionPopup.isActive()) return false;
++      tapPopup(1);  // Back to reading spot.
++      break;
++    case 13:
++      if (!renderedReader() || reader->isBrowsingAhead()) return false;
++      assertUncommitted();
++      require(reader->currentSpineIndex == origin.spineIndex && reader->section->currentPage == origin.pageNumber,
++              "back did not restore the exact original spot", step);
++      reader->onReaderMenuConfirm(EpubReaderMenuAction::SELECT_CHAPTER);
++      ++step;
++      break;
++    case 14:
++      if (!index || !index->uiReady) return false;
++      clearTransitionContact();
++      tapIndex(4, false);
++      break;
++    case 15:
++      if (!renderedReader() || reader->currentSpineIndex != 3 || !reader->browseActionPopup.isActive()) return false;
++      assertUncommitted();
++      clearTransitionContact();
++      tapPopup(0);  // Resume here.
++      break;
++    case 16: {
++      if (!renderedReader() || reader->isBrowsingAhead()) return false;
++      EpubReaderUtils::Progress saved;
++      require(EpubReaderUtils::loadProgress(*reader->epub, saved) && saved.spineIndex == 3 &&
++                  saved.pageNumber == reader->section->currentPage && !samePosition(origin, saved),
++              "Resume here did not commit the visible position", step);
++      require(BookMapProgress::at(reader->bookMapProgress.snapshot(), 0) == Mark::Read &&
++                  BookMapProgress::at(reader->bookMapProgress.snapshot(), 3) == Mark::Skipped &&
++                  BookMapProgress::at(reader->bookMapProgress.snapshot(), 4) == Mark::Unknown,
++              "explicit navigation should mark only crossed sections", step);
++      {
++        RenderLock lock;
++        reader->bookMapProgress.save(*reader->epub);
++        BookMapProgress reloaded;
++        reloaded.load(*reader->epub);
++        require(reloaded.snapshot() == reader->bookMapProgress.snapshot(), "chapter states did not persist", step);
++        require(reloaded.noteRead(3) && BookMapProgress::at(reloaded.snapshot(), 3) == Mark::Read,
++                "later read evidence did not replace skipped status", step);
++      }
++      reader->onReaderMenuConfirm(EpubReaderMenuAction::SELECT_CHAPTER);
++      ++step;
++      break;
++    }
++    case 17:
++      if (!index || !index->uiReady) return false;
++      capture("book-index-read-and-skipped");
++      LOG_INF("SMOKE", "Simulator smoke test passed: Book Index, nested touch navigation, Read here, Skipped and exact preview commits");
++      return true;
++  }
++  return false;
++}
++#endif
+diff --git a/src/simulator/ChapterIndexSmokeTest.h b/src/simulator/ChapterIndexSmokeTest.h
+new file mode 100644
+index 0000000..e905c1a
+--- /dev/null
++++ b/src/simulator/ChapterIndexSmokeTest.h
+@@ -0,0 +1,5 @@
++#pragma once
++
++struct ChapterIndexSmokeTest {
++  static bool tick();
++};
+diff --git a/src/simulator/SimulatorSmokeTest.cpp b/src/simulator/SimulatorSmokeTest.cpp
+index 0ed15eb..992dec9 100644
+--- a/src/simulator/SimulatorSmokeTest.cpp
++++ b/src/simulator/SimulatorSmokeTest.cpp
+@@ -28,6 +28,7 @@
+ #include "ClippingSelectionSmokeTest.h"
+ #if defined(SIMULATOR_DEVICE_X4_PRO)
+ #include "FootnotePopupSmokeTest.h"
++#include "ChapterIndexSmokeTest.h"
+ #endif
+ #include "OpdsCatalogSmokeTest.h"
+ #include "PluginSmokeTest.h"
+@@ -9613,6 +9614,15 @@ class SimulatorSmokeTest {
+           queueStep("Library delta initial catalog", SmokeStep::LibraryDeltaInitial, 8);
+           break;
+         }
++#if FREEINK_DEVICE_X4PRO
++        if (std::getenv("CROSSINK_SIMULATOR_BOOK_INDEX")) {
++          const char* book = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
++          if (!book || !Storage.exists(book)) fail("Book Index fixture EPUB missing");
++          activityManager.goToReader(book, true);
++          queueStep("Reader for Book Index", SmokeStep::Reader, 16);
++          break;
++        }
++#endif
+ #if CROSSINK_APP_CAP_TOUCH
+         if (std::getenv("CROSSINK_SIMULATOR_WIKIPEDIA")) {
+           const char* book = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
+@@ -11313,6 +11323,12 @@ class SimulatorSmokeTest {
+       }
+ 
+       case SmokeStep::Reader:
++#if FREEINK_DEVICE_X4PRO
++        if (std::getenv("CROSSINK_SIMULATOR_BOOK_INDEX")) {
++          if (ChapterIndexSmokeTest::tick()) std::_Exit(0);
++          break;
++        }
++#endif
+ #if CROSSINK_APP_CAP_TOUCH
+         if (std::getenv("CROSSINK_SIMULATOR_WIKIPEDIA")) {
+           if (WikipediaSmokeTest::tick()) {
