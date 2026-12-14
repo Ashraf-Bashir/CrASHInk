@@ -1,0 +1,314 @@
+diff --git a/scripts/run_simulator_smoke_test.py b/scripts/run_simulator_smoke_test.py
+index a017e71..a522792 100755
+--- a/scripts/run_simulator_smoke_test.py
++++ b/scripts/run_simulator_smoke_test.py
+@@ -533,6 +533,8 @@ def run_smoke(args: argparse.Namespace) -> int:
+             env["CROSSINK_SIMULATOR_SMOKE_SETTINGS_BACK"] = "1"
+         if args.interval_layout:
+             env["CROSSINK_SIMULATOR_SMOKE_INTERVAL_LAYOUT"] = "1"
++        if args.global_screen_margins:
++            env["CROSSINK_SIMULATOR_SMOKE_GLOBAL_SCREEN_MARGINS"] = "1"
+         if args.menu_orientation:
+             env["CROSSINK_SIMULATOR_SMOKE_MENU_ORIENTATION"] = "1"
+         if args.home_swipe:
+@@ -599,6 +601,10 @@ def run_smoke(args: argparse.Namespace) -> int:
+         print("Simulator did not complete the Settings back-zone checks", file=sys.stderr)
+         return 2
+ 
++    if args.global_screen_margins and "Simulator smoke test passed: global screen margins" not in proc.stdout:
++        print("Simulator did not complete the global margin checks", file=sys.stderr)
++        return 2
++
+     if args.interval_layout and "Simulator smoke test passed: interval layout" not in proc.stdout:
+         print("Simulator did not complete the interval layout checks", file=sys.stderr)
+         return 2
+@@ -741,6 +747,7 @@ def parse_args() -> argparse.Namespace:
+     parser.add_argument("--about-captures", help="Directory for About framebuffer captures (PGM)")
+     parser.add_argument("--sync-server-captures", help="Directory for Sync Server settings captures (PGM)")
+     parser.add_argument("--settings-back", action="store_true", help="Check consistent back headers, tap targets and navigation across screens, themes, orientations and sizes (touch profiles)")
++    parser.add_argument("--global-screen-margins", action="store_true", help="Check global margin sliders, persisted values and EPUB inheritance")
+     parser.add_argument("--interval-layout", action="store_true", help="Check interval picker spacing and touch targets in all rotations and UI scales; captures via --about-captures")
+     parser.add_argument("--menu-orientation", action="store_true", help="Check physical menu labels/actions in all rotations independently of reader preferences; captures via --about-captures")
+     parser.add_argument("--home-swipe", action="store_true", help="Check bottom-edge Home swipes, ordinary list swipes, and reader menu gestures on touch devices")
+diff --git a/src/SettingsList.cpp b/src/SettingsList.cpp
+index 7c01868..2a69f05 100644
+--- a/src/SettingsList.cpp
++++ b/src/SettingsList.cpp
+@@ -141,14 +141,17 @@ void forEachBaseSetting(SettingVisitor visitor, void* context) {
+           .withEnumRawValues({CrossPointSettings::PORTRAIT, CrossPointSettings::LANDSCAPE_CW,
+                               CrossPointSettings::LANDSCAPE_CCW, CrossPointSettings::INVERTED}));
+   add(SettingInfo::Submenu(StrId::STR_SCREEN_MARGIN, SettingAction::ScreenMargin));
++  // Use the reader slider's signed range when loading settings and in Web Settings.
+   add(SettingInfo::Value(StrId::STR_TOP_BOTTOM, &CrossPointSettings::screenMarginVertical,
+-                         {CrossPointSettings::MIN_SCREEN_MARGIN, CrossPointSettings::MAX_SCREEN_MARGIN,
++                         {CrossPointSettings::MARGIN_LOWEST, CrossPointSettings::MARGIN_HIGHEST,
+                           CrossPointSettings::SCREEN_MARGIN_SMALL_STEP},
+-                         "screenMarginVertical", StrId::STR_CAT_READER));
++                         "screenMarginVertical", StrId::STR_CAT_READER)
++          .asSigned());
+   add(SettingInfo::Value(StrId::STR_LEFT_RIGHT, &CrossPointSettings::screenMarginHorizontal,
+-                         {CrossPointSettings::MIN_SCREEN_MARGIN, CrossPointSettings::MAX_SCREEN_MARGIN,
++                         {CrossPointSettings::MARGIN_LOWEST, CrossPointSettings::MARGIN_HIGHEST,
+                           CrossPointSettings::SCREEN_MARGIN_SMALL_STEP},
+-                         "screenMarginHorizontal", StrId::STR_CAT_READER));
++                         "screenMarginHorizontal", StrId::STR_CAT_READER)
++          .asSigned());
+   add(SettingInfo::Toggle(StrId::STR_PUBLISHER_PAGE_NUMBERS, &CrossPointSettings::publisherPageNumbers,
+                           "publisherPageNumbers", StrId::STR_CAT_READER));
+   add(SettingInfo::Enum(
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 33235c9..9c1d199 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -1339,6 +1339,7 @@ ReaderViewportLayout computeReaderViewportLayout(GfxRenderer& renderer, const bo
+   layout.marginLeft = std::max(0, layout.marginLeft);
+   layout.marginRight = std::max(0, layout.marginRight);
+   layout.marginTop = std::max(0, layout.marginTop);
++  layout.marginBottom = std::max(0, layout.marginBottom);
+ 
+   const auto& border = renderer.getLightLeakInsets();
+   if (border.left || border.right) {
+diff --git a/src/activities/reader/EpubReaderDrawerActivity.cpp b/src/activities/reader/EpubReaderDrawerActivity.cpp
+index 560bed2..f846bf3 100644
+--- a/src/activities/reader/EpubReaderDrawerActivity.cpp
++++ b/src/activities/reader/EpubReaderDrawerActivity.cpp
+@@ -2810,12 +2810,14 @@ void EpubReaderDrawerActivity::renderPreviewText(const ReaderSettingsDraft& prev
+   renderer.getOrientedViewableTRBL(&orientedTop, &orientedRight, &orientedBottom, &orientedLeft);
+   (void)orientedBottom;
+   const int clockReservation = ReaderUtils::getTopStatusBarReservedHeight(renderer);
+-  const int previewYOffset =
+-      orientedTop + std::max(static_cast<int>(previewSettings.screenMarginVertical),
+-                             clockReservation > 0 ? clockReservation + ReaderUtils::TOP_STATUS_BAR_TEXT_PADDING : 0);
+-  const int previewXOffset = orientedLeft + previewSettings.screenMarginHorizontal;
+-  const int previewWidth = std::max(1, renderer.getScreenWidth() - orientedLeft - orientedRight -
+-                                           static_cast<int>(previewSettings.screenMarginHorizontal) * 2);
++  const int verticalMargin = CrossPointSettings::marginOf(previewSettings.screenMarginVertical);
++  const int horizontalMargin = CrossPointSettings::marginOf(previewSettings.screenMarginHorizontal);
++  const int previewYOffset = std::max(0, orientedTop +
++      (clockReservation > 0 ? std::max(verticalMargin, clockReservation + ReaderUtils::TOP_STATUS_BAR_TEXT_PADDING)
++                            : verticalMargin));
++  const int previewXOffset = std::max(0, orientedLeft + horizontalMargin);
++  const int previewRightMargin = std::max(0, orientedRight + horizontalMargin);
++  const int previewWidth = std::max(1, renderer.getScreenWidth() - previewXOffset - previewRightMargin);
+   if (sourceLayout && EpubReaderPreviewModel::RETAINS_SOURCE_BLOCKS) {
+     renderer.beginTextClip(safe.x, clipTop, safe.width, clipHeight);
+     const int left = previewModel->sourceLeft();
+diff --git a/src/activities/reader/ReaderRuling.cpp b/src/activities/reader/ReaderRuling.cpp
+index 456e82b..9ab2d37 100644
+--- a/src/activities/reader/ReaderRuling.cpp
++++ b/src/activities/reader/ReaderRuling.cpp
+@@ -5,9 +5,10 @@
+ void ReaderRuling::drawSelectionPage(const GfxRenderer& renderer, const Page& page, int fontId, int left, int top) {
+   if (!SETTINGS.ruledLines) return;
+   const auto bezel = renderer.getViewableInsets().rotated(static_cast<unsigned>(renderer.getOrientation()));
+-  const int width = renderer.getScreenWidth() - left - SETTINGS.screenMarginHorizontal - bezel.edges[1];
+-  const int bottom =
+-      renderer.getScreenHeight() - bezel.edges[2] - ReaderUtils::getReaderFooterReservedHeight(renderer, false);
++  const int right = std::max(0, bezel.edges[1] + SETTINGS.marginHorizontal());
++  const int width = renderer.getScreenWidth() - left - right;
++  const int footer = std::max(0, bezel.edges[2] + ReaderUtils::getReaderFooterReservedHeight(renderer, false));
++  const int bottom = renderer.getScreenHeight() - footer;
+   ReaderRuling{SETTINGS.ruledLines, left, width, bottom, SETTINGS.lineHeightPercent}.drawPage(renderer, page, fontId,
+                                                                                               top);
+ }
+diff --git a/src/activities/reader/ReaderUtils.h b/src/activities/reader/ReaderUtils.h
+index b8eb6d6..f3fa665 100644
+--- a/src/activities/reader/ReaderUtils.h
++++ b/src/activities/reader/ReaderUtils.h
+@@ -103,7 +103,7 @@ inline bool bottomStatusBarHasTextLane() {
+ }
+ 
+ inline int getReaderFooterReservedHeight(const GfxRenderer& renderer, const bool automaticPageTurnActive) {
+-  if (SETTINGS.readerStatusBar(ReaderStatusBarPosition::Bottom).hidden) return SETTINGS.screenMarginVertical;
++  if (SETTINGS.readerStatusBar(ReaderStatusBarPosition::Bottom).hidden) return SETTINGS.marginVertical();
+   const int statusBarHeight = UITheme::getInstance().getStatusBarHeight(renderer);
+   if (automaticPageTurnActive && !bottomStatusBarHasTextLane()) {
+     const int autoTurnBarHeight =
+diff --git a/src/activities/reader/TxtReaderActivity.cpp b/src/activities/reader/TxtReaderActivity.cpp
+index fc76c09..34678b2 100644
+--- a/src/activities/reader/TxtReaderActivity.cpp
++++ b/src/activities/reader/TxtReaderActivity.cpp
+@@ -683,7 +683,7 @@ void TxtReaderActivity::initializeReader() {
+   cachedHorizontalMargin = SETTINGS.marginHorizontalNonNegative();
+   cachedParagraphAlignment = SETTINGS.paragraphAlignment;
+   cachedTopStatusBarHeight = ReaderUtils::getTopStatusBarReservedHeight(renderer);
+-  cachedFooterReservedHeight = ReaderUtils::getReaderFooterReservedHeight(renderer, false);
++  cachedFooterReservedHeight = std::max(0, ReaderUtils::getReaderFooterReservedHeight(renderer, false));
+   cachedViewableInsets = renderer.getViewableInsets();
+ 
+   // Calculate viewport dimensions
+@@ -823,7 +823,7 @@ void TxtReaderActivity::render(RenderLock&&) {
+                       cachedRowHeight != getReaderLineHeight(renderer, cachedFontId) ||
+                       cachedViewableInsets != renderer.getViewableInsets() ||
+                       cachedTopStatusBarHeight != ReaderUtils::getTopStatusBarReservedHeight(renderer) ||
+-                      cachedFooterReservedHeight != ReaderUtils::getReaderFooterReservedHeight(renderer, false))) {
++                      cachedFooterReservedHeight != std::max(0, ReaderUtils::getReaderFooterReservedHeight(renderer, false)))) {
+     if (currentPage >= 0 && currentPage < static_cast<int>(pageOffsets.size())) {
+       if (!statusBarRelayoutOffset) statusBarRelayoutOffset = pageOffsets[currentPage];
+       readingOffset = *statusBarRelayoutOffset;
+@@ -1239,7 +1239,7 @@ bool TxtReaderActivity::drawCurrentPageToBuffer(const std::string& filePath, Gfx
+   } else {
+     marginTop += verticalMargin;
+   }
+-  marginBottom += ReaderUtils::getReaderFooterReservedHeight(renderer, false);
++  marginBottom += std::max(0, ReaderUtils::getReaderFooterReservedHeight(renderer, false));
+ 
+   const int vw = renderer.getScreenWidth() - marginLeft - marginRight;
+   const int vh = renderer.getScreenHeight() - marginTop - marginBottom;
+diff --git a/src/activities/settings/SettingsActivity.cpp b/src/activities/settings/SettingsActivity.cpp
+index 6a301eb..81786fa 100644
+--- a/src/activities/settings/SettingsActivity.cpp
++++ b/src/activities/settings/SettingsActivity.cpp
+@@ -2214,4 +2214,10 @@ void SettingsActivity::simulatorOpenFrontButtons() {
+   selectedCategoryIndex = 2;
+   openSubmenu(SettingAction::ControlsFrontButtons);
+ }
++
++void SettingsActivity::simulatorOpenScreenMargin(const bool horizontal) {
++  selectedCategoryIndex = 1;
++  openSubmenu(SettingAction::ScreenMargin);
++  openScreenMarginPicker(readerScreenMarginSettings[horizontal ? 1 : 0]);
++}
+ #endif
+diff --git a/src/activities/settings/SettingsActivity.h b/src/activities/settings/SettingsActivity.h
+index de4f62f..6720b6f 100644
+--- a/src/activities/settings/SettingsActivity.h
++++ b/src/activities/settings/SettingsActivity.h
+@@ -393,6 +393,7 @@ class SettingsActivity final : public Activity {
+   void enableTouchscreenRecovery() { touchscreenRecovery = true; }
+ #ifdef SIMULATOR
+   void simulatorOpenFrontButtons();
++  void simulatorOpenScreenMargin(bool horizontal);
+   int simulatorCategoryIndex() const { return selectedCategoryIndex; }
+   int simulatorSelectedIndex() const { return selectedSettingIndex; }
+   bool simulatorOptionPopupActive() const { return optionPopup.isActive(); }
+diff --git a/src/simulator/SimulatorSmokeTest.cpp b/src/simulator/SimulatorSmokeTest.cpp
+index 20fc19e..cfaca10 100644
+--- a/src/simulator/SimulatorSmokeTest.cpp
++++ b/src/simulator/SimulatorSmokeTest.cpp
+@@ -572,6 +572,7 @@ std::optional<uint32_t> EpubReaderCompletionSmokeTest::statusAnchor;
+ // Inspect values after dispatching physical key edges through each real slider loop.
+ struct SliderOrientationSmokeTest {
+   static int value(const IntervalSelectionActivity& slider) { return slider.value; }
++  static void moveTo(IntervalSelectionActivity& slider, const int value) { slider.adjustValue(value - slider.value); }
+   static bool clearsHeader(const IntervalSelectionActivity& slider) {
+     const auto header = slider.pickerHeaderRect();
+     const auto layout = slider.legacyLayout();
+@@ -3140,6 +3141,7 @@ enum class SmokeStep : uint8_t {
+   CoverPickerReopened,
+   CoverPickerRestored,
+   LibraryPriority,
++  GlobalScreenMargins,
+   LibraryDeltaInitial,
+   LibraryDeltaNoOp,
+   LibraryDeltaChanged,
+@@ -3595,6 +3597,7 @@ class SimulatorSmokeTest {
+   size_t scriptIndex = 0;
+   unsigned libraryRefreshPass = 0;
+   unsigned priorityPhase = 0;
++  unsigned screenMarginPhase = 0;
+   uint16_t libraryBaselineBooks = 0;
+   SmokeStep inputCompletionStep = SmokeStep::Done;
+   unsigned carouselCachePass = 0;
+@@ -9622,6 +9625,14 @@ class SimulatorSmokeTest {
+           queueStep("Book cover Library", SmokeStep::CoverPickerLibrary, 8);
+           break;
+         }
++        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_GLOBAL_SCREEN_MARGINS")) {
++          using C = CrossPointSettings;
++          SETTINGS.screenMarginVertical = C::MIN_SCREEN_MARGIN;
++          SETTINGS.screenMarginHorizontal = C::MIN_SCREEN_MARGIN;
++          activityManager.goToSettings();
++          queueStep("Global Screen Margins", SmokeStep::GlobalScreenMargins, 8);
++          break;
++        }
+         if (std::getenv("CROSSINK_SIMULATOR_CRASHINK_PRIORITY")) {
+           if (!mappedInputManager.hasHomeKey()) fail("Priority Reading regression needs X4 Pro simulator");
+           SETTINGS.librarySortMethod = 0;
+@@ -10850,6 +10861,86 @@ class SimulatorSmokeTest {
+         std::_Exit(0);
+       }
+ 
++      case SmokeStep::GlobalScreenMargins: {
++        using C = CrossPointSettings;
++        constexpr int values[] = {0, 3, -9, -17, 127, -30};
++        const auto axisValue = [](const bool horizontal) {
++          return horizontal ? SETTINGS.marginHorizontal() : SETTINGS.marginVertical();
++        };
++        if (screenMarginPhase < 12) {
++          const unsigned change = screenMarginPhase / 2;
++          const bool horizontal = change % 2 != 0;
++          if (!(screenMarginPhase & 1)) {
++            auto* settings = dynamic_cast<SettingsActivity*>(activityManager.simulatorCurrentActivity());
++            if (!settings) fail("Global margin picker didn't return to Settings");
++            settings->simulatorOpenScreenMargin(horizontal);
++            ++screenMarginPhase;
++            queueStep("Open global margin slider", SmokeStep::GlobalScreenMargins, 6);
++          } else {
++            auto* slider = dynamic_cast<IntervalSelectionActivity*>(activityManager.simulatorCurrentActivity());
++            if (!slider || SliderOrientationSmokeTest::value(*slider) != axisValue(horizontal))
++              fail("Global margin slider didn't start at the stored value");
++            SliderOrientationSmokeTest::moveTo(*slider, values[change]);
++            if (SliderOrientationSmokeTest::value(*slider) != values[change])
++              fail("Global margin slider rejected %d", values[change]);
++            inputScript.clear();
++            addTap(MappedInputManager::Button::Confirm);
++            inputScript.push_back(render("Confirm global margin", 6));
++            scriptIndex = 0;
++            inputCompletionStep = SmokeStep::GlobalScreenMargins;
++            step = SmokeStep::ReaderInput;
++            ++screenMarginPhase;
++          }
++          break;
++        }
++
++        if (screenMarginPhase == 12) {
++          const auto reload = [](int topBottom, int leftRight) {
++            SETTINGS.screenMarginVertical = C::MIN_SCREEN_MARGIN;
++            SETTINGS.screenMarginHorizontal = C::MIN_SCREEN_MARGIN;
++            if (!SETTINGS.loadFromFile() || SETTINGS.marginVertical() != topBottom ||
++                SETTINGS.marginHorizontal() != leftRight)
++              fail("Global margins changed across settings reload: got %d/%d, expected %d/%d",
++                   SETTINGS.marginVertical(), SETTINGS.marginHorizontal(), topBottom, leftRight);
++          };
++          // Read each saved picker value without carrying the current settings through reload.
++          reload(127, -30);
++
++          const auto verifySavedPair = [&](const int topBottom, const int leftRight) {
++            SETTINGS.screenMarginVertical = C::encodeSignedSetting(topBottom, C::MARGIN_LOWEST, C::MARGIN_HIGHEST);
++            SETTINGS.screenMarginHorizontal = C::encodeSignedSetting(leftRight, C::MARGIN_LOWEST, C::MARGIN_HIGHEST);
++            if (!SETTINGS.saveToFile()) fail("Could not save global margin fixture");
++            reload(topBottom, leftRight);
++          };
++          verifySavedPair(0, 3);
++          verifySavedPair(-9, -17);
++          JsonDocument legacy;
++          legacy["screenMargin"] = 150;
++          SETTINGS.fromJson(legacy.as<JsonVariantConst>());
++          if (SETTINGS.marginVertical() != 127 || SETTINGS.marginHorizontal() != 127)
++            fail("Legacy single-axis margin didn't inherit on both axes");
++
++          verifySavedPair(-9, -17);
++          auto bottom = SETTINGS.readerStatusBar(ReaderStatusBarPosition::Bottom);
++          bottom.hidden = true;
++          SETTINGS.bottomReaderStatusBar = bottom;
++          if (ReaderUtils::getReaderFooterReservedHeight(renderer, false) != -9)
++            fail("Hidden footer interpreted a negative margin as an unsigned byte");
++          const char* book = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
++          if (!book || !Storage.exists(book)) fail("Missing global margin fixture EPUB");
++          activityManager.goToReader(book, true);
++          ++screenMarginPhase;
++          queueStep("Reopen book with saved global margins", SmokeStep::GlobalScreenMargins, 10);
++          break;
++        }
++        if (!dynamic_cast<EpubReaderActivity*>(activityManager.simulatorCurrentActivity()) ||
++            SETTINGS.marginVertical() != -9 ||
++            SETTINGS.marginHorizontal() != -17)
++          fail("Fresh book did not inherit the saved global margins");
++        LOG_INF("SMOKE", "Simulator smoke test passed: global screen margins (settings picker, reload, legacy and EPUB)");
++        std::_Exit(0);
++        break;
++      }
+       case SmokeStep::LibraryPriority: {
+ #if CROSSINK_APP_CAP_TOUCH
+         auto* library = dynamic_cast<LibraryActivity*>(activityManager.simulatorCurrentActivity());
