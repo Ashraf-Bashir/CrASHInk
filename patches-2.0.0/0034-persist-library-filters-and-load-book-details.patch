@@ -1,0 +1,1226 @@
+diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
+index 7bf49d0..5c689ef 100644
+--- a/lib/I18n/translations/english.yaml
++++ b/lib/I18n/translations/english.yaml
+@@ -1296,7 +1296,9 @@ STR_PRIORITY_READING_REMOVE: "Remove from Priority Reading"
+ STR_PRIORITY_READING_EMPTY: "No priority books yet"
+ STR_PRIORITY_READING_ADD_BOOKS: "Add books"
+ STR_PRIORITY_READING_ADD_COUNT: "Add (%u)"
+-STR_PRIORITY_READING_PICK_HINT: "Tap the books you want to read next."
++STR_PRIORITY_READING_PICK_READ: "Read"
++STR_PRIORITY_READING_PICK_UNREAD: "Unread"
++STR_PRIORITY_READING_PICK_NO_STATUS: "Check Read or Unread to show books."
+ STR_PRIORITY_READING_MANUAL: "My order"
+ STR_PRIORITY_READING_AZ: "Title A–Z"
+ STR_PRIORITY_READING_ZA: "Title Z–A"
+diff --git a/src/CrossPointSettings.cpp b/src/CrossPointSettings.cpp
+index a61889c..41935f0 100644
+--- a/src/CrossPointSettings.cpp
++++ b/src/CrossPointSettings.cpp
+@@ -517,6 +517,8 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
+   doc["libraryShowTxt"] = libraryShowTxt;
+   doc["libraryShowMarkdown"] = libraryShowMarkdown;
+   doc["libraryHideFinishedBooks"] = libraryHideFinishedBooks;
++  doc["libraryPriorityReadingSelected"] = libraryPriorityReadingSelected;
++  doc["libraryPriorityAddStatus"] = libraryPriorityAddStatus;
+ 
+   doc["disablePageTurnGestures"] = disablePageTurnGestures;
+   doc["frontButtonBack"] = frontButtonBack;
+@@ -777,6 +779,10 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
+   readLibraryChoice("libraryShowTxt", libraryShowTxt, 2);
+   readLibraryChoice("libraryShowMarkdown", libraryShowMarkdown, 2);
+   readLibraryChoice("libraryHideFinishedBooks", libraryHideFinishedBooks, 2);
++  libraryPriorityReadingSelected = 0;
++  libraryPriorityAddStatus = LIBRARY_BOOKS_UNREAD;
++  readLibraryChoice("libraryPriorityReadingSelected", libraryPriorityReadingSelected, 2);
++  readLibraryChoice("libraryPriorityAddStatus", libraryPriorityAddStatus, LIBRARY_BOOKS_BOTH + 1);
+ 
+   // Only the generic-file fallback imports CrossPoint's combined touch mode.
+   // Explicit CrossInk gesture keys identify a CrossInk document, even at the old path.
+diff --git a/src/CrossPointSettings.h b/src/CrossPointSettings.h
+index 507b84e..c808449 100644
+--- a/src/CrossPointSettings.h
++++ b/src/CrossPointSettings.h
+@@ -722,6 +722,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
+   uint8_t libraryShowTxt = 1;
+   uint8_t libraryShowMarkdown = 1;
+   uint8_t libraryHideFinishedBooks = 0;
++  // The Library view survives activity recreation and reboot. The Add books
++  // picker temporarily opens the full catalog without changing this choice.
++  uint8_t libraryPriorityReadingSelected = 0;
++  static constexpr uint8_t LIBRARY_BOOKS_UNREAD = 1u << 0;
++  static constexpr uint8_t LIBRARY_BOOKS_READ = 1u << 1;
++  static constexpr uint8_t LIBRARY_BOOKS_BOTH = LIBRARY_BOOKS_UNREAD | LIBRARY_BOOKS_READ;
++  uint8_t libraryPriorityAddStatus = LIBRARY_BOOKS_UNREAD;
+   // Hide file extensions in the file browser right-side value column (0 = show, 1 = hide)
+   uint8_t hideFileExtension = 0;
+   // File browser display row style (0 = one-line theme list, 1 = two-line compact display)
+diff --git a/src/activities/library/LibraryActivity.cpp b/src/activities/library/LibraryActivity.cpp
+index ba7a0c2..8a975b7 100644
+--- a/src/activities/library/LibraryActivity.cpp
++++ b/src/activities/library/LibraryActivity.cpp
+@@ -64,6 +64,8 @@ constexpr int HEADER_CONTROL_GAP = 10;
+ constexpr int BATCH_CANCEL_CONTROL = 10;
+ constexpr int BATCH_APPLY_CONTROL = BATCH_CANCEL_CONTROL + 1;
+ constexpr int PRIORITY_SEARCH_CONTROL = BATCH_APPLY_CONTROL + 1;
++constexpr int PRIORITY_READ_CONTROL = PRIORITY_SEARCH_CONTROL + 1;
++constexpr int PRIORITY_UNREAD_CONTROL = PRIORITY_READ_CONTROL + 1;
+ constexpr int BATCH_BUTTON_WIDTH = 84;
+ int gridColumns() { return CoverGridLayout::Columns; }
+ int gridPageSize() { return 9; }
+@@ -103,6 +105,7 @@ struct LibraryActivity::Scan {
+   bool keepVisible = false, snapshotValid = false, snapshotOpened = false;
+ 
+   bool probeIndex = false;
++  bool prepareMembership = true;
+   Sort viewSort = Sort::DateAdded;
+   bool descending = true;
+   uint8_t hideFinished = 0;
+@@ -121,7 +124,7 @@ struct LibraryActivity::Scan {
+   }
+ 
+   void prepareView() {
+-    if (viewSort == Sort::RecentlyRead || cancel.load()) return;
++    if (!prepareMembership || viewSort == Sort::RecentlyRead || cancel.load()) return;
+     library::LibraryIndexFile next;
+     if (!next.open(library::libraryIndexPath())) { LOG_ERR("LIB", "Cannot open refreshed catalog view"); return; }
+     const auto count = next.bookCount();
+@@ -252,6 +255,7 @@ void LibraryActivity::onEnter() {
+     genreScratch.reserve(128);
+     subtitleScratch.reserve(448);
+     sort = SETTINGS.librarySortMethod == static_cast<uint8_t>(Sort::DateAdded) ? Sort::DateAdded : Sort::RecentlyRead;
++    priorityOnly = SETTINGS.libraryPriorityReadingSelected != 0;
+     descending = true;
+     if (restoreSync) {
+       sort = syncResume.tab == static_cast<uint8_t>(Sort::DateAdded) ? Sort::DateAdded : Sort::RecentlyRead;
+@@ -353,6 +357,7 @@ void LibraryActivity::rebuildIndex(const bool refresh, const bool keepVisible) {
+     scan->viewSort = sort; scan->descending = descending; scan->hideFinished = SETTINGS.libraryHideFinishedBooks;
+     // In a Recently Opened view there is no UI index handle, so the worker may probe it safely.
+     scan->probeIndex = refresh && sort == Sort::RecentlyRead;
++    scan->prepareMembership = !priorityPicking && !priorityOnly;
+     scan->query = query; scan->order = indexOrder();
+     activeScan = scan;
+     if (xTaskCreate(&Scan::run, "LibraryScan", 12288, scan.get(), tskIDLE_PRIORITY, nullptr) == pdPASS) {
+@@ -672,14 +677,16 @@ bool LibraryActivity::restoreFilterCache() {
+ }
+ void LibraryActivity::saveFilterCache() {
+   if (scan && scan->keepVisible) return; // never overwrite the worker's new catalog membership
+-  if (!filterFailed)
++  // Picker membership depends on live completion and must never overwrite
++  // (or be read from) the full Library's persisted membership.
++  if (!priorityPicking && !filterFailed)
+     library::saveViewCache(false, cachedViewKey, filterSourceCount, filteredCount, filterBits.get(),
+                            (filterSourceCount + 7u) / 8u);
+ }
+ 
+ void LibraryActivity::saveViewProgress() {
+   if (scan && scan->keepVisible) return;
+-  if (priorityOnly || !filterWork || filterFailed) return;
++  if (priorityOnly || priorityPicking || !filterWork || filterFailed) return;
+   if (sort == Sort::RecentlyRead)
+     library::saveViewCache(true, cachedViewKey, RECENT_BOOKS.getCount(), recentCount, recentRows, sizeof(recentRows),
+                            filterWork->cursor);
+@@ -688,6 +695,12 @@ void LibraryActivity::saveViewProgress() {
+                            (filterSourceCount + 7u) / 8u, filterProcessedCount);
+ }
+ 
++uint8_t LibraryActivity::bookStatusFilter() const {
++  if (priorityPicking) return SETTINGS.libraryPriorityAddStatus;
++  return SETTINGS.libraryHideFinishedBooks ? CrossPointSettings::LIBRARY_BOOKS_UNREAD
++                                           : CrossPointSettings::LIBRARY_BOOKS_BOTH;
++}
++
+ void LibraryActivity::applyFilter() {
+   paintedCovers.invalidate();
+   failedCoverSlots = 0;
+@@ -713,11 +726,12 @@ void LibraryActivity::applyFilter() {
+     resolveRecents();
+     return;
+   }
+-  if (!index.isOpen() || index.bookCount() == 0) return;
++  if (!index.isOpen() || index.bookCount() == 0 || !bookStatusFilter()) return;
+   const uint16_t sourceCount = index.bookCount();
+   filterOrder = indexOrder();
+   filterSourceCount = sourceCount;
+-  if (query.empty() && !SETTINGS.libraryHideFinishedBooks && (index.header().flags & library::CLIX_FLAG_EPUB_ONLY)) {
++  if (query.empty() && bookStatusFilter() == CrossPointSettings::LIBRARY_BOOKS_BOTH &&
++      (index.header().flags & library::CLIX_FLAG_EPUB_ONLY)) {
+     // Every row is already eligible; the index permutation is the entire view.
+     identityFilter = true;
+     filteredCount = filterProcessedCount = sourceCount;
+@@ -732,7 +746,7 @@ void LibraryActivity::applyFilter() {
+     filterFailed = true;
+     return;
+   }
+-  if (restoreFilterCache() && filterProcessedCount == filterSourceCount) return;
++  if (!priorityPicking && restoreFilterCache() && filterProcessedCount == filterSourceCount) return;
+   warmedCoverView = 0;
+   // One bounded scratch object (~2 KiB of reused strings plus optional 512-byte
+   // folder checkpoints), released on completion/cancel instead of per-book churn.
+@@ -825,7 +839,8 @@ void LibraryActivity::advanceFilterRow() {
+     }
+     // Only matching books need their completion state read from the SD card.
+     if (!needle.empty() && !library::matchesQuery(folded, needle)) continue;
+-    if (SETTINGS.libraryHideFinishedBooks) {
++    const auto status = bookStatusFilter();
++    if (status != CrossPointSettings::LIBRARY_BOOKS_BOTH) {
+       uint64_t pathHash = 0;
+       if (!index.readPathHash(record, pathHash)) {
+         LOG_ERR("LIB", "Cannot read Library book hash");
+@@ -843,7 +858,9 @@ void LibraryActivity::advanceFilterRow() {
+         }
+         cachePath = "/.crosspoint/epub_" + std::to_string(std::hash<std::string>{}(path));
+       }
+-      if (Storage.exists(cachePath.c_str()) && BookReadingStats::peekCompleted(cachePath)) continue;
++      const bool read = Storage.exists(cachePath.c_str()) && BookReadingStats::peekCompleted(cachePath);
++      if (!(status & (read ? CrossPointSettings::LIBRARY_BOOKS_READ : CrossPointSettings::LIBRARY_BOOKS_UNREAD)))
++        continue;
+     }
+     filterBits[row / 8] |= static_cast<uint8_t>(1u << (row % 8));
+     filteredCount++;
+@@ -1104,6 +1121,16 @@ bool LibraryActivity::isPriorityPicked(const std::string_view path) const {
+                      [path](const auto& entry) { return entry.path == path; });
+ }
+ 
++void LibraryActivity::togglePriorityPickStatus(const uint8_t status) {
++  if (!priorityPicking) return;
++  SETTINGS.libraryPriorityAddStatus ^= status;
++  if (!SETTINGS.saveToFile()) LOG_ERR("LIB", "Cannot save Priority Reading Add books filters");
++  // Keep the search and queued checkmarks; only membership changes.
++  applyFilter();
++  resetViewport();
++  requestUpdate();
++}
++
+ void LibraryActivity::beginPriorityPick() {
+   prioritySaveFailed = priorityFull = false;
+   priorityPicking = selectingBooks = true;
+@@ -1174,6 +1201,8 @@ void LibraryActivity::openLibraryFilter() {
+       if (priorityOnly) return;
+       saveViewProgress();
+       priorityOnly = true;
++      SETTINGS.libraryPriorityReadingSelected = 1;
++      if (!SETTINGS.saveToFile()) LOG_ERR("LIB", "Cannot save the Priority Reading view");
+       changeProbe.reset();
+       explicitRefreshProbe = false;
+       changeCheckStarted = false;
+@@ -1182,10 +1211,9 @@ void LibraryActivity::openLibraryFilter() {
+       const bool hideFinished = selected == 1;
+       if (!priorityOnly && SETTINGS.libraryHideFinishedBooks == hideFinished) return;
+       priorityOnly = false;
+-      if (SETTINGS.libraryHideFinishedBooks != hideFinished) {
+-        SETTINGS.libraryHideFinishedBooks = hideFinished;
+-        if (!SETTINGS.saveToFile()) LOG_ERR("LIB", "Cannot save the finished-books filter");
+-      }
++      SETTINGS.libraryPriorityReadingSelected = 0;
++      SETTINGS.libraryHideFinishedBooks = hideFinished;
++      if (!SETTINGS.saveToFile()) LOG_ERR("LIB", "Cannot save the Library filter");
+       refreshIndexIfNeeded();
+     }
+     resetViewport();
+@@ -1195,9 +1223,16 @@ void LibraryActivity::openLibraryFilter() {
+ 
+ void LibraryActivity::activateControl(const int control) {
+   app.clearTapFlash();
+-  if (priorityPicking && control == PRIORITY_SEARCH_CONTROL) {
+-    openSearch();
+-    return;
++  if (priorityPicking) {
++    if (control == PRIORITY_SEARCH_CONTROL) {
++      openSearch();
++      return;
++    }
++    if (control == PRIORITY_READ_CONTROL || control == PRIORITY_UNREAD_CONTROL) {
++      togglePriorityPickStatus(control == PRIORITY_READ_CONTROL ? CrossPointSettings::LIBRARY_BOOKS_READ
++                                                                : CrossPointSettings::LIBRARY_BOOKS_UNREAD);
++      return;
++    }
+   }
+   if (selectingBooks) {
+     if (control == BATCH_CANCEL_CONTROL) finishBookSelection();
+@@ -1416,7 +1451,7 @@ void LibraryActivity::loop() {
+   restoreSyncViewport();
+   pollLibraryChanges();
+   // Keep the book opener and SD scan from competing for the same EPUB.
+-  if (!activityManager.isPreparingBook() && !scanQueued && !backgroundScanActive() && coverWorker.start()) {
++  if (!activityManager.isPreparingBook() && !scanQueued && !backgroundScanActive()) {
+     loadGridPageCovers();
+   }
+ }
+@@ -1450,6 +1485,9 @@ void LibraryActivity::pollLibraryChanges() {
+     rebuildIndex(true, rowCount() > 0);
+     return;
+   }
++  // The Priority list has its own paths. Only an explicit refresh should
++  // check the full catalog while this list's covers and badges are loading.
++  if (priorityOnly) return;
+   if (library::libraryIndexNeedsRefresh()) {
+     changeProbe.reset();
+     rebuildIndex(true, true);
+@@ -1558,7 +1596,11 @@ void LibraryActivity::handleInput(const LibraryInputBuffer::Event& input) {
+     return;
+   }
+   if (!mappedInput.hasTouchHardware()) {
+-    if (selectingBooks && (input.type == Type::LeftRelease || input.type == Type::RightRelease)) return;
++    if (selectingBooks && (input.type == Type::LeftRelease || input.type == Type::RightRelease)) {
++      if (priorityPicking) activateControl(input.type == Type::LeftRelease ? PRIORITY_READ_CONTROL
++                                                                          : PRIORITY_UNREAD_CONTROL);
++      return;
++    }
+     if (input.type == Type::LeftRelease) {
+       pendingInput.clear();
+       openSortPicker();
+@@ -1907,10 +1949,29 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+     const auto banner = screen.take(fui::LayoutAnchor::Top, 40, 4).inset(statusInsets);
+     screen.button(refresh, banner);
+   }
+-  if (priorityPicking && query.empty()) {
+-    const auto hint =
+-        screen.take(fui::LayoutAnchor::Top, uiTarget.lineHeight(screen.theme().smallText.font) + 10).inset(statusInsets);
+-    uiTarget.text(hint, tr(STR_PRIORITY_READING_PICK_HINT), screen.theme().smallText);
++  if (priorityPicking) {
++    const auto strip = screen.take(fui::LayoutAnchor::Top, 44, 4).inset(statusInsets);
++    const int16_t leftWidth = strip.width / 2;
++    const std::array<fui::Rect, 2> boxes = {
++        fui::Rect{strip.x, strip.y, leftWidth, strip.height},
++        fui::Rect{static_cast<int16_t>(strip.x + leftWidth), strip.y,
++                  static_cast<int16_t>(strip.width - leftWidth), strip.height}};
++    fui::CheckboxProps check;
++    check.action = touch ? ACTION_CONTROL : fui::NO_ACTION;
++    check.inputMask = fui::InputTouch;
++    check.text = screen.theme().bodyText;
++    check.styles = screen.theme().button;
++    check.boxSize = 20;
++    constexpr uint8_t statuses[] = {CrossPointSettings::LIBRARY_BOOKS_READ, CrossPointSettings::LIBRARY_BOOKS_UNREAD};
++    for (size_t i = 0; i < boxes.size(); ++i) {
++      check.value = i == 0 ? PRIORITY_READ_CONTROL : PRIORITY_UNREAD_CONTROL;
++      check.label = i == 0 ? tr(STR_PRIORITY_READING_PICK_READ) : tr(STR_PRIORITY_READING_PICK_UNREAD);
++      check.checked = (bookStatusFilter() & statuses[i]) != 0;
++      fui::checkbox(screen.frame(), boxes[i], check);
++#ifdef SIMULATOR
++      simulatorPriorityStatusRects[i] = Rect{boxes[i].x, boxes[i].y, boxes[i].width, boxes[i].height};
++#endif
++    }
+   }
+   if (!query.empty() && !gridEnabled()) {
+     const auto search =
+@@ -1947,7 +2008,9 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+   if (rowCount() == 0) {
+     if (!scan && !scanQueued && !scanFailed && !filterFailed && !filterWork) {
+       const char* message = tr(STR_LIBRARY_EMPTY);
+-      if (priorityOnly && prioritySaveFailed)
++      if (priorityPicking)
++        message = bookStatusFilter() ? tr(STR_LIBRARY_NO_RESULTS) : tr(STR_PRIORITY_READING_PICK_NO_STATUS);
++      else if (priorityOnly && prioritySaveFailed)
+         message = tr(STR_PRIORITY_READING_LOAD_FAILED);
+       else if (!query.empty() || (!priorityOnly && SETTINGS.libraryHideFinishedBooks))
+         message = tr(STR_LIBRARY_NO_RESULTS);
+@@ -2121,37 +2184,46 @@ bool LibraryActivity::paintGridCover(fui::DrawTarget& target, const fui::Rect re
+ }
+ 
+ void LibraryActivity::loadGridPageCovers() {
++  const bool ready = uiReady && gridEnabled() && paintedGridPageStart == gridPageStart &&
++                     gridCoverWidth > 0 && gridCoverHeight > 0;
++  const int count = rowCount();
++  const int visible = ready ? std::clamp(count - gridPageStart, 0, static_cast<int>(coverGrid.count)) : 0;
+   int completedRow = -1;
+   bool changed = false;
+-  if (coverWorker.collect(completedRow, changed) && changed && completedRow >= gridPageStart &&
+-      completedRow < gridPageStart + gridPageSize()) {
+-    const int slot = completedRow - gridPageStart;
+-    if (paintedGridPageStart == gridPageStart && slot < int(paintedBookPaths.size()) &&
+-        paintedBookPaths[slot] == coverWorker.completedBook()) {
+-      paintedCovers.invalidate(slot);
+-      failedCoverSlots &= static_cast<uint16_t>(~(1u << slot));
+-      requestUpdate();
+-    }
+-  }
+-  if (!uiReady || !gridEnabled() || paintedGridPageStart != gridPageStart ||
+-      gridCoverWidth <= 0 || gridCoverHeight <= 0) return;
+-  const int count = rowCount();
+-  const int visible = std::min(gridPageSize(), count - gridPageStart);
+-  if (coverWorker.busy()) return;
+-  if (gridPageStart != loadedGridPageStart) {
+-    const int end = std::min(gridPageStart + gridPageSize(), count);
+-    if (nextGridCoverRow < 0) nextGridCoverRow = gridPageStart;
+-    if (nextGridCoverRow < end) {
+-      loadGridCover(nextGridCoverRow++);
+-      return;
++  if (coverWorker.collect(completedRow, changed) && visible > 0 &&
++      coverWorker.completedSizeIs(gridCoverWidth, gridCoverHeight)) {
++    // A sort, filter or page change can move this book while its thumbnail is
++    // running. Repaint by book identity, never by the old position alone.
++    for (int slot = 0; slot < visible; ++slot) {
++      if (paintedBookPaths[slot] != coverWorker.completedBook()) continue;
++      if (changed) {
++        paintedCovers.invalidate(slot);
++        failedCoverSlots &= static_cast<uint16_t>(~(1u << slot));
++        requestUpdate();
++      }
+     }
+-    loadedGridPageStart = gridPageStart;
+-    nextGridCoverRow = -1;
+-    if (dirtyCoverSlots) {
+-      dirtyCoverSlots = 0;
+-      requestUpdate();
++    if (completedRow == nextGridCoverRow && completedRow >= gridPageStart &&
++        completedRow < gridPageStart + visible) {
++      // The first paint may have failed to read this row. Confirm the current
++      // source if there was no painted identity, then let that slot repaint.
++      const auto& painted = paintedBookPaths[completedRow - gridPageStart];
++      if (painted == coverWorker.completedBook()) {
++        ++nextGridCoverRow;
++      } else if (painted.empty() && readBook(completedRow, rowScratch) &&
++                 rowScratch.path == coverWorker.completedBook()) {
++        ++nextGridCoverRow;
++        if (changed) {
++          const int slot = completedRow - gridPageStart;
++          paintedCovers.invalidate(slot);
++          failedCoverSlots &= static_cast<uint16_t>(~(1u << slot));
++          requestUpdate();
++        }
++      }
+     }
+   }
++  if (visible == 0 || coverWorker.busy()) return;
++  // Read only the visible page's saved stats, one book per idle tick. A slow
++  // first-time cover decode or an unavailable worker must not gate the badges.
+   if (gridProgressLoaded < visible) {
+     const bool available = readBook(gridPageStart + gridProgressLoaded, rowScratch);
+     const float saved = available ? RecentBookProgress::loadCachedEpubPercent(rowScratch) : -1.0f;
+@@ -2162,6 +2234,22 @@ void LibraryActivity::loadGridPageCovers() {
+     if (gridProgressLoaded == visible) requestUpdate();
+     return;
+   }
++  if (gridPageStart != loadedGridPageStart) {
++    const int end = gridPageStart + visible;
++    if (nextGridCoverRow < gridPageStart) nextGridCoverRow = gridPageStart;
++    if (nextGridCoverRow < end) {
++      // Keep the cursor on queued work until completion. If opening a popup,
++      // changing light or scanning stops the worker, the row is retried.
++      if (loadGridCover(nextGridCoverRow) == GridCoverWork::Done) ++nextGridCoverRow;
++      return;
++    }
++    loadedGridPageStart = gridPageStart;
++    nextGridCoverRow = -1;
++    if (dirtyCoverSlots) {
++      dirtyCoverSlots = 0;
++      requestUpdate();
++    }
++  }
+   // Visible covers remain interactive; off-screen prefetch waits for membership work.
+   if (filterWork || priorityOnly) return;
+   // Warm two more pages from the current viewport, then let the SD card
+@@ -2180,16 +2268,16 @@ void LibraryActivity::loadGridPageCovers() {
+     if (!filterWork) warmedCoverView = warmKey;
+     return;
+   }
+-  const int row = prefetchCoverRow;
+-  prefetchCoverRow = (prefetchCoverRow + 1) % count;
+-  loadGridCover(row);
++  if (loadGridCover(prefetchCoverRow) != GridCoverWork::Retry) {
++    prefetchCoverRow = (prefetchCoverRow + 1) % count;
++  }
+ }
+ 
+-bool LibraryActivity::loadGridCover(const int row) {
++LibraryActivity::GridCoverWork LibraryActivity::loadGridCover(const int row) {
+   RecentBook book;
+-  if (!readBook(row, book)) return false;
+-  if (!FsHelpers::hasEpubExtension(book.path) && !FsHelpers::hasXtcExtension(book.path)) return false;
++  if (!readBook(row, book)) return GridCoverWork::Done;
+   const auto thumb = gridThumbPath(book, gridCoverWidth, gridCoverHeight);
++  if (thumb.empty()) return GridCoverWork::Done;
+   if (hasValidGridThumb(thumb, gridCoverWidth, gridCoverHeight)) {
+     // A valid cached file must recover a slot whose first paint failed while
+     // storage was busy. No conversion job will arrive to clear that failure.
+@@ -2199,9 +2287,20 @@ bool LibraryActivity::loadGridCover(const int row) {
+       failedCoverSlots &= static_cast<uint16_t>(~(1u << slot));
+       dirtyCoverSlots |= static_cast<uint16_t>(1u << slot);
+     }
+-    return false;
++    return GridCoverWork::Done;
++  }
++  // Existing BMPs and progress badges do not need a worker task at all.
++  const unsigned long now = millis();
++  constexpr unsigned long RETRY_DELAY_MS = 250;
++  if (coverStartDeferred && now - lastCoverStartFailure < RETRY_DELAY_MS) return GridCoverWork::Retry;
++  if (!coverWorker.start()) {
++    coverStartDeferred = true;
++    lastCoverStartFailure = now;
++    return GridCoverWork::Retry;
+   }
+-  return coverWorker.submit(book.path.c_str(), thumb.c_str(), gridCoverWidth, gridCoverHeight, row);
++  coverStartDeferred = false;
++  return coverWorker.submit(book.path.c_str(), thumb.c_str(), gridCoverWidth, gridCoverHeight, row)
++             ? GridCoverWork::Pending : GridCoverWork::Done;
+ }
+ 
+ void LibraryActivity::render(RenderLock&&) {
+@@ -2275,8 +2374,10 @@ void LibraryActivity::render(RenderLock&&) {
+                                                                                                  : tr(STR_OPEN);
+   const auto labels =
+       mappedInput.mapLabels(query.empty() ? tr(STR_MENU) : mappedInput.withBackArrow(tr(STR_BACK)), confirmLabel,
+-                            mappedInput.hasTouchHardware() ? tr(STR_DIR_UP) : tr(STR_SORT),
+-                            mappedInput.hasTouchHardware() ? tr(STR_DIR_DOWN) : tr(STR_LIBRARY_FILTER));
++                            mappedInput.hasTouchHardware() ? tr(STR_DIR_UP)
++                                : priorityPicking ? tr(STR_PRIORITY_READING_PICK_READ) : tr(STR_SORT),
++                            mappedInput.hasTouchHardware() ? tr(STR_DIR_DOWN)
++                                : priorityPicking ? tr(STR_PRIORITY_READING_PICK_UNREAD) : tr(STR_LIBRARY_FILTER));
+   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+   if (pendingCacheDeletedFeedback) GUI.drawPopup(renderer, tr(STR_BOOK_CACHE_DELETED));
+   if (priorityFull) GUI.drawPopup(renderer, tr(STR_PRIORITY_READING_FULL));
+diff --git a/src/activities/library/LibraryActivity.h b/src/activities/library/LibraryActivity.h
+index 9082ad9..f07aee5 100644
+--- a/src/activities/library/LibraryActivity.h
++++ b/src/activities/library/LibraryActivity.h
+@@ -47,6 +47,7 @@ class LibraryActivity final : public Activity {
+   bool simulatorPriorityOnly() const { return priorityOnly; }
+   bool simulatorPriorityPicking() const { return priorityPicking; }
+   Rect simulatorPriorityApplyRect() const;
++  Rect simulatorPriorityStatusRect(bool read) const { return simulatorPriorityStatusRects[read ? 0 : 1]; }
+   bool simulatorUiReady() const { return uiReady; }
+   Rect simulatorHeaderControl(int control) const;
+   const OptionPopup& simulatorPopup() const { return actionPopup; }
+@@ -76,6 +77,15 @@ class LibraryActivity final : public Activity {
+   uint16_t simulatorCoverWidth() const { return gridCoverWidth; }
+   uint16_t simulatorCoverHeight() const { return gridCoverHeight; }
+   uint16_t simulatorPaintedCoverFailures() const { return failedCoverSlots; }
++  bool simulatorGridProgressReady() const {
++    return gridProgressLoaded > 0 && gridProgressLoaded == coverGrid.count;
++  }
++  int simulatorGridPercent(int slot) const {
++    return slot >= 0 && slot < gridProgressLoaded ? gridProgress[slot] : -1;
++  }
++  uint32_t simulatorGridTimeLeft(int slot) const {
++    return slot >= 0 && slot < gridProgressLoaded ? gridTimeLeft[slot] : 0;
++  }
+   bool simulatorVisibleCoversVisited() const { return paintedGridPageStart >= 0 && loadedGridPageStart == paintedGridPageStart; }
+ #endif
+ 
+@@ -111,6 +121,8 @@ class LibraryActivity final : public Activity {
+   int16_t gridCoverWidth = 0;
+   int16_t gridCoverHeight = 0;
+   LibraryCoverWorker coverWorker;
++  bool coverStartDeferred = false;
++  unsigned long lastCoverStartFailure = 0;
+   HomeCoverCache paintedCovers;
+   uint16_t dirtyCoverSlots = 0;
+   uint16_t failedCoverSlots = 0;
+@@ -206,7 +218,8 @@ class LibraryActivity final : public Activity {
+   void buildListScreen(UiApp::ScreenType& screen);
+   void buildGrid(UiApp::ScreenType& screen);
+   void loadGridPageCovers();
+-  bool loadGridCover(int row);
++  enum class GridCoverWork { Done, Pending, Retry };
++  GridCoverWork loadGridCover(int row);
+   bool paintGridCover(freeink::ui::DrawTarget& target, freeink::ui::Rect rect, int slot);
+   bool gridEnabled() const;
+   library::SortOrder indexOrder() const;
+@@ -245,6 +258,11 @@ class LibraryActivity final : public Activity {
+   bool prioritySaveFailed = false;
+   bool priorityFull = false;
+   bool priorityPicking = false;
++#ifdef SIMULATOR
++  std::array<Rect, 2> simulatorPriorityStatusRects{Rect{}, Rect{}};
++#endif
++  uint8_t bookStatusFilter() const;
++  void togglePriorityPickStatus(uint8_t status);
+   Sort priorityOriginalSort = Sort::RecentlyRead;
+   bool priorityOriginalDescending = true;
+   std::string priorityOriginalQuery;
+diff --git a/src/activities/library/LibraryCoverWorker.h b/src/activities/library/LibraryCoverWorker.h
+index 2de225c..9299afa 100644
+--- a/src/activities/library/LibraryCoverWorker.h
++++ b/src/activities/library/LibraryCoverWorker.h
+@@ -18,6 +18,7 @@ class LibraryCoverWorker {
+   bool collect(int& row, bool& changed);
+   // Read on the owning task immediately after collect, before submit.
+   const char* completedBook() const { return bookPath; }
++  bool completedSizeIs(int w, int h) const { return width == w && height == h; }
+   bool busy() const;
+   bool isWriting(const char* thumb) const;
+ 
+diff --git a/src/simulator/SimulatorSmokeTest.cpp b/src/simulator/SimulatorSmokeTest.cpp
+index cfaca10..dc4f3f2 100644
+--- a/src/simulator/SimulatorSmokeTest.cpp
++++ b/src/simulator/SimulatorSmokeTest.cpp
+@@ -9638,7 +9638,22 @@ class SimulatorSmokeTest {
+           SETTINGS.librarySortMethod = 0;
+           SETTINGS.libraryUseMetadata = 0;
+           SETTINGS.libraryHideFinishedBooks = 0;
++          SETTINGS.libraryPriorityReadingSelected = 0;
++          SETTINGS.libraryPriorityAddStatus = CrossPointSettings::LIBRARY_BOOKS_UNREAD;
++          const auto finishedCache = Epub("/books/A.epub", "/.crosspoint").getCachePath();
++          Storage.mkdir(finishedCache.c_str());
++          BookReadingStats alreadyRead;
++          alreadyRead.isCompleted = true;
++          if (!alreadyRead.save(finishedCache) || !BookReadingStats::peekCompleted(finishedCache))
++            fail("Cannot seed a marked-read EPUB for Priority Reading");
+           SETTINGS.libraryView = CrossPointSettings::RECENT_BOOKS_GRID;
++          Epub inProgress("/books/Z.epub", "/.crosspoint");
++          inProgress.setupCacheDir();
++          RecentBookProgress::saveCachedEpubPercent(inProgress.getCachePath(), 63.0f);
++          BookReadingStats stored{};
++          stored.estimatedTimeLeftSeconds = 780;
++          if (!stored.save(inProgress.getCachePath())) fail("Cannot seed Priority Reading progress/time");
++          RecentBookProgress::invalidateEpubPercents();
+           activityManager.goToLibrary();
+           queueStep("Priority Reading", SmokeStep::LibraryPriority, 8);
+           break;
+@@ -9649,6 +9664,13 @@ class SimulatorSmokeTest {
+           SETTINGS.libraryUseMetadata = 0;
+           SETTINGS.libraryHideFinishedBooks = 0;
+           SETTINGS.libraryView = CrossPointSettings::RECENT_BOOKS_GRID;
++          Epub keep("/books/Keep.epub", "/.crosspoint");
++          keep.setupCacheDir();
++          RecentBookProgress::saveCachedEpubPercent(keep.getCachePath(), 63.0f);
++          BookReadingStats stored{};
++          stored.estimatedTimeLeftSeconds = 780;
++          if (!stored.save(keep.getCachePath())) fail("Cannot seed Library saved progress/time fixture");
++          RecentBookProgress::invalidateEpubPercents();
+           activityManager.goToLibrary();
+           queueStep("Library delta initial catalog", SmokeStep::LibraryDeltaInitial, 8);
+           break;
+@@ -10946,6 +10968,7 @@ class SimulatorSmokeTest {
+         auto* library = dynamic_cast<LibraryActivity*>(activityManager.simulatorCurrentActivity());
+         if (!library || !library->simulatorUiReady() || library->simulatorBuildingCatalog() ||
+             !library->simulatorFiltered()) break;
++        if (priorityPhase == 9 && !library->simulatorGridProgressReady()) break;
+         const auto inspect = [&](std::initializer_list<char> expected) {
+           if (!library->simulatorPriorityOnly() || library->simulatorRowCount() != static_cast<int>(expected.size()))
+             fail("Priority Reading count mismatch at phase %u (actual %d)", priorityPhase, library->simulatorRowCount());
+@@ -10982,6 +11005,35 @@ class SimulatorSmokeTest {
+           addTap(MappedInputManager::Button::Confirm);
+           inputScript.push_back(render("Priority Reading book action", 6));
+         };
++        const auto inspectPicker = [&](uint8_t status, std::initializer_list<char> expected) {
++          if (!library->simulatorPriorityPicking() || library->simulatorPriorityOnly() ||
++              SETTINGS.libraryPriorityAddStatus != status ||
++              library->simulatorRowCount() != static_cast<int>(expected.size()))
++            fail("Priority picker membership mismatch at phase %u (actual %d, status %u)", priorityPhase,
++                 library->simulatorRowCount(), SETTINGS.libraryPriorityAddStatus);
++          for (const char symbol : expected) {
++            bool found = false;
++            for (int i = 0; i < library->simulatorRowCount(); ++i) {
++              RecentBook book;
++              found |= library->simulatorReadBook(i, book) &&
++                       book.path == std::string("/books/") + symbol + ".epub";
++            }
++            if (!found) fail("Priority picker did not include %c in phase %u", symbol, priorityPhase);
++          }
++        };
++        const auto pick = [&](const char symbol) {
++          const auto path = std::string("/books/") + symbol + ".epub";
++          int row = 0;
++          for (; row < library->simulatorRowCount(); ++row) {
++            RecentBook book;
++            if (library->simulatorReadBook(row, book) && book.path == path) break;
++          }
++          if (row == library->simulatorRowCount()) fail("Missing book in priority checklist");
++          library->simulatorSelectRow(row);
++          inputScript.clear();
++          addTap(MappedInputManager::Button::Confirm);
++          inputScript.push_back(render("Select priority book", 6));
++        };
+         const auto queueTimestamp = std::filesystem::last_write_time(
+             std::string("fs_") + library::libraryIndexPath());
+         if (priorityPhase == 0) deltaIndexStamp = queueTimestamp;
+@@ -11009,6 +11061,8 @@ class SimulatorSmokeTest {
+           case 8: tap(library->simulatorPopup().simulatorOptionRect(2)); break;
+           case 9:
+             inspect({'Z', 'A', 'M'});
++            if (library->simulatorGridPercent(0) != 63 || library->simulatorGridTimeLeft(0) != 780)
++              fail("Priority Reading did not load Z's saved percentage and remaining time");
+             action('M', 1);
+             break;
+           case 10:
+@@ -11049,40 +11103,77 @@ class SimulatorSmokeTest {
+             tap(library->simulatorHeaderControl(0));
+             break;
+           case 20:
+-          case 21: {
+-            if (!library->simulatorPriorityPicking() || library->simulatorRowCount() != 3)
+-              fail("Add books did not show a checklist for the full library");
+-            if (priorityPhase == 21) { RenderLock lock; captureStatusBarScreen("priority-reading-pick"); }
+-            const auto path = priorityPhase == 21 ? "/books/Z.epub" : "/books/A.epub";
+-            int row = 0;
+-            for (; row < library->simulatorRowCount(); ++row) {
+-              RecentBook book;
+-              if (library->simulatorReadBook(row, book) && book.path == path) break;
+-            }
+-            if (row == library->simulatorRowCount()) fail("Missing book in priority checklist");
+-            library->simulatorSelectRow(row);
+-            inputScript.clear();
+-            addTap(MappedInputManager::Button::Confirm);
+-            inputScript.push_back(render("Select priority book", 6));
++            inspectPicker(CrossPointSettings::LIBRARY_BOOKS_UNREAD, {'M', 'Z'});
++            { RenderLock lock; captureStatusBarScreen("priority-reading-pick"); }
++            tap(library->simulatorPriorityStatusRect(true));
++            break;
++          case 21:
++            inspectPicker(CrossPointSettings::LIBRARY_BOOKS_BOTH, {'M', 'Z', 'A'});
++            tap(library->simulatorPriorityStatusRect(false));
+             break;
+-          }
+           case 22:
+-            if (!library->simulatorPriorityPicking()) fail("Checkbox selection left Add books");
+-            tap(library->simulatorPriorityApplyRect());
++            inspectPicker(CrossPointSettings::LIBRARY_BOOKS_READ, {'A'});
++            pick('A');
+             break;
+           case 23:
+-            inspect({'M', 'Z', 'A'});
+-            tap(library->simulatorHeaderControl(0));
++            inspectPicker(CrossPointSettings::LIBRARY_BOOKS_READ, {'A'});
++            tap(library->simulatorPriorityStatusRect(true));
+             break;
+           case 24:
+-            if (!library->simulatorPriorityPicking()) fail("Missing Add books checklist on second visit");
++            inspectPicker(0, {});
++            tap(library->simulatorPriorityStatusRect(false));
++            break;
++          case 25:
++            inspectPicker(CrossPointSettings::LIBRARY_BOOKS_UNREAD, {'M', 'Z'});
++            pick('Z');
++            break;
++          case 26:
++            inspectPicker(CrossPointSettings::LIBRARY_BOOKS_UNREAD, {'M', 'Z'});
++            tap(library->simulatorPriorityApplyRect());
++            break;
++          case 27:
++            inspect({'M', 'A', 'Z'});
++            if (!SETTINGS.libraryPriorityReadingSelected)
++              fail("The Add books flow replaced the saved Library view");
++            tap(library->simulatorHeaderControl(0));
++            break;
++          case 28:
++            inspectPicker(CrossPointSettings::LIBRARY_BOOKS_UNREAD, {'M', 'Z'});
++            tap(library->simulatorPriorityStatusRect(true));
++            break;
++          case 29:
++            inspectPicker(CrossPointSettings::LIBRARY_BOOKS_BOTH, {'M', 'Z', 'A'});
+             inputScript.clear();
+             addTap(MappedInputManager::Button::Back);
+             inputScript.push_back(render("Cancel Add books", 6));
+             break;
+-          case 25:
+-            inspect({'M', 'Z', 'A'});
+-            LOG_INF("SMOKE", "Simulator smoke test passed: Priority Reading (empty, add, manual move, title sort, remove, undo, reload and checklist)");
++          case 30:
++            inspect({'M', 'A', 'Z'});
++            SETTINGS.libraryPriorityReadingSelected = 0;
++            SETTINGS.libraryPriorityAddStatus = CrossPointSettings::LIBRARY_BOOKS_UNREAD;
++            if (!SETTINGS.loadFromFile() || !SETTINGS.libraryPriorityReadingSelected ||
++                SETTINGS.libraryPriorityAddStatus != CrossPointSettings::LIBRARY_BOOKS_BOTH)
++              fail("Priority Reading view or Add books checkboxes did not survive reloading settings");
++            activityManager.goToLibrary();
++            inputScript = {render("Reopen saved Priority Reading view", 8)};
++            break;
++          case 31:
++            inspect({'M', 'A', 'Z'});
++            tap(library->simulatorHeaderControl(2));
++            break;
++          case 32:
++            tap(library->simulatorPopup().simulatorOptionRect(1));
++            break;
++          case 33:
++            if (library->simulatorPriorityOnly() || SETTINGS.libraryPriorityReadingSelected ||
++                !SETTINGS.libraryHideFinishedBooks || library->simulatorRowCount() != 2)
++              fail("Leaving Priority Reading did not restore or persist Hide finished books");
++            SETTINGS.libraryPriorityReadingSelected = 1;
++            SETTINGS.libraryHideFinishedBooks = 0;
++            if (!SETTINGS.loadFromFile() || SETTINGS.libraryPriorityReadingSelected ||
++                !SETTINGS.libraryHideFinishedBooks)
++              fail("Full Library filter did not survive reloading settings");
++            LOG_INF("SMOKE", "Simulator smoke test passed: Priority Reading (persistent Library filters and Read/Unread checkboxes)");
+             std::_Exit(0);
+           default: fail("Unexpected Priority Reading phase");
+         }
+@@ -11098,6 +11189,15 @@ class SimulatorSmokeTest {
+         if (libraryActivity->simulatorRefreshing() || !libraryActivity->simulatorFiltered() ||
+             !libraryActivity->simulatorVisibleCoversVisited()) break;
+         if (libraryActivity->simulatorRowCount() != 2) fail("Library delta base catalog should contain two EPUBs");
++        if (!libraryActivity->simulatorGridProgressReady()) fail("Visible Library progress was gated behind cover decoding");
++        int keepRow = -1;
++        for (int row = 0; row < libraryActivity->simulatorRowCount(); ++row) {
++          RecentBook book;
++          if (libraryActivity->simulatorReadBook(row, book) && book.path == "/books/Keep.epub") keepRow = row;
++        }
++        if (libraryActivity->simulatorGridPercent(keepRow) != 63 ||
++            libraryActivity->simulatorGridTimeLeft(keepRow) != 780)
++          fail("Library did not hydrate the saved percentage and remaining time for the matching cover");
+         deltaLibraryWidth = libraryActivity->simulatorCoverWidth();
+         deltaLibraryHeight = libraryActivity->simulatorCoverHeight();
+         const RecentBook keep{"/books/Keep.epub", "Keep", "", ""};
+@@ -11161,6 +11261,9 @@ class SimulatorSmokeTest {
+           if (!libraryActivity->simulatorReadBook(row, book)) fail("Delta Library row does not resolve");
+           added |= book.path == "/books/Add.epub";
+           kept |= book.path == "/books/Keep.epub";
++          if (book.path == "/books/Keep.epub" &&
++              (libraryActivity->simulatorGridPercent(row) != 63 || libraryActivity->simulatorGridTimeLeft(row) != 780))
++            fail("Changed catalog left the saved percentage/time on the wrong cover");
+         }
+         const RecentBook fresh{"/books/Add.epub", "Add", "", ""};
+         deltaNewThumb = gridThumbPath(fresh, deltaLibraryWidth, deltaLibraryHeight);
+diff --git a/test/library_thumbnails/CMakeLists.txt b/test/library_thumbnails/CMakeLists.txt
+index 323cdb3..e5e8f1b 100644
+--- a/test/library_thumbnails/CMakeLists.txt
++++ b/test/library_thumbnails/CMakeLists.txt
+@@ -19,7 +19,7 @@ gtest_discover_tests(CoverIdentityTest)
+ 
+ find_package(Threads REQUIRED)
+ add_executable(LibraryCoverWorkerTest LibraryCoverWorkerTest.cpp ${REPO_ROOT}/src/activities/library/LibraryCoverWorker.cpp)
+-target_include_directories(LibraryCoverWorkerTest PRIVATE worker_stubs ${REPO_ROOT}/src/activities/library ${REPO_ROOT}/lib/Memory)
++target_include_directories(LibraryCoverWorkerTest PRIVATE worker_stubs ${REPO_ROOT}/src/activities/library ${REPO_ROOT}/lib/Memory ${REPO_ROOT}/lib/Epub)
+ target_link_libraries(LibraryCoverWorkerTest PRIVATE crosspoint_test_common GTest::gtest_main Threads::Threads)
+ gtest_discover_tests(LibraryCoverWorkerTest)
+ 
+diff --git a/test/library_thumbnails/ExtractLibraryFilter.py b/test/library_thumbnails/ExtractLibraryFilter.py
+index 8296df4..242f025 100644
+--- a/test/library_thumbnails/ExtractLibraryFilter.py
++++ b/test/library_thumbnails/ExtractLibraryFilter.py
+@@ -5,4 +5,4 @@ def block(signature):
+  while depth:
+   depth+=(source[b]=='{')-(source[b]=='}');b+=1
+  return source[a:b]
+-pathlib.Path(sys.argv[2]).write_text('\n\n'.join(block(s) for s in ['void LibraryActivity::applyFilter(', 'void LibraryActivity::advanceFilter(', 'void LibraryActivity::advanceFilterRow(', 'uint16_t LibraryActivity::filteredSourceRow(', 'bool LibraryActivity::restoreFilterCache(', 'void LibraryActivity::saveFilterCache(']))
++pathlib.Path(sys.argv[2]).write_text('\n\n'.join(block(s) for s in ['uint8_t LibraryActivity::bookStatusFilter(', 'void LibraryActivity::applyFilter(', 'void LibraryActivity::advanceFilter(', 'void LibraryActivity::advanceFilterRow(', 'uint16_t LibraryActivity::filteredSourceRow(', 'bool LibraryActivity::restoreFilterCache(', 'void LibraryActivity::saveFilterCache(']))
+diff --git a/test/library_thumbnails/ExtractLibraryRefresh.py b/test/library_thumbnails/ExtractLibraryRefresh.py
+index 46b11ba..6f84b04 100644
+--- a/test/library_thumbnails/ExtractLibraryRefresh.py
++++ b/test/library_thumbnails/ExtractLibraryRefresh.py
+@@ -9,7 +9,7 @@ a=s.index('void LibraryActivity::pollScan()')
+ b=s.index('void LibraryActivity::readRecentBook(',a)
+ out+=s[a:b]
+ a=s.index('void LibraryActivity::refreshLibrary()')
+-b=s.index('void LibraryActivity::toggleFinishedBooks()',a)
++b=s.index('\n}',a)+2
+ out+=s[a:b]
+ a=s.index('void LibraryActivity::pollLibraryChanges()');b=s.index('void LibraryActivity::handleInput(',a);out+=s[a:b]
+ Path(sys.argv[2]).write_text(out)
+diff --git a/test/library_thumbnails/ExtractLibraryThumbnails.py b/test/library_thumbnails/ExtractLibraryThumbnails.py
+index 37c7f0c..069b548 100644
+--- a/test/library_thumbnails/ExtractLibraryThumbnails.py
++++ b/test/library_thumbnails/ExtractLibraryThumbnails.py
+@@ -12,5 +12,5 @@ def method(signature):
+     return source[start:end]
+ pathlib.Path(sys.argv[2]).write_text('\n\n'.join(method(s) for s in [
+     'int gridColumns(', 'int gridPageSize(', 'std::string gridThumbPath(', 'bool LibraryActivity::gridEnabled(',
+-    'void LibraryActivity::loadGridPageCovers(', 'bool LibraryActivity::loadGridCover(',
++    'void LibraryActivity::loadGridPageCovers(', 'LibraryActivity::GridCoverWork LibraryActivity::loadGridCover(',
+     'void LibraryActivity::refreshIndexIfNeeded(', 'void LibraryActivity::pollLibraryChanges(']))
+diff --git a/test/library_thumbnails/LibraryCoverWorkerTest.cpp b/test/library_thumbnails/LibraryCoverWorkerTest.cpp
+index 4d70ce0..b47216b 100644
+--- a/test/library_thumbnails/LibraryCoverWorkerTest.cpp
++++ b/test/library_thumbnails/LibraryCoverWorkerTest.cpp
+@@ -3,6 +3,7 @@
+ #include <chrono>
+ #include <future>
+ 
++#include "EpubCoverChoice.h"
+ #include "LibraryCoverWorker.h"
+ #include "WorkerProbe.h"
+ using namespace std::chrono_literals;
+@@ -51,6 +52,9 @@ TEST_F(LibraryCoverWorkerTest, SlowConversionDoesNotBlockSubmittingInputAndNever
+   ASSERT_TRUE(await([&] { return worker.collect(row, changed); }));
+   EXPECT_EQ(row, 3);
+   EXPECT_TRUE(changed);
++  EXPECT_STREQ(worker.completedBook(), "/a.epub");
++  EXPECT_TRUE(worker.completedSizeIs(100, 150));
++  EXPECT_FALSE(worker.completedSizeIs(150, 100));
+   EXPECT_FALSE(worker.busy());
+   EXPECT_FALSE(worker.isWriting("/cache/a.bmp"));
+ }
+@@ -80,7 +84,7 @@ TEST_F(LibraryCoverWorkerTest, ConfirmedMissingCoverIsCachedButNoSuccessPublishe
+   bool changed;
+   ASSERT_TRUE(await([&] { return worker.collect(row, changed); }));
+   EXPECT_FALSE(changed);
+-  EXPECT_TRUE(workerprobe::files.contains("/.crosspoint/a.epub/library-cover-missing"));
++  EXPECT_TRUE(workerprobe::files.contains(std::string("/.crosspoint/a.epub") + EpubCoverChoice::MissingMarker));
+   ASSERT_TRUE(worker.submit("/a.epub", "/cache/a.bmp", 100, 150, 0));
+   ASSERT_TRUE(await([&] { return worker.collect(row, changed); }));
+   EXPECT_EQ(workerprobe::conversions, 1);
+diff --git a/test/library_thumbnails/LibraryFilterPacingTest.cpp b/test/library_thumbnails/LibraryFilterPacingTest.cpp
+index 453ba36..4aa4f45 100644
+--- a/test/library_thumbnails/LibraryFilterPacingTest.cpp
++++ b/test/library_thumbnails/LibraryFilterPacingTest.cpp
+@@ -12,8 +12,12 @@
+ #define LOG_ERR(...) ((void)0)
+ static unsigned long clockMs = 0, readCostMs = 0;
+ unsigned long millis() { return clockMs; }
+-struct {
++struct CrossPointSettings {
++  static constexpr uint8_t LIBRARY_BOOKS_UNREAD = 1;
++  static constexpr uint8_t LIBRARY_BOOKS_READ = 2;
++  static constexpr uint8_t LIBRARY_BOOKS_BOTH = 3;
+   bool libraryHideFinishedBooks = false;
++  uint8_t libraryPriorityAddStatus = LIBRARY_BOOKS_UNREAD;
+ } SETTINGS;
+ namespace library {
+ enum class SortOrder { TitleAsc };
+@@ -86,6 +90,9 @@ struct LibraryActivity {
+   uint16_t filteredCount = 0, filterProcessedCount = 0, filterSourceCount = 0;
+   library::SortOrder filterOrder = library::SortOrder::TitleAsc;
+   bool filterFailed = false, uiReady = true, prefetchFinished = false, identityFilter = false;
++  bool priorityOnly = false, priorityPicking = false;
++  void applyPriorityFilter() {}
++  uint8_t bookStatusFilter() const;
+   struct Scan { bool keepVisible = false; }; Scan* scan = nullptr;
+   int loadedGridPageStart = -1, paints = 0, prefetchCoverRow = -1, gridPageStart = 0, nextGridCoverRow = -1;
+   int gridPageSize() const { return 9; }
+@@ -241,3 +248,36 @@ TEST(LibraryFilterPacing, CompletionFilteringUsesReadOnlyFlagsInsteadOfLoadingRe
+   EXPECT_EQ(screen.filteredCount, 2);
+   SETTINGS.libraryHideFinishedBooks = false;
+ }
++
++TEST(LibraryFilterPacing, PickerStatusesDoNotReuseOrOverwriteFullLibraryCache) {
++  fake::reset();
++  clockMs = readCostMs = 0;
++  for (const char* path : {"/.crosspoint/epub_0", "/.crosspoint/epub_1", "/.crosspoint/epub_2"}) Storage.mkdir(path);
++  LibraryActivity screen;
++  screen.index.names = {"Unread.epub", "Read.epub", "Also unread.epub"};
++  screen.applyFilter();
++  while (screen.filterWork) screen.advanceFilter();
++  ASSERT_EQ(screen.filteredCount, 3);
++
++  screen.priorityPicking = true;
++  const auto status = [&](uint8_t mask, std::initializer_list<uint16_t> expected) {
++    SETTINGS.libraryPriorityAddStatus = mask;
++    screen.applyFilter();
++    while (screen.filterWork) screen.advanceFilter();
++    ASSERT_EQ(screen.filteredCount, expected.size());
++    uint16_t row = 0;
++    for (const auto i : expected) EXPECT_EQ(screen.filteredSourceRow(row++), i);
++  };
++  status(CrossPointSettings::LIBRARY_BOOKS_UNREAD, {0, 2});
++  status(CrossPointSettings::LIBRARY_BOOKS_READ, {1});
++  status(CrossPointSettings::LIBRARY_BOOKS_BOTH, {0, 1, 2});
++  status(0, {});
++
++  screen.priorityPicking = false;
++  screen.index.reads = 0;
++  screen.applyFilter();
++  EXPECT_FALSE(screen.filterWork);
++  EXPECT_EQ(screen.filteredCount, 3);
++  EXPECT_EQ(screen.index.reads, 0);
++  SETTINGS.libraryPriorityAddStatus = CrossPointSettings::LIBRARY_BOOKS_UNREAD;
++}
+diff --git a/test/library_thumbnails/LibraryRefreshTest.cpp b/test/library_thumbnails/LibraryRefreshTest.cpp
+index bbbe214..7fbdd02 100644
+--- a/test/library_thumbnails/LibraryRefreshTest.cpp
++++ b/test/library_thumbnails/LibraryRefreshTest.cpp
+@@ -39,6 +39,7 @@ class LibraryActivity {
+  struct Scan {std::atomic<bool> ready{false};std::atomic<uint32_t> progress{0};bool succeeded=true,refresh=true,keepVisible=false,viewCached=false,snapshotOpened=false,snapshotValid=true;uint64_t cachedKey=0;std::atomic<bool> snapshotReady{false};std::atomic<uint8_t> percent{0};library::BuildStats stats;};
+  std::unique_ptr<Scan> scan;
+  int pendingOpenRow=-1;void openBook(int){activityManager.preparing=true;}
++ bool priorityOnly=false;
+  bool uiReady=true,changeCheckStarted=false,refreshCheckFailed=false,explicitRefreshProbe=false;
+  library::LibraryChangeProbe changeProbe;void pollLibraryChanges();
+  uint32_t paintedScanProgress=UINT32_MAX;
+diff --git a/test/library_thumbnails/LibraryThumbnailsTest.cpp b/test/library_thumbnails/LibraryThumbnailsTest.cpp
+index 62e42d5..e5c1ce6 100644
+--- a/test/library_thumbnails/LibraryThumbnailsTest.cpp
++++ b/test/library_thumbnails/LibraryThumbnailsTest.cpp
+@@ -38,7 +38,11 @@ std::set<std::string> files;
+ bool hasValidGridThumb(const std::string& path, int, int) { return files.contains(path); }
+ bool libraryCheckedThisBoot = false, libraryChangedThisBoot = false;
+ uint64_t warmedCoverView = 0;
+-unsigned long millis() { return 0; }
++unsigned long fakeMillis = 0;
++unsigned long millis() { return fakeMillis; }
++struct {
++  bool isPreparingBook() const { return false; }
++} activityManager;
+ namespace library {
+ class LibraryChangeProbe {
+  public:
+@@ -73,15 +77,19 @@ struct FakeIndex {
+ };
+ struct FakeWorker {
+   std::vector<int> jobs;
+-  bool running = false, complete = true;
++  bool running = false, complete = true, canStart = true;
++  int width = 0, height = 0;
+   int row = -1;
+   std::string thumb, bookPath;
+   const char* completedBook() const { return bookPath.c_str(); }
++  bool completedSizeIs(int w, int h) const { return width == w && height == h; }
++  bool start() const { return canStart; }
+   bool busy() const { return running; }
+-  bool submit(const char* book, const char* dest, int, int, int next) {
++  bool submit(const char* book, const char* dest, int w, int h, int next) {
+     if (running) return false;
+     running = true;
+     row = next;
++    width = w; height = h;
+     thumb = dest; bookPath = book;
+     jobs.push_back(next);
+     return true;
+@@ -100,6 +108,10 @@ struct LibraryActivity {
+   Sort sort = Sort::Title;
+   FakeIndex index;
+   FakeWorker coverWorker;
++  bool priorityOnly = false, priorityPicking = false;
++  bool coverStartDeferred = false;
++  unsigned long lastCoverStartFailure = 0;
++  struct { int count = 9; } coverGrid;
+   struct {
+     void invalidate(int = -1) {}
+   } paintedCovers;
+@@ -139,13 +151,14 @@ struct LibraryActivity {
+   void requestUpdate() { ++paints; }
+   bool gridEnabled() const;
+   void loadGridPageCovers();
+-  bool loadGridCover(int row);
++  enum class GridCoverWork { Done, Pending, Retry };
++  GridCoverWork loadGridCover(int row);
+   void refreshIndexIfNeeded();
+   void pollLibraryChanges();
+ };
+ namespace RecentBookProgress {
+-float loadCachedEpubPercent(const RecentBook&) { return 0; }
+-uint32_t loadCachedEpubTimeLeft(const RecentBook&) { return 0; }
++float loadCachedEpubPercent(const RecentBook&) { return 42.0f; }
++uint32_t loadCachedEpubTimeLeft(const RecentBook&) { return 600; }
+ }
+ #include "LibraryThumbnailMethods.inc"
+ struct LibraryThumbnails : testing::Test {
+@@ -154,6 +167,9 @@ struct LibraryThumbnails : testing::Test {
+     SETTINGS = {};
+     SETTINGS.libraryView = CrossPointSettings::RECENT_BOOKS_GRID;
+     library::dirty = false;
++    libraryCheckedThisBoot = libraryChangedThisBoot = false;
++    warmedCoverView = 0;
++    fakeMillis = 0;
+     recents.clear();
+     files.clear();
+     for (int i = 0; i < 30; ++i) {
+@@ -161,6 +177,14 @@ struct LibraryThumbnails : testing::Test {
+       b.path = "/book" + std::to_string(i) + ".epub";
+       screen.books.push_back(b);
+     }
++    paintPage(0);
++  }
++  void paintPage(int page) {
++    screen.paintedGridPageStart = screen.gridPageStart = page;
++    screen.coverGrid.count = std::clamp(screen.rowCount() - page, 0, 9);
++    screen.paintedBookPaths.fill({});
++    for (int i = 0; i < screen.coverGrid.count; ++i) screen.paintedBookPaths[i] = screen.books[page + i].path;
++    screen.gridProgressLoaded = 0;
+   }
+   void tick(int count = 100) {
+     while (count--) screen.loadGridPageCovers();
+@@ -181,14 +205,15 @@ TEST_F(LibraryThumbnails, BusyConversionNeverWaitsOrQueuesMoreJobs) {
+   screen.coverWorker.complete = false;
+   tick();
+   EXPECT_EQ(screen.coverWorker.jobs.size(), 1u);
+-  EXPECT_EQ(screen.paints, 0);
+-  screen.paintedGridPageStart = screen.gridPageStart = 18;
++  EXPECT_EQ(screen.gridProgressLoaded, 9);
++  EXPECT_EQ(screen.paints, 1);
++  paintPage(18);
+   screen.nextGridCoverRow = -1;
+   screen.loadedGridPageStart = -1;
+   screen.prefetchCoverRow = -1;
+   screen.prefetchFinished = false;
+   screen.coverWorker.complete = true;
+-  tick(1);
++  tick(10);
+   ASSERT_EQ(screen.coverWorker.jobs.size(), 2u);
+   EXPECT_EQ(screen.coverWorker.jobs[1], 18);
+ }
+@@ -213,11 +238,11 @@ TEST_F(LibraryThumbnails, ListViewDoesNotGenerateCoversAndRecentViewIsIndependen
+ }
+ TEST_F(LibraryThumbnails, OldRecentCoverStateDoesNotSuppressAChangedBooksNewCover) {
+   screen.books[0].path = "/note.txt";
+-  EXPECT_FALSE(screen.loadGridCover(0));
++  EXPECT_EQ(screen.loadGridCover(0), LibraryActivity::GridCoverWork::Done);
+   auto missing = screen.books[1];
+   missing.coverState = RecentBook::CoverState::Missing;
+   recents.push_back(missing);
+-  EXPECT_TRUE(screen.loadGridCover(1));
++  EXPECT_EQ(screen.loadGridCover(1), LibraryActivity::GridCoverWork::Pending);
+   EXPECT_EQ(screen.coverWorker.jobs, std::vector<int>{1});
+ }
+ TEST_F(LibraryThumbnails, ValidSavedIndexDoesNotRescanOnLibraryVisits) {
+@@ -243,3 +268,63 @@ TEST_F(LibraryThumbnails, ProbeWaitsForFirstPaintAndOffersOptionalRefresh) {
+   EXPECT_TRUE(screen.refreshSuggested);
+   EXPECT_EQ(screen.scans, 0);
+ }
++
++
++TEST_F(LibraryThumbnails, PrioritySkipsAutomaticScanButCompletesManualRefresh) {
++  screen.priorityOnly = true;
++  library::dirty = true;
++  screen.pollLibraryChanges();
++  EXPECT_EQ(screen.scans, 0);
++  EXPECT_EQ(screen.changeProbe.steps, 0);
++
++  library::dirty = false;
++  screen.explicitRefreshProbe = true;
++  screen.changeProbe.next = library::LibraryChangeProbe::State::Unchanged;
++  screen.pollLibraryChanges();
++  EXPECT_FALSE(screen.explicitRefreshProbe);
++  EXPECT_EQ(screen.changeProbe.steps, 1);
++  EXPECT_EQ(screen.scans, 0);
++}
++
++
++TEST_F(LibraryThumbnails, ProgressAndTimeLoadWithWorkerUnavailableOnBothViews) {
++  for (const bool priority : {false, true}) {
++    screen.priorityOnly = priority;
++    screen.coverWorker.canStart = false;
++    screen.coverWorker.jobs.clear();
++    screen.nextGridCoverRow = screen.loadedGridPageStart = -1;
++    paintPage(0);
++    tick(20);
++    ASSERT_EQ(screen.gridProgressLoaded, 9);
++    EXPECT_EQ(screen.gridProgress[8], 42);
++    EXPECT_EQ(screen.gridTimeLeft[8], 600u);
++    EXPECT_TRUE(screen.coverWorker.jobs.empty());
++  }
++  EXPECT_EQ(screen.nextGridCoverRow, 0);
++  screen.coverWorker.canStart = true;
++  fakeMillis += 300;
++  tick(1);
++  EXPECT_EQ(screen.coverWorker.jobs, std::vector<int>{0});
++}
++
++TEST_F(LibraryThumbnails, InterruptedVisibleConversionRetriesTheSameBook) {
++  screen.coverWorker.complete = false;
++  tick(12);
++  ASSERT_EQ(screen.coverWorker.jobs, std::vector<int>{0});
++  screen.coverWorker.running = false;  // stop() discarded a pending job
++  tick(1);
++  EXPECT_EQ(screen.coverWorker.jobs, (std::vector<int>{0, 0}));
++}
++
++TEST_F(LibraryThumbnails, LateCoverCompletionRepaintsTheRemappedBook) {
++  screen.coverWorker.complete = false;
++  tick(12);
++  ASSERT_EQ(screen.coverWorker.jobs, std::vector<int>{0});
++  std::swap(screen.books[0], screen.books[1]);
++  paintPage(0);
++  screen.nextGridCoverRow = -1;
++  screen.failedCoverSlots = 3;
++  screen.coverWorker.complete = true;
++  tick(1);
++  EXPECT_EQ(screen.failedCoverSlots, 1);  // only the moved book now in slot 1
++}
+diff --git a/test/scripts/test_storage_and_browsing_ports.py b/test/scripts/test_storage_and_browsing_ports.py
+index 4604057..0e5673a 100644
+--- a/test/scripts/test_storage_and_browsing_ports.py
++++ b/test/scripts/test_storage_and_browsing_ports.py
+@@ -13,7 +13,7 @@ def function(path, signature):
+ 
+ parts = [function('src/activities/reader/StatsBackup.cpp', signature) for signature in (
+     'bool isStatsBackupFileName(', 'bool copyString(', 'int pruneBackups(')]
+-parts += [function('src/activities/library/LibraryActivity.cpp', 'void LibraryActivity::loadGridPageCovers(')]
++# Library cover pacing is verified by LibraryThumbnailsTest against current grid/worker state.
+ parts += [function('src/activities/home/RecentBookProgress.cpp', signature) for signature in (
+     'float loadEpubSizeProgressPercentFromCachePath(', 'float loadEpubProgressPercent(')]
+ with tempfile.TemporaryDirectory(prefix='crossink-storage-browsing-') as tmp:
+@@ -25,4 +25,4 @@ with tempfile.TemporaryDirectory(prefix='crossink-storage-browsing-') as tmp:
+                     str(ROOT / 'test/storage_and_browsing/StorageAndBrowsingTest.cpp'),
+                     '-o', str(executable)], check=True)
+     subprocess.run([str(executable)], check=True)
+-print('PASS: cached progress reads, statistics backup retention, and batched cover redraws')
++print('PASS: cached progress reads, and statistics backup retention')
+diff --git a/test/storage_and_browsing/StorageAndBrowsingTest.cpp b/test/storage_and_browsing/StorageAndBrowsingTest.cpp
+index 75d8381..3b39396 100644
+--- a/test/storage_and_browsing/StorageAndBrowsingTest.cpp
++++ b/test/storage_and_browsing/StorageAndBrowsingTest.cpp
+@@ -57,26 +57,11 @@ struct StorageMock {
+     return dir;
+   }
+ } Storage;
+-struct LibraryActivity {
+-  static constexpr int GRID_PAGE_SIZE = 6;
+-  int gridCoverWidth = 100, gridCoverHeight = 100;
+-  int gridPageStart = 0, loadedGridPageStart = -1, nextGridCoverRow = -1;
+-  bool gridCoverAdded = false;
+-  int redraws = 0;
+-  std::vector<bool> covers;
+-  std::vector<int> attempted;
+-  bool gridEnabled() const { return true; }
+-  int rowCount() const { return covers.size(); }
+-  bool loadGridCover(int row) {
+-    attempted.push_back(row);
+-    return covers.at(row);
+-  }
+-  void requestUpdate() { ++redraws; }
+-  void loadGridPageCovers();
+-};
+-// Percentage reads must not create an SD cache as a side effect.
++// A cached percentage read must not create an SD file.
+ int percentWrites = 0;
+-void saveCachedEpubPercentToCachePath(const std::string&, float) { ++percentWrites; }
++namespace RecentBookProgress {
++void saveCachedEpubPercent(const std::string&, float) { ++percentWrites; }
++}
+ float clampProgressPercent(float p) { return std::clamp(p, 0.0f, 100.0f); }
+ struct RecentBook {
+   std::string path = "/book.epub";
+@@ -107,8 +92,9 @@ void putBackup(const std::string& name) { Storage.files[std::string(BACKUP_DIR)
+ bool hasBackup(const std::string& name) { return Storage.exists((std::string(BACKUP_DIR) + '/' + name).c_str()); }
+ int main() {
+   assert(loadEpubSizeProgressPercentFromCachePath("/cache") == 12.5f);
+-  assert(loadEpubProgressPercent(RecentBook{}) == 12.5f);
+   assert(percentWrites == 0);
++  assert(loadEpubProgressPercent(RecentBook{}) == 12.5f);
++  assert(percentWrites == 1);
+ 
+   Storage = {};
+   for (int i = 1; i <= 9; ++i) {
+@@ -139,32 +125,4 @@ int main() {
+   assert(!hasBackup("stats_backup_001.bin") && hasBackup("stats_backup_008.bin"));
+   assert(hasBackup("stats_2026-10-06_1201.bin"));
+ 
+-  LibraryActivity library;
+-  library.covers = {true, false, true, false, false, true, true, true};
+-  for (int i = 0; i < 5; ++i) {
+-    library.loadGridPageCovers();
+-    assert(library.redraws == 0);
+-  }
+-  library.loadGridPageCovers();
+-  assert(library.redraws == 1 && library.attempted.size() == 6);
+-  library.loadGridPageCovers();
+-  assert(library.redraws == 1 && library.attempted.size() == 6);
+-  library.gridPageStart = 6;
+-  library.nextGridCoverRow = -1;
+-  library.loadGridPageCovers();
+-  library.loadGridPageCovers();
+-  assert(library.redraws == 2 && library.attempted.size() == 8);
+-  LibraryActivity empty;
+-  empty.covers = {false, false};
+-  empty.loadGridPageCovers();
+-  empty.loadGridPageCovers();
+-  assert(empty.redraws == 0);
+-  // A navigation change resets the pending redraw from the abandoned page.
+-  LibraryActivity changed;
+-  changed.covers = {true, true, true, true, true, true, false};
+-  changed.loadGridPageCovers();
+-  changed.gridPageStart = 6;
+-  changed.nextGridCoverRow = -1;
+-  changed.loadGridPageCovers();
+-  assert(changed.redraws == 0 && changed.loadedGridPageStart == 6);
+ }
+diff --git a/src/MappedInputManager.cpp b/src/MappedInputManager.cpp
+index 6bbdee4..0d0c5b1 100644
+--- a/src/MappedInputManager.cpp
++++ b/src/MappedInputManager.cpp
+@@ -543,7 +543,12 @@ bool MappedInputManager::wasFrontButtonHintTouchedDown(const uint8_t buttonIndex
+   return wasRegistryTargetTouchedDown(TouchRegistry::Kind::Button, id) && id == buttonIndex;
+ }
+ 
+-bool MappedInputManager::wasScreenTouchReleased() const { return gpio.wasTouchReleased(); }
++bool MappedInputManager::wasScreenTouchReleased() const {
++#ifdef SIMULATOR
++  if (simulatorTouch.releasedThisFrame) return true;
++#endif
++  return gpio.wasTouchReleased();
++}
+ 
+ bool MappedInputManager::wasTapInRect(const int x, const int y, const int width, const int height) const {
+   int tx = 0;
