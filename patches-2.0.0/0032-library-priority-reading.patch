@@ -1,0 +1,1227 @@
+diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
+index 15518d5..7bf49d0 100644
+--- a/lib/I18n/translations/english.yaml
++++ b/lib/I18n/translations/english.yaml
+@@ -1287,6 +1287,23 @@ STR_LIBRARY_RECENT_VIEW_HELP: "Only the Recently opened sort"
+ STR_LIBRARY_LIST_GROUPING_HELP: "List headings follow the chosen sort"
+ 
+ STR_LIBRARY_FILTERING: "Filtering books…"
++STR_LIBRARY_FILTER: "Filter"
++STR_LIBRARY_SHOW_FINISHED: "Show finished books"
++STR_LIBRARY_HIDE_FINISHED: "Hide finished books"
++STR_PRIORITY_READING: "Priority Reading"
++STR_PRIORITY_READING_ADD: "Add to Priority Reading"
++STR_PRIORITY_READING_REMOVE: "Remove from Priority Reading"
++STR_PRIORITY_READING_EMPTY: "No priority books yet"
++STR_PRIORITY_READING_ADD_BOOKS: "Add books"
++STR_PRIORITY_READING_ADD_COUNT: "Add (%u)"
++STR_PRIORITY_READING_PICK_HINT: "Tap the books you want to read next."
++STR_PRIORITY_READING_MANUAL: "My order"
++STR_PRIORITY_READING_AZ: "Title A–Z"
++STR_PRIORITY_READING_ZA: "Title Z–A"
++STR_PRIORITY_READING_UNDO: "Undo last removal"
++STR_PRIORITY_READING_SAVE_FAILED: "Could not save Priority Reading"
++STR_PRIORITY_READING_LOAD_FAILED: "Could not load Priority Reading"
++STR_PRIORITY_READING_FULL: "Priority Reading is full"
+ 
+ STR_CHOOSE_BOOK_COVER: "Choose cover"
+ STR_COVER_USE_IMAGE: "Use image"
+diff --git a/scripts/run_simulator_smoke_test.py b/scripts/run_simulator_smoke_test.py
+index c17f7c4..a017e71 100755
+--- a/scripts/run_simulator_smoke_test.py
++++ b/scripts/run_simulator_smoke_test.py
+@@ -241,6 +241,14 @@ def run_smoke(args: argparse.Namespace) -> int:
+         temp_root = Path(temp_dir_name)
+         simulator_book_path = prepare_fs(temp_root, book)
+ 
++        if args.priority_reading:
++            fixture = temp_root / "fs_" / simulator_book_path.lstrip("/")
++            books = fixture.parent
++            fixture.rename(books / "A.epub")
++            simulator_book_path = "/books/A.epub"
++            for name in ("M.epub", "Z.epub"):
++                shutil.copyfile(books / "A.epub", books / name)
++
+         if args.epub_image_first_paint:
+             # Cold independent caches for two photos. Their polarity makes a
+             # blank placeholder or lost second image easy to detect in pixels.
+@@ -533,6 +541,8 @@ def run_smoke(args: argparse.Namespace) -> int:
+             env["CROSSINK_SIMULATOR_SMOKE_HOME_THEMES"] = "1"
+         if args.theme:
+             env["CROSSINK_SIMULATOR_SMOKE_THEME"] = str(THEMES[args.theme])
++        if args.priority_reading:
++            env["CROSSINK_SIMULATOR_CRASHINK_PRIORITY"] = "1"
+         if args.headless:
+             env.setdefault("SDL_VIDEODRIVER", "dummy")
+ 
+@@ -569,6 +579,10 @@ def run_smoke(args: argparse.Namespace) -> int:
+         print("Simulator smoke test did not print its success marker", file=sys.stderr)
+         return 2
+ 
++    if args.priority_reading and "Simulator smoke test passed: Priority Reading" not in proc.stdout:
++        print("Simulator did not complete Priority Reading checks", file=sys.stderr)
++        return 2
++
+     if args.text_darkness and "Simulator smoke test passed: text darkness" not in proc.stdout:
+         print("Simulator did not complete text darkness checks", file=sys.stderr)
+         return 2
+@@ -657,6 +671,7 @@ def parse_args() -> argparse.Namespace:
+     parser.add_argument("--sleep-screen-captures", help="Directory for Page Overlay display-color captures (PGM)")
+     parser.add_argument("--epub-image-first-paint", action="store_true", help="Check cold EPUB photo decoding and regional-grayscale fallback on the first paint")
+     parser.add_argument("--custom-sleep-images", action="store_true", help="Check custom BMP Fit/Crop, orientation and cached redraws; captures via --about-captures")
++    parser.add_argument("--priority-reading", action="store_true", help="Check the Priority Reading Library filter, priority order, title sorting, removal, Undo and saved order (X4 Pro)")
+     parser.add_argument("--dictionary-hints", action="store_true", help="Check dictionary hints preserve surrounding book pixels and clear old labels")
+     parser.add_argument("--unicode-spaces", action="store_true", help="Check native Unicode spacing metrics and blank normal, rotated and scaled rendering")
+     parser.add_argument("--factory-flash", action="store_true",
+@@ -734,6 +749,8 @@ def parse_args() -> argparse.Namespace:
+     parser.add_argument("--window", dest="headless", action="store_false", help="Show the SDL window instead of using dummy video")
+     parser.set_defaults(build=True, headless=True)
+     args = parser.parse_args()
++    if args.priority_reading and args.env != "x4-pro-simulator":
++        parser.error("--priority-reading requires --env x4-pro-simulator")
+     if args.touch_availability and args.env not in ("sticky-simulator", "x4-pro-simulator"):
+         parser.error("--touch-availability requires a touch simulator")
+     if args.settings_back and args.env not in ("x4-pro-simulator", "sticky-simulator"):
+diff --git a/src/activities/home/FileBrowserActionActivity.h b/src/activities/home/FileBrowserActionActivity.h
+index de02039..ab77753 100644
+--- a/src/activities/home/FileBrowserActionActivity.h
++++ b/src/activities/home/FileBrowserActionActivity.h
+@@ -39,6 +39,11 @@ enum class FileBrowserAction : int {
+   SelectMultiple = 26,
+   ResetBookState = 27,
+   ChooseCover = 28,
++  AddPriorityReading = 29,
++  RemovePriorityReading = 30,
++  PriorityMoveTop = 31,
++  PriorityMoveUp = 32,
++  PriorityMoveDown = 33,
+ };
+ 
+ class FileBrowserActionActivity final : public Activity {
+diff --git a/src/activities/library/LibraryActivity.cpp b/src/activities/library/LibraryActivity.cpp
+index 3fe98e6..ba7a0c2 100644
+--- a/src/activities/library/LibraryActivity.cpp
++++ b/src/activities/library/LibraryActivity.cpp
+@@ -63,6 +63,8 @@ constexpr int HEADER_CONTROL_SIZE = 44;
+ constexpr int HEADER_CONTROL_GAP = 10;
+ constexpr int BATCH_CANCEL_CONTROL = 10;
+ constexpr int BATCH_APPLY_CONTROL = BATCH_CANCEL_CONTROL + 1;
++constexpr int PRIORITY_SEARCH_CONTROL = BATCH_APPLY_CONTROL + 1;
++constexpr int BATCH_BUTTON_WIDTH = 84;
+ int gridColumns() { return CoverGridLayout::Columns; }
+ int gridPageSize() { return 9; }
+ 
+@@ -292,6 +294,10 @@ void LibraryActivity::refreshIndexIfNeeded() {
+   changeCheckStarted = false;
+   refreshCheckFailed = false;
+   refreshSuggested = library::libraryIndexNeedsRefresh();
++  if (priorityOnly) {
++    applyFilter();
++    return;
++  }
+   if (sort == Sort::RecentlyRead) {
+     index.close();
+     scanFailed = false;
+@@ -543,16 +549,18 @@ library::SortOrder LibraryActivity::indexOrder() const {
+ }
+ 
+ int LibraryActivity::rowCount() const {
++  if (priorityOnly) return priorityCount;
+   return sort == Sort::RecentlyRead ? static_cast<int>(recentCount) : filteredCount;
+ }
+ 
+ bool LibraryActivity::gridEnabled() const {
+-  const uint8_t view = sort == Sort::RecentlyRead ? SETTINGS.recentBooksView : SETTINGS.libraryView;
++  if (priorityPicking) return false;  // A compact, searchable checklist, independent of the cover view.
++  const uint8_t view = !priorityOnly && sort == Sort::RecentlyRead ? SETTINGS.recentBooksView : SETTINGS.libraryView;
+   return view == CrossPointSettings::RECENT_BOOKS_GRID;
+ }
+ 
+ uint16_t LibraryActivity::ordinalForRow(const int row) {
+-  if (sort == Sort::RecentlyRead || row < 0 || row >= rowCount()) return UINT16_MAX;
++  if (priorityOnly || sort == Sort::RecentlyRead || row < 0 || row >= rowCount()) return UINT16_MAX;
+   const uint16_t sourceRow = filteredSourceRow(static_cast<uint16_t>(row));
+   return sourceRow == UINT16_MAX ? UINT16_MAX : index.ordinalForRow(filterOrder, sourceRow);
+ }
+@@ -577,6 +585,16 @@ uint16_t LibraryActivity::filteredSourceRow(const uint16_t row) const {
+ }
+ 
+ bool LibraryActivity::readBook(const int row, RecentBook& book, const bool fullPath) {
++  if (priorityOnly) {
++    if (row < 0 || row >= priorityCount) return false;
++    const auto& entry = priority.entries()[priorityRows[row]];
++    book.path = entry.path;
++    book.title = entry.title;
++    book.author = entry.author;
++    book.coverBmpPath.clear();
++    book.coverState = RecentBook::CoverState::Unknown;
++    return true;
++  }
+   if (sort == Sort::RecentlyRead) {
+     const uint16_t historyRow =
+         library::recentHistoryRow(row, RECENT_BOOKS.getCount(), recentRows, recentCount, descending);
+@@ -661,7 +679,7 @@ void LibraryActivity::saveFilterCache() {
+ 
+ void LibraryActivity::saveViewProgress() {
+   if (scan && scan->keepVisible) return;
+-  if (!filterWork || filterFailed) return;
++  if (priorityOnly || !filterWork || filterFailed) return;
+   if (sort == Sort::RecentlyRead)
+     library::saveViewCache(true, cachedViewKey, RECENT_BOOKS.getCount(), recentCount, recentRows, sizeof(recentRows),
+                            filterWork->cursor);
+@@ -687,6 +705,10 @@ void LibraryActivity::applyFilter() {
+   filterBits.reset();
+   filterRanks.reset();
+   filterSourceCount = 0;
++  if (priorityOnly) {
++    applyPriorityFilter();
++    return;
++  }
+   if (sort == Sort::RecentlyRead) {
+     resolveRecents();
+     return;
+@@ -951,6 +973,19 @@ void LibraryActivity::openBook(const int row) {
+ }
+ 
+ void LibraryActivity::openSortPicker() {
++  if (priorityOnly) {
++    static constexpr StrId options[] = {StrId::STR_PRIORITY_READING_MANUAL, StrId::STR_PRIORITY_READING_AZ,
++                                        StrId::STR_PRIORITY_READING_ZA};
++    actionPopup.setDismissOnOutsideTouchDown(true);
++    actionPopup.show(StrId::STR_LIBRARY_SORT_BY, options, 3, static_cast<int>(prioritySort), [this](int choice) {
++      if (choice == static_cast<int>(prioritySort)) return;
++      prioritySort = static_cast<PrioritySort>(choice);
++      applyFilter();
++      resetViewport();
++    });
++    requestUpdate();
++    return;
++  }
+   static constexpr StrId choices[] = {StrId::STR_LIBRARY_RECENTLY_OPENED, StrId::STR_LIBRARY_DATE_ADDED};
+   actionPopup.setDismissOnOutsideTouchDown(true);
+   actionPopup.show(StrId::STR_LIBRARY_SORT_BY, choices, 2, sort == Sort::DateAdded ? 1 : 0, [this](int selected) {
+@@ -1008,24 +1043,173 @@ void LibraryActivity::refreshLibrary() {
+   requestUpdate();
+ }
+ 
+-void LibraryActivity::toggleFinishedBooks() {
+-  SETTINGS.libraryHideFinishedBooks = !SETTINGS.libraryHideFinishedBooks;
+-  if (!SETTINGS.saveToFile()) LOG_ERR("LIB", "Cannot save the finished-books filter");
++void LibraryActivity::loadPriority() {
++  if (!priorityLoaded) {
++    priorityLoaded = true;
++    prioritySaveFailed = !priority.load();
++  }
++}
++
++void LibraryActivity::applyPriorityFilter() {
++  loadPriority();
++  priorityCount = 0;
++  const auto& entries = priority.entries();
++  const auto needle = library::fold(query);
++  std::string combined, folded;
++  for (size_t i = 0; i < entries.size(); ++i) {
++    if (!needle.empty()) {
++      combined = entries[i].title;
++      combined += ' ';
++      combined += entries[i].author;
++      library::foldInto(combined, folded);
++      if (!library::matchesQuery(folded, needle)) continue;
++    }
++    priorityRows[priorityCount++] = static_cast<uint8_t>(i);
++  }
++  if (prioritySort != PrioritySort::Manual) {
++    // Sort only the visible order. Neither the queue nor Library sort changes.
++    std::string first, second;
++    std::sort(priorityRows.begin(), priorityRows.begin() + priorityCount, [&](uint8_t a, uint8_t b) {
++      library::foldInto(entries[a].title, first);
++      library::foldInto(entries[b].title, second);
++      if (first == second) return a < b;
++      return prioritySort == PrioritySort::TitleAsc ? first < second : first > second;
++    });
++  }
++}
++
++void LibraryActivity::onPriorityEdit(const PriorityReadingList::Result result, const std::string& path) {
++  using Result = PriorityReadingList::Result;
++  prioritySaveFailed = result == Result::Failed;
++  priorityFull = result == Result::Full;
++  if (priorityOnly && result == Result::Saved) {
++    const int priorRow = selection - CONTROL_COUNT;
++    applyFilter();
++    const int moved = path.empty() ? -1 : priority.find(path);
++    const auto end = priorityRows.begin() + priorityCount;
++    const auto row = moved < 0 ? end : std::find(priorityRows.begin(), end, moved);
++    selection = CONTROL_COUNT + (row == end ? std::clamp(priorRow, 0, std::max(0, priorityCount - 1))
++                                             : static_cast<int>(row - priorityRows.begin()));
++    listNav.selected = selection - CONTROL_COUNT;
++    listNav.top = topIndex;
++    listNav.follow(rowCount());
++    topIndex = listNav.top;
++    gridPageStart = ((selection - CONTROL_COUNT) / gridPageSize()) * gridPageSize();
++  }
++  requestUpdate();
++}
++
++bool LibraryActivity::isPriorityPicked(const std::string_view path) const {
++  return std::any_of(priorityPicks.begin(), priorityPicks.end(),
++                     [path](const auto& entry) { return entry.path == path; });
++}
++
++void LibraryActivity::beginPriorityPick() {
++  prioritySaveFailed = priorityFull = false;
++  priorityPicking = selectingBooks = true;
++  priorityPicks.clear();
++  priorityPicksBytes = 0;
++  priorityOriginalSort = sort;
++  priorityOriginalDescending = descending;
++  priorityOriginalQuery = std::move(query);
++  query.clear();
++  sort = Sort::DateAdded;
++  descending = true;
++  priorityOnly = false;
++  refreshIndexIfNeeded();
++  resetViewport();
++  requestUpdate();
++}
++
++void LibraryActivity::finishPriorityPick(const bool apply) {
++  if (!priorityPicking) return;
++  if (apply && priorityPicks.empty()) return;
++  if (apply) {
++    const auto result = priority.addBatch(priorityPicks);
++    if (result != PriorityReadingList::Result::Saved && result != PriorityReadingList::Result::Unchanged) {
++      onPriorityEdit(result);
++      return;
++    }
++  }
++  saveViewProgress();
++  prioritySaveFailed = priorityFull = false;
++  priorityPicks.clear();
++  priorityPicksBytes = 0;
++  selectingBooks = priorityPicking = false;
++  priorityOnly = true;
++  sort = priorityOriginalSort;
++  descending = priorityOriginalDescending;
++  if (apply) query.clear();
++  else query = std::move(priorityOriginalQuery);
++  priorityOriginalQuery.clear();
++  changeProbe.reset();
++  explicitRefreshProbe = false;
++  changeCheckStarted = false;
+   applyFilter();
+   resetViewport();
+   requestUpdate();
+ }
+ 
++void LibraryActivity::openLibraryFilter() {
++  loadPriority();
++  StrId choices[] = {StrId::STR_LIBRARY_SHOW_FINISHED, StrId::STR_LIBRARY_HIDE_FINISHED, StrId::STR_PRIORITY_READING,
++                    StrId::STR_PRIORITY_READING_UNDO, StrId::STR_PRIORITY_READING_ADD_BOOKS};
++  int count = 3;
++  const int undoIndex = priority.canUndo() ? count++ : -1;
++  const int addIndex = priorityOnly && !mappedInput.hasTouchHardware() ? count++ : -1;
++  if (addIndex >= 0) choices[addIndex] = StrId::STR_PRIORITY_READING_ADD_BOOKS;
++  actionPopup.setDismissOnOutsideTouchDown(true);
++  actionPopup.show(StrId::STR_LIBRARY_FILTER, choices, count,
++                   priorityOnly ? 2 : (SETTINGS.libraryHideFinishedBooks ? 1 : 0),
++                   [this, undoIndex, addIndex](int selected) {
++    if (selected == undoIndex) {
++      onPriorityEdit(priority.undoRemoval());
++      return;
++    }
++    if (selected == addIndex) {
++      beginPriorityPick();
++      return;
++    }
++    if (selected == 2) {
++      if (priorityOnly) return;
++      saveViewProgress();
++      priorityOnly = true;
++      changeProbe.reset();
++      explicitRefreshProbe = false;
++      changeCheckStarted = false;
++      applyFilter();
++    } else {
++      const bool hideFinished = selected == 1;
++      if (!priorityOnly && SETTINGS.libraryHideFinishedBooks == hideFinished) return;
++      priorityOnly = false;
++      if (SETTINGS.libraryHideFinishedBooks != hideFinished) {
++        SETTINGS.libraryHideFinishedBooks = hideFinished;
++        if (!SETTINGS.saveToFile()) LOG_ERR("LIB", "Cannot save the finished-books filter");
++      }
++      refreshIndexIfNeeded();
++    }
++    resetViewport();
++  });
++  requestUpdate();
++}
++
+ void LibraryActivity::activateControl(const int control) {
+   app.clearTapFlash();
++  if (priorityPicking && control == PRIORITY_SEARCH_CONTROL) {
++    openSearch();
++    return;
++  }
+   if (selectingBooks) {
+     if (control == BATCH_CANCEL_CONTROL) finishBookSelection();
+     if (control == BATCH_APPLY_CONTROL) openBookBatchActions();
+     return;
+   }
+-  if (control == 0) refreshLibrary();
++  if (control == 0) {
++    if (priorityOnly) beginPriorityPick();
++    else refreshLibrary();
++  }
+   if (control == 1) openSearch();
+-  if (control == 2) toggleFinishedBooks();
++  if (control == 2) openLibraryFilter();
+   if (control == 3) openSortPicker();
+ }
+ 
+@@ -1382,7 +1566,7 @@ void LibraryActivity::handleInput(const LibraryInputBuffer::Event& input) {
+     }
+     if (input.type == Type::RightRelease) {
+       pendingInput.clear();
+-      toggleFinishedBooks();
++      openLibraryFilter();
+       return;
+     }
+   }
+@@ -1467,7 +1651,13 @@ void LibraryActivity::provideRow(void* user, const uint16_t row, fui::ListItem&
+   }
+   item.label = self->rowScratch.title.c_str();
+   if (!self->rowScratch.author.empty()) item.subtitle = self->rowScratch.author.c_str();
+-  if (self->sort != Sort::RecentlyRead && SETTINGS.libraryUseMetadata &&
++  if (self->priorityOnly && self->prioritySort == PrioritySort::Manual) {
++    self->priorityTitleScratch = std::to_string(self->priorityRows[row] + 1);
++    self->priorityTitleScratch += ". ";
++    self->priorityTitleScratch += self->rowScratch.title;
++    item.label = self->priorityTitleScratch.c_str();
++  }
++  if (!self->priorityOnly && self->sort != Sort::RecentlyRead && SETTINGS.libraryUseMetadata &&
+       (SETTINGS.libraryShowSeries || SETTINGS.libraryShowGenre)) {
+     library::ClixRecord record{};
+     const uint16_t ordinal = self->ordinalForRow(row);
+@@ -1494,8 +1684,15 @@ void LibraryActivity::provideRow(void* user, const uint16_t row, fui::ListItem&
+   item.icon = listIconFor(UITheme::getFileIcon(self->rowScratch.path), 32);
+   item.actionValue = static_cast<int16_t>(row);
+   item.toggle = self->selectingBooks;
++  if (self->priorityPicking) {
++    const auto& path = self->rowScratch.path;
++    const bool alreadyQueued = self->priority.find(path) >= 0;
++    item.enabled = !alreadyQueued;
++    item.toggleChecked = alreadyQueued || self->isPriorityPicked(path);
++    return;
++  }
+   item.toggleChecked = self->selectingBooks && self->selectedBooks.count(self->rowScratch.path) != 0;
+-  if (!SETTINGS.libraryListExpanded) return;
++  if (self->priorityOnly || !SETTINGS.libraryListExpanded) return;
+   if (self->sort == Sort::DateAdded) {
+     const uint16_t date = self->dateGroupForRow(row);
+     if (row == 0 || date != self->dateGroupForRow(row - 1)) {
+@@ -1570,6 +1767,32 @@ uint32_t LibraryActivity::groupForRow(const int row) {
+   return library::foldedGroupInitial(key);
+ }
+ 
++fui::Rect LibraryActivity::batchApplyRect() const {
++  int bounds[4]{};
++  renderer.getOrientedViewableTRBL(&bounds[0], &bounds[1], &bounds[2], &bounds[3]);
++  const int right = renderer.getScreenWidth() - bounds[1] - headerControlRightInset();
++  const auto header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
++  return fui::Rect{static_cast<int16_t>(right - BATCH_BUTTON_WIDTH),
++                   static_cast<int16_t>(header.y + header.height - HEADER_CONTROL_SIZE),
++                   BATCH_BUTTON_WIDTH, HEADER_CONTROL_SIZE};
++}
++
++#ifdef SIMULATOR
++Rect LibraryActivity::simulatorPriorityApplyRect() const {
++  const auto hit = batchApplyRect();
++  return Rect{hit.x, hit.y, hit.width, hit.height};
++}
++
++Rect LibraryActivity::simulatorHeaderControl(const int control) const {
++  int bounds[4]{};
++  renderer.getOrientedViewableTRBL(&bounds[0], &bounds[1], &bounds[2], &bounds[3]);
++  const int right = renderer.getScreenWidth() - bounds[1] - headerControlRightInset();
++  const auto header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
++  return Rect{right - (4 - control) * HEADER_CONTROL_SIZE - (3 - control) * HEADER_CONTROL_GAP,
++              header.y + header.height - HEADER_CONTROL_SIZE, HEADER_CONTROL_SIZE, HEADER_CONTROL_SIZE};
++}
++#endif
++
+ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+   const auto& metrics = UITheme::getInstance().getMetrics();
+   int bounds[4]{};
+@@ -1593,51 +1816,72 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+     action.text = screen.theme().smallText;
+     action.value = BATCH_CANCEL_CONTROL;
+     action.label = tr(STR_CANCEL);
+-    constexpr int buttonWidth = 84;
+-    const int16_t y = header.y + header.height - controlSize;
+-    screen.button(action, fui::Rect{static_cast<int16_t>(right - buttonWidth * 2 - HEADER_CONTROL_GAP),
+-                                   y, buttonWidth, controlSize});
++    const auto applyRect = batchApplyRect();
++    const auto cancelRect = fui::Rect{static_cast<int16_t>(applyRect.x - BATCH_BUTTON_WIDTH - HEADER_CONTROL_GAP),
++                                     applyRect.y, BATCH_BUTTON_WIDTH, controlSize};
++    screen.button(action, cancelRect);
+     action.value = BATCH_APPLY_CONTROL;
+     action.label = tr(STR_LIBRARY_BATCH_ACTIONS);
+-    if (!selectedBooks.empty())
+-      screen.button(action, fui::Rect{static_cast<int16_t>(right - buttonWidth), y, buttonWidth, controlSize});
++    if (priorityPicking) {
++      char label[32];
++      snprintf(label, sizeof(label), tr(STR_PRIORITY_READING_ADD_COUNT), unsigned(priorityPicks.size()));
++      action.label = label;
++      action.enabled = !priorityPicks.empty();
++      screen.button(action, applyRect);
++      action.enabled = true;
++      action.label = nullptr;
++      action.icon = fui::bitmapFromIcon(icon_search_32);
++      action.styles = fui::plainStyles();
++      action.value = PRIORITY_SEARCH_CONTROL;
++      screen.button(action, fui::Rect{static_cast<int16_t>(cancelRect.x - controlSize - HEADER_CONTROL_GAP),
++                                     cancelRect.y, controlSize, controlSize});
++    } else if (!selectedBooks.empty()) {
++      screen.button(action, applyRect);
++    }
+   } else if (touch) {
+     fui::ButtonProps action;
+     action.action = ACTION_CONTROL;
+     action.inputMask = fui::InputTouch;
+     action.styles = fui::plainStyles();
+     action.styles.selected = screen.theme().button.selected;
+-    action.icon = fui::bitmapFromIcon(icon_refresh_cw_32);
++    action.icon = priorityOnly ? fui::BitmapRef{} : fui::bitmapFromIcon(icon_refresh_cw_32);
+     action.value = 0;
+     action.state = showSelection && selection == 0 ? fui::StateSelected : fui::StateNormal;
+-    screen.button(action,
+-                  fui::Rect{static_cast<int16_t>(right - 4 * controlSize - 3 * HEADER_CONTROL_GAP),
+-                            static_cast<int16_t>(header.y + header.height - controlSize), controlSize, controlSize});
++    const fui::Rect firstControl{static_cast<int16_t>(right - 4 * controlSize - 3 * HEADER_CONTROL_GAP),
++                                static_cast<int16_t>(header.y + header.height - controlSize), controlSize, controlSize};
++    screen.button(action, firstControl);
++    if (priorityOnly) {
++      const int16_t x = firstControl.x + controlSize / 2, y = firstControl.y + controlSize / 2;
++      const auto ink = fui::Paint::solid(fui::Color::Black);
++      uiTarget.line({static_cast<int16_t>(x - 10), y}, {static_cast<int16_t>(x + 10), y}, 2, ink);
++      uiTarget.line({x, static_cast<int16_t>(y - 10)}, {x, static_cast<int16_t>(y + 10)}, 2, ink);
++    }
+     action.icon = fui::bitmapFromIcon(icon_search_32);
+     action.value = 1;
+     action.state = showSelection && selection == 1 ? fui::StateSelected : fui::StateNormal;
+     screen.button(action,
+                   fui::Rect{static_cast<int16_t>(right - 3 * controlSize - 2 * HEADER_CONTROL_GAP),
+                             static_cast<int16_t>(header.y + header.height - controlSize), controlSize, controlSize});
+-    const fui::Rect finished{static_cast<int16_t>(right - 2 * controlSize - HEADER_CONTROL_GAP),
+-                             static_cast<int16_t>(header.y + header.height - controlSize), controlSize, controlSize};
++    const fui::Rect filter{static_cast<int16_t>(right - 2 * controlSize - HEADER_CONTROL_GAP),
++                           static_cast<int16_t>(header.y + header.height - controlSize), controlSize, controlSize};
+     action.icon = {};
+     action.value = 2;
+     action.state = showSelection && selection == 2 ? fui::StateSelected : fui::StateNormal;
+-    screen.button(action, finished);
+-    const int16_t x = finished.x + 10, y = finished.y + 10;
++    screen.button(action, filter);
++    const int16_t x = filter.x + controlSize / 2, y = filter.y + controlSize / 2;
+     const auto ink = fui::Paint::solid(fui::Color::Black);
+-    uiTarget.stroke(fui::Rect{x, y, 24, 24}, ink, 2, 4);
+-    if (!SETTINGS.libraryHideFinishedBooks) {
+-      uiTarget.line({static_cast<int16_t>(x + 5), static_cast<int16_t>(y + 12)},
+-                    {static_cast<int16_t>(x + 10), static_cast<int16_t>(y + 17)}, 2, ink);
+-      uiTarget.line({static_cast<int16_t>(x + 10), static_cast<int16_t>(y + 17)},
+-                    {static_cast<int16_t>(x + 19), static_cast<int16_t>(y + 7)}, 2, ink);
++    // Filter glyph: three descending strokes. A dot marks a narrowed view.
++    for (int16_t i = 0; i < 3; ++i) {
++      const int16_t half = 11 - 4 * i;
++      const int16_t lineY = y - 7 + 7 * i;
++      uiTarget.line({static_cast<int16_t>(x - half), lineY}, {static_cast<int16_t>(x + half), lineY}, 2, ink);
+     }
++    if (priorityOnly || SETTINGS.libraryHideFinishedBooks)
++      uiTarget.fill(fui::Rect{static_cast<int16_t>(x + 10), static_cast<int16_t>(y + 9), 5, 5}, ink, 2);
+     action.icon = fui::bitmapFromIcon(icon_arrow_down_wide_narrow_32);
+     action.value = 3;
+     action.state = showSelection && selection == 3 ? fui::StateSelected : fui::StateNormal;
+-    screen.button(action, fui::Rect{static_cast<int16_t>(right - controlSize), finished.y, controlSize, controlSize});
++    screen.button(action, fui::Rect{static_cast<int16_t>(right - controlSize), filter.y, controlSize, controlSize});
+   }
+   // Keep status lines inset from the bezel.
+   const int16_t statusPadding = static_cast<int16_t>(metrics.contentSidePadding);
+@@ -1651,7 +1895,7 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+                                : tr(STR_LIBRARY_UNSORTED),
+                   screen.theme().smallText);
+   }
+-  if (refreshSuggested && !gridEnabled()) {
++  if (refreshSuggested && !gridEnabled() && !priorityPicking) {
+     fui::ButtonProps refresh;
+     refresh.action = ACTION_CONTROL;
+     refresh.value = 0;
+@@ -1663,6 +1907,11 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+     const auto banner = screen.take(fui::LayoutAnchor::Top, 40, 4).inset(statusInsets);
+     screen.button(refresh, banner);
+   }
++  if (priorityPicking && query.empty()) {
++    const auto hint =
++        screen.take(fui::LayoutAnchor::Top, uiTarget.lineHeight(screen.theme().smallText.font) + 10).inset(statusInsets);
++    uiTarget.text(hint, tr(STR_PRIORITY_READING_PICK_HINT), screen.theme().smallText);
++  }
+   if (!query.empty() && !gridEnabled()) {
+     const auto search =
+         screen.take(fui::LayoutAnchor::Top, uiTarget.lineHeight(screen.theme().smallText.font) + 8).inset(statusInsets);
+@@ -1698,11 +1947,31 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+   if (rowCount() == 0) {
+     if (!scan && !scanQueued && !scanFailed && !filterFailed && !filterWork) {
+       const char* message = tr(STR_LIBRARY_EMPTY);
+-      if (!query.empty() || SETTINGS.libraryHideFinishedBooks)
++      if (priorityOnly && prioritySaveFailed)
++        message = tr(STR_PRIORITY_READING_LOAD_FAILED);
++      else if (!query.empty() || (!priorityOnly && SETTINGS.libraryHideFinishedBooks))
+         message = tr(STR_LIBRARY_NO_RESULTS);
++      else if (priorityOnly)
++        message = tr(STR_PRIORITY_READING_EMPTY);
+       else if (sort == Sort::RecentlyRead)
+         message = tr(STR_NO_RECENT_BOOKS);
+-      screen.centeredText(message, screen.theme().bodyText);
++      if (touch && priorityOnly && query.empty() && !prioritySaveFailed) {
++        const auto textArea = screen.take(fui::LayoutAnchor::Top, 42, 4).inset(statusInsets);
++        auto text = screen.theme().bodyText;
++        text.align = fui::TextAlign::Center;
++        uiTarget.text(textArea, message, text);
++        fui::ButtonProps add;
++        add.action = ACTION_CONTROL;
++        add.value = 0;
++        add.label = tr(STR_PRIORITY_READING_ADD_BOOKS);
++        auto button = screen.take(fui::LayoutAnchor::Top, 48, 4).inset(statusInsets);
++        const int16_t width = std::min<int16_t>(button.width, 200);
++        button.x += (button.width - width) / 2;
++        button.width = width;
++        screen.button(add, button);
++      } else {
++        screen.centeredText(message, screen.theme().bodyText);
++      }
+     }
+     return;
+   }
+@@ -1894,7 +2163,7 @@ void LibraryActivity::loadGridPageCovers() {
+     return;
+   }
+   // Visible covers remain interactive; off-screen prefetch waits for membership work.
+-  if (filterWork) return;
++  if (filterWork || priorityOnly) return;
+   // Warm two more pages from the current viewport, then let the SD card
+   // and cover worker go idle. Moving the viewport advances the warm window.
+   constexpr int prefetchPages = 2;
+@@ -1981,8 +2250,12 @@ void LibraryActivity::render(RenderLock&&) {
+   char title[96];
+   if (bookOpenFailed)
+     snprintf(title, sizeof(title), "%s", tr(STR_READEST_OPEN_BOOK_FAILED));
++  else if (priorityPicking)
++    snprintf(title, sizeof(title), "%s", tr(STR_PRIORITY_READING_ADD_BOOKS));
+   else if (selectingBooks)
+     snprintf(title, sizeof(title), tr(STR_LIBRARY_BATCH_COUNT), unsigned(selectedBooks.size()), currentPage, totalPages);
++  else if (priorityOnly)
++    snprintf(title, sizeof(title), "%s · %d", tr(STR_PRIORITY_READING), count);
+   else
+     snprintf(title, sizeof(title), tr(STR_LIBRARY_BOOKS_PAGING), count, currentPage, totalPages);
+   if (touch) {
+@@ -2003,9 +2276,11 @@ void LibraryActivity::render(RenderLock&&) {
+   const auto labels =
+       mappedInput.mapLabels(query.empty() ? tr(STR_MENU) : mappedInput.withBackArrow(tr(STR_BACK)), confirmLabel,
+                             mappedInput.hasTouchHardware() ? tr(STR_DIR_UP) : tr(STR_SORT),
+-                            mappedInput.hasTouchHardware() ? tr(STR_DIR_DOWN) : tr(STR_LIBRARY_FINISHED_BOOKS));
++                            mappedInput.hasTouchHardware() ? tr(STR_DIR_DOWN) : tr(STR_LIBRARY_FILTER));
+   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+   if (pendingCacheDeletedFeedback) GUI.drawPopup(renderer, tr(STR_BOOK_CACHE_DELETED));
++  if (priorityFull) GUI.drawPopup(renderer, tr(STR_PRIORITY_READING_FULL));
++  else if (prioritySaveFailed) GUI.drawPopup(renderer, tr(STR_PRIORITY_READING_SAVE_FAILED));
+   AppNavigation::draw(renderer, appNavigationView());
+   renderer.displayBuffer();
+ }
+@@ -2013,18 +2288,47 @@ void LibraryActivity::render(RenderLock&&) {
+ void LibraryActivity::toggleSelectedBook(int row) {
+   RecentBook book;
+   if (!readBook(row, book)) return;
++  if (priorityPicking) {
++    if (priority.find(book.path) >= 0) return;
++    const auto picked = std::find_if(priorityPicks.begin(), priorityPicks.end(),
++                                    [&book](const auto& entry) { return entry.path == book.path; });
++    if (picked != priorityPicks.end()) {
++      priorityPicksBytes -= PriorityReadingList::textBytes(*picked);
++      priorityPicks.erase(picked);
++      priorityFull = prioritySaveFailed = false;
++    } else {
++      const size_t bytes = book.path.size() + book.title.size() + book.author.size();
++      if (priority.canReserve(priorityPicks.size() + 1, priorityPicksBytes + bytes)) {
++        priorityPicks.push_back({std::move(book.path), std::move(book.title), std::move(book.author)});
++        priorityPicksBytes += bytes;
++        priorityFull = prioritySaveFailed = false;
++      } else {
++        priorityFull = true;
++      }
++    }
++    requestUpdate();
++    return;
++  }
+   const auto [entry, inserted] = selectedBooks.try_emplace(book.path, std::move(book.title));
+   if (!inserted) selectedBooks.erase(entry);
+   requestUpdate();
+ }
+ 
+ void LibraryActivity::finishBookSelection() {
++  if (priorityPicking) {
++    finishPriorityPick(false);
++    return;
++  }
+   selectingBooks = false;
+   selectedBooks.clear();
+   requestUpdate();
+ }
+ 
+ void LibraryActivity::openBookBatchActions() {
++  if (priorityPicking) {
++    finishPriorityPick(true);
++    return;
++  }
+   if (selectedBooks.empty()) return;
+   static constexpr StrId choices[]{StrId::STR_MARK_FINISHED, StrId::STR_MARK_UNFINISHED, StrId::STR_DELETE};
+   actionPopup.show(StrId::STR_LIBRARY_BATCH_ACTIONS, choices, 3, 0, [this](int choice) {
+@@ -2139,20 +2443,39 @@ void LibraryActivity::promptRemoveBook(const std::string& path, const std::strin
+ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool ignoreInitialConfirmRelease) {
+   RecentBook book;
+   if (!readBook(static_cast<int>(bookIndex), book)) return;
++  loadPriority();
++  const int priorityPosition = priority.find(book.path);
+   const auto& recents = RECENT_BOOKS.getBooks();
+   const bool isRecent = std::any_of(recents.begin(), recents.end(),
+                                     [&book](const RecentBook& recent) { return recent.path == book.path; });
+   std::vector<FileBrowserActionActivity::MenuItem> items =
+-      BookActions::buildBookActionItems(book.path, /*includeRemoveFromRecents=*/isRecent);
+-  if (FsHelpers::hasEpubExtension(book.path)) {
++      priorityOnly ? std::vector<FileBrowserActionActivity::MenuItem>{}
++                   : BookActions::buildBookActionItems(book.path, /*includeRemoveFromRecents=*/isRecent);
++  if (!priorityOnly && FsHelpers::hasEpubExtension(book.path)) {
+     const auto position = std::find_if(items.begin(), items.end(), [](const auto& item) {
+       return item.action == FileBrowserAction::EpubRenderMode;
+     });
+     items.insert(position, {FileBrowserAction::ChooseCover, StrId::STR_CHOOSE_BOOK_COVER});
+   }
+-  items.push_back({FileBrowserAction::SelectMultiple, StrId::STR_LIBRARY_SELECT_MULTIPLE});
+-  if (BookActions::canSendNearby(book.path)) {
+-    items.push_back({FileBrowserAction::SendNearby, StrId::STR_SEND_NEARBY_BOOK});
++  if (priorityPosition < 0) {
++    items.insert(items.begin(), {FileBrowserAction::AddPriorityReading, StrId::STR_PRIORITY_READING_ADD});
++  } else {
++    items.insert(items.begin(), {FileBrowserAction::RemovePriorityReading, StrId::STR_PRIORITY_READING_REMOVE});
++    if (priorityOnly && prioritySort == PrioritySort::Manual && query.empty()) {
++      auto position = items.begin() + 1;
++      if (priorityPosition > 1)
++        position = items.insert(position, {FileBrowserAction::PriorityMoveTop, StrId::STR_WORKFLOWY_MOVE_TOP}) + 1;
++      if (priorityPosition > 0)
++        position = items.insert(position, {FileBrowserAction::PriorityMoveUp, StrId::STR_MOVE_UP}) + 1;
++      if (static_cast<size_t>(priorityPosition + 1) < priority.entries().size())
++        items.insert(position, {FileBrowserAction::PriorityMoveDown, StrId::STR_MOVE_DOWN});
++    }
++  }
++  if (!priorityOnly) {
++    items.push_back({FileBrowserAction::SelectMultiple, StrId::STR_LIBRARY_SELECT_MULTIPLE});
++    if (BookActions::canSendNearby(book.path)) {
++      items.push_back({FileBrowserAction::SendNearby, StrId::STR_SEND_NEARBY_BOOK});
++    }
+   }
+ 
+   openDialog(
+@@ -2160,6 +2483,7 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+                                                    ignoreInitialConfirmRelease),
+       [this, book, bookIndex](const ActivityResult& result) {
+         confirmLongPressCaptured = false;
++        priorityFull = prioritySaveFailed = false;
+         if (result.isCancelled) {
+           return;
+         }
+@@ -2171,6 +2495,23 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+         }
+ 
+         switch (static_cast<FileBrowserAction>(actionResult->action)) {
++          case FileBrowserAction::AddPriorityReading:
++            onPriorityEdit(priority.add(book.path, book.title, book.author));
++            return;
++          case FileBrowserAction::RemovePriorityReading:
++            onPriorityEdit(priority.remove(book.path));
++            return;
++          case FileBrowserAction::PriorityMoveTop:
++            onPriorityEdit(priority.move(book.path, 0), book.path);
++            return;
++          case FileBrowserAction::PriorityMoveUp:
++            if (const int at = priority.find(book.path); at > 0)
++              onPriorityEdit(priority.move(book.path, at - 1), book.path);
++            return;
++          case FileBrowserAction::PriorityMoveDown:
++            if (const int at = priority.find(book.path); at >= 0)
++              onPriorityEdit(priority.move(book.path, at + 1), book.path);
++            return;
+           case FileBrowserAction::ChooseCover:
+             openDialog(makeUniqueNoThrow<EpubCoverPickerActivity>(renderer, mappedInput, book.path),
+                        [this, book](const ActivityResult& cover) {
+diff --git a/src/activities/library/LibraryActivity.h b/src/activities/library/LibraryActivity.h
+index 094a5ad..9082ad9 100644
+--- a/src/activities/library/LibraryActivity.h
++++ b/src/activities/library/LibraryActivity.h
+@@ -13,6 +13,7 @@
+ 
+ #include "LibraryCoverWorker.h"
+ #include "LibraryInputBuffer.h"
++#include "PriorityReadingList.h"
+ #include "RecentBooksStore.h"
+ #include "activities/Activity.h"
+ #include "components/HomeCoverCache.h"
+@@ -43,6 +44,12 @@ class LibraryActivity final : public Activity {
+   bool blocksGlobalInput() const override { return actionPopup.isActive(); }
+ 
+ #ifdef SIMULATOR
++  bool simulatorPriorityOnly() const { return priorityOnly; }
++  bool simulatorPriorityPicking() const { return priorityPicking; }
++  Rect simulatorPriorityApplyRect() const;
++  bool simulatorUiReady() const { return uiReady; }
++  Rect simulatorHeaderControl(int control) const;
++  const OptionPopup& simulatorPopup() const { return actionPopup; }
+   size_t simulatorPendingInputs() const { return pendingInput.size(); }
+   int simulatorSelection() const { return selection; }
+   int simulatorTopIndex() const { return topIndex; }
+@@ -228,7 +235,30 @@ class LibraryActivity final : public Activity {
+   void refreshLibrary();
+   bool isPullRefreshStart(int x, int y) const;
+   void openSearch();
+-  void toggleFinishedBooks();
++  void openLibraryFilter();
++  enum class PrioritySort : uint8_t { Manual, TitleAsc, TitleDesc };
++  PriorityReadingList priority;
++  std::array<uint8_t, PriorityReadingList::MAX_BOOKS> priorityRows{};
++  int priorityCount = 0;
++  bool priorityLoaded = false;
++  bool priorityOnly = false;
++  bool prioritySaveFailed = false;
++  bool priorityFull = false;
++  bool priorityPicking = false;
++  Sort priorityOriginalSort = Sort::RecentlyRead;
++  bool priorityOriginalDescending = true;
++  std::string priorityOriginalQuery;
++  std::vector<PriorityReadingList::Entry> priorityPicks;
++  size_t priorityPicksBytes = 0;
++  void beginPriorityPick();
++  bool isPriorityPicked(std::string_view path) const;
++  void finishPriorityPick(bool apply);
++  freeink::ui::Rect batchApplyRect() const;
++  PrioritySort prioritySort = PrioritySort::Manual;
++  std::string priorityTitleScratch;
++  void loadPriority();
++  void applyPriorityFilter();
++  void onPriorityEdit(PriorityReadingList::Result result, const std::string& path = {});
+   void activateControl(int control);
+   enum class BatchAction { Finish, Unfinish, Delete };
+   bool selectingBooks = false;
+diff --git a/src/activities/library/PriorityReadingList.cpp b/src/activities/library/PriorityReadingList.cpp
+new file mode 100644
+index 0000000..7e2e226
+--- /dev/null
++++ b/src/activities/library/PriorityReadingList.cpp
+@@ -0,0 +1,156 @@
++#include "PriorityReadingList.h"
++
++#include <PersistableStore.h>
++
++#include <algorithm>
++#include <utility>
++
++namespace {
++constexpr char QUEUE_PATH[] = "/.crosspoint/priority-reading.json";
++}  // namespace
++
++size_t PriorityReadingList::textBytes(const Entry& book) {
++  return book.path.size() + book.title.size() + book.author.size();
++}
++
++bool PriorityReadingList::load() {
++  books.clear();
++  removed = {};
++  usedTextBytes = 0;
++  writable = false;
++  JsonDocument doc;
++  if (!PersistableStoreBase::readDocFromFile(QUEUE_PATH, doc)) {
++    // Don't overwrite a queue we couldn't read.
++    writable = !PersistableStoreBase::hasStoreFile(QUEUE_PATH);
++    return writable;
++  }
++  const auto entries = doc.as<JsonArrayConst>();
++  if (entries.isNull() || entries.size() > MAX_BOOKS) {
++    LOG_ERR("PRIORITY", "Invalid queue format or size");
++    return false;
++  }
++  books.reserve(entries.size());
++  for (JsonObjectConst item : entries) {
++    Entry entry{item["path"] | "", item["title"] | "", item["author"] | ""};
++    if (entry.path.empty() || entry.path.front() != '/' || textBytes(entry) > MAX_TEXT_BYTES - usedTextBytes ||
++        find(entry.path) >= 0) {
++      LOG_ERR("PRIORITY", "Invalid queue entry");
++      books.clear();
++      usedTextBytes = 0;
++      return false;
++    }
++    usedTextBytes += textBytes(entry);
++    books.push_back(std::move(entry));
++  }
++  writable = true;
++  return true;
++}
++
++bool PriorityReadingList::save() const {
++  if (!writable) return false;
++  JsonDocument doc;
++  auto entries = doc.to<JsonArray>();
++  for (const auto& entry : books) {
++    auto item = entries.add<JsonObject>();
++    item["path"] = entry.path.c_str();
++    item["title"] = entry.title.c_str();
++    item["author"] = entry.author.c_str();
++  }
++  return PersistableStoreBase::writeDocToFileAtomic(QUEUE_PATH, doc);
++}
++
++int PriorityReadingList::find(const std::string_view path) const {
++  const auto found = std::find_if(books.begin(), books.end(), [path](const Entry& entry) { return entry.path == path; });
++  return found == books.end() ? -1 : static_cast<int>(found - books.begin());
++}
++
++PriorityReadingList::Result PriorityReadingList::add(const std::string& path, const std::string& title,
++                                                     const std::string& author) {
++  if (!writable || path.empty() || path.front() != '/') return Result::Failed;
++  if (find(path) >= 0) return Result::Unchanged;
++  const auto bytes = path.size() + title.size() + author.size();
++  if (books.size() == MAX_BOOKS || bytes > MAX_TEXT_BYTES - usedTextBytes) return Result::Full;
++  books.push_back({path, title, author});
++  if (!save()) {
++    books.pop_back();
++    return Result::Failed;
++  }
++  usedTextBytes += bytes;
++  removed = {};
++  return Result::Saved;
++}
++
++PriorityReadingList::Result PriorityReadingList::addBatch(const std::vector<Entry>& entries) {
++  if (!writable) return Result::Failed;
++  const auto originalSize = books.size();
++  size_t bytes = 0;
++  for (const auto& entry : entries) {
++    if (entry.path.empty() || entry.path.front() != '/' || find(entry.path) >= 0) continue;
++    const auto entryBytes = textBytes(entry);
++    if (books.size() == MAX_BOOKS || entryBytes > MAX_TEXT_BYTES - usedTextBytes - bytes) {
++      books.resize(originalSize);
++      return Result::Full;
++    }
++    bytes += entryBytes;
++    books.push_back(entry);
++  }
++  if (books.size() == originalSize) return Result::Unchanged;
++  if (!save()) {
++    books.resize(originalSize);
++    return Result::Failed;
++  }
++  usedTextBytes += bytes;
++  removed = {};
++  return Result::Saved;
++}
++
++PriorityReadingList::Result PriorityReadingList::remove(const std::string_view path) {
++  if (!writable) return Result::Failed;
++  const int at = find(path);
++  if (at < 0) return Result::Unchanged;
++  auto entry = std::move(books[at]);
++  books.erase(books.begin() + at);
++  if (!save()) {
++    books.insert(books.begin() + at, std::move(entry));
++    return Result::Failed;
++  }
++  usedTextBytes -= textBytes(entry);
++  removed = std::move(entry);
++  removedAt = static_cast<size_t>(at);
++  return Result::Saved;
++}
++
++void PriorityReadingList::rotateEntry(const size_t from, const size_t to) {
++  if (from < to) {
++    std::rotate(books.begin() + from, books.begin() + from + 1, books.begin() + to + 1);
++  } else if (from > to) {
++    std::rotate(books.begin() + to, books.begin() + from, books.begin() + from + 1);
++  }
++}
++
++PriorityReadingList::Result PriorityReadingList::move(const std::string_view path, const size_t to) {
++  if (!writable) return Result::Failed;
++  const int at = find(path);
++  if (at < 0 || static_cast<size_t>(at) == to || to >= books.size()) return Result::Unchanged;
++  rotateEntry(at, to);
++  if (!save()) {
++    rotateEntry(to, at);
++    return Result::Failed;
++  }
++  removed = {};
++  return Result::Saved;
++}
++
++PriorityReadingList::Result PriorityReadingList::undoRemoval() {
++  if (!writable) return Result::Failed;
++  if (!canUndo()) return Result::Unchanged;
++  books.insert(books.begin() + removedAt, std::move(removed));
++  if (!save()) {
++    removed = std::move(books[removedAt]);
++    books.erase(books.begin() + removedAt);
++    return Result::Failed;
++  }
++  usedTextBytes += textBytes(books[removedAt]);
++  removed = {};
++  return Result::Saved;
++}
+diff --git a/src/activities/library/PriorityReadingList.h b/src/activities/library/PriorityReadingList.h
+new file mode 100644
+index 0000000..7ac5ccc
+--- /dev/null
++++ b/src/activities/library/PriorityReadingList.h
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++#include <vector>
++
++// Library-owned queue: independent of the catalog, recents and reading progress.
++class PriorityReadingList {
++ public:
++  struct Entry {
++    std::string path, title, author;
++  };
++  static constexpr size_t MAX_BOOKS = 128;
++  enum class Result { Saved, Unchanged, Full, Failed };
++
++  bool load();
++  const std::vector<Entry>& entries() const { return books; }
++  int find(std::string_view path) const;
++  bool canReserve(size_t count, size_t bytes) const {
++    return count <= MAX_BOOKS - books.size() && bytes <= MAX_TEXT_BYTES - usedTextBytes;
++  }
++  static size_t textBytes(const Entry& book);
++  bool canUndo() const { return !removed.path.empty(); }
++  Result add(const std::string& path, const std::string& title, const std::string& author);
++  Result addBatch(const std::vector<Entry>& entries);
++  Result remove(std::string_view path);
++  Result move(std::string_view path, size_t to);
++  Result undoRemoval();
++
++ private:
++  // Bound peak allocations on C3, including the temporary serialization
++  // document. Even maximally escaped text fits the store's 50 kB read limit.
++  static constexpr size_t MAX_TEXT_BYTES = 7000;
++  bool save() const;
++  void rotateEntry(size_t from, size_t to);
++
++  std::vector<Entry> books;
++  Entry removed;
++  size_t removedAt = 0;
++  size_t usedTextBytes = 0;
++  bool writable = false;
++};
+diff --git a/src/simulator/SimulatorSmokeTest.cpp b/src/simulator/SimulatorSmokeTest.cpp
+index 12927c0..20fc19e 100644
+--- a/src/simulator/SimulatorSmokeTest.cpp
++++ b/src/simulator/SimulatorSmokeTest.cpp
+@@ -3139,6 +3139,7 @@ enum class SmokeStep : uint8_t {
+   CoverPickerChosen,
+   CoverPickerReopened,
+   CoverPickerRestored,
++  LibraryPriority,
+   LibraryDeltaInitial,
+   LibraryDeltaNoOp,
+   LibraryDeltaChanged,
+@@ -3593,6 +3594,7 @@ class SimulatorSmokeTest {
+   std::vector<ScriptAction> inputScript;
+   size_t scriptIndex = 0;
+   unsigned libraryRefreshPass = 0;
++  unsigned priorityPhase = 0;
+   uint16_t libraryBaselineBooks = 0;
+   SmokeStep inputCompletionStep = SmokeStep::Done;
+   unsigned carouselCachePass = 0;
+@@ -9620,6 +9622,16 @@ class SimulatorSmokeTest {
+           queueStep("Book cover Library", SmokeStep::CoverPickerLibrary, 8);
+           break;
+         }
++        if (std::getenv("CROSSINK_SIMULATOR_CRASHINK_PRIORITY")) {
++          if (!mappedInputManager.hasHomeKey()) fail("Priority Reading regression needs X4 Pro simulator");
++          SETTINGS.librarySortMethod = 0;
++          SETTINGS.libraryUseMetadata = 0;
++          SETTINGS.libraryHideFinishedBooks = 0;
++          SETTINGS.libraryView = CrossPointSettings::RECENT_BOOKS_GRID;
++          activityManager.goToLibrary();
++          queueStep("Priority Reading", SmokeStep::LibraryPriority, 8);
++          break;
++        }
+         if (std::getenv("CROSSINK_SIMULATOR_CRASHINK_LIBRARY_DELTA")) {
+           if (!mappedInputManager.hasHomeKey()) fail("Library delta regression needs X4 Pro simulator");
+           SETTINGS.librarySortMethod = 0; // Date Added, including newly discovered books.
+@@ -10838,6 +10850,157 @@ class SimulatorSmokeTest {
+         std::_Exit(0);
+       }
+ 
++      case SmokeStep::LibraryPriority: {
++#if CROSSINK_APP_CAP_TOUCH
++        auto* library = dynamic_cast<LibraryActivity*>(activityManager.simulatorCurrentActivity());
++        if (!library || !library->simulatorUiReady() || library->simulatorBuildingCatalog() ||
++            !library->simulatorFiltered()) break;
++        const auto inspect = [&](std::initializer_list<char> expected) {
++          if (!library->simulatorPriorityOnly() || library->simulatorRowCount() != static_cast<int>(expected.size()))
++            fail("Priority Reading count mismatch at phase %u (actual %d)", priorityPhase, library->simulatorRowCount());
++          int row = 0;
++          for (const char symbol : expected) {
++            RecentBook book;
++            if (!library->simulatorReadBook(row++, book) ||
++                book.path != std::string("/books/") + symbol + ".epub")
++              fail("Priority Reading wrong book at phase %u, row %d", priorityPhase, row);
++          }
++        };
++        const auto tap = [&](const Rect& hit) {
++          if (hit.width <= 0 || hit.height <= 0) fail("Missing Priority Reading touch target at phase %u (popup %d, touch %d, selection %d)",
++                 priorityPhase, library->simulatorPopup().isActive(), mappedInputManager.hasTouch(), library->simulatorSelection());
++          const int x = hit.x + hit.width / 2, y = hit.y + hit.height / 2;
++          LOG_INF("SMOKE", "Priority tap phase=%u x=%d y=%d", priorityPhase, x, y);
++          inputScript = {touchDown(x, y), render(nullptr, 3), touchRelease(x, y), render("Priority Reading touch", 6)};
++        };
++        const auto action = [&](const char symbol, const int choice) {
++          const auto path = std::string("/books/") + symbol + ".epub";
++          int row = 0;
++          for (; row < library->simulatorRowCount(); ++row) {
++            RecentBook book;
++            if (library->simulatorReadBook(row, book) && book.path == path) break;
++          }
++          if (row == library->simulatorRowCount()) fail("Missing book for Priority Reading action %c", symbol);
++          {
++            RenderLock lock;
++            library->simulatorSelectRow(row);
++            library->simulatorOpenContextMenu();
++          }
++          inputScript = {render("Priority Reading book menu", 5), assertActivity("FileBrowserAction")};
++          for (int i = 0; i < choice; ++i) addTap(mappedInputManager.menuButton(MappedInputManager::Button::Down));
++          addTap(MappedInputManager::Button::Confirm);
++          inputScript.push_back(render("Priority Reading book action", 6));
++        };
++        const auto queueTimestamp = std::filesystem::last_write_time(
++            std::string("fs_") + library::libraryIndexPath());
++        if (priorityPhase == 0) deltaIndexStamp = queueTimestamp;
++        else if (queueTimestamp != deltaIndexStamp) fail("Priority Reading rewrote the all-books catalog");
++        switch (priorityPhase++) {
++          case 0:
++            if (library->simulatorRowCount() != 3) fail("Priority Reading fixture needs three books");
++            mappedInputManager.simulatorInjectTouchDown(0, 0);
++            mappedInputManager.suppressCurrentTouchContact();
++            mappedInputManager.simulatorInjectTouchRelease(0, 0);
++            mappedInputManager.simulatorClearInputFrame();
++            tap(library->simulatorHeaderControl(2));
++            break;
++          case 1: tap(library->simulatorPopup().simulatorOptionRect(2)); break;
++          case 2:
++            inspect({});
++            { RenderLock lock; captureStatusBarScreen("priority-reading-empty"); }
++            tap(library->simulatorHeaderControl(2));
++            break;
++          case 3: tap(library->simulatorPopup().simulatorOptionRect(0)); break;
++          case 4: action('Z', 0); break;
++          case 5: action('A', 0); break;
++          case 6: action('M', 0); break;
++          case 7: tap(library->simulatorHeaderControl(2)); break;
++          case 8: tap(library->simulatorPopup().simulatorOptionRect(2)); break;
++          case 9:
++            inspect({'Z', 'A', 'M'});
++            action('M', 1);
++            break;
++          case 10:
++            inspect({'M', 'Z', 'A'});
++            tap(library->simulatorHeaderControl(3));
++            break;
++          case 11: tap(library->simulatorPopup().simulatorOptionRect(1)); break;
++          case 12:
++            inspect({'A', 'M', 'Z'});
++            tap(library->simulatorHeaderControl(3));
++            break;
++          case 13: tap(library->simulatorPopup().simulatorOptionRect(0)); break;
++          case 14:
++            inspect({'M', 'Z', 'A'});
++            action('Z', 0);
++            break;
++          case 15:
++            inspect({'M', 'A'});
++            if (!Storage.exists("/books/Z.epub")) fail("Removing priority erased the EPUB");
++            tap(library->simulatorHeaderControl(2));
++            break;
++          case 16: tap(library->simulatorPopup().simulatorOptionRect(3)); break;
++          case 17:
++            inspect({'M', 'Z', 'A'});
++            action('A', 0);
++            break;
++          case 18: {
++            inspect({'M', 'Z'});
++            PriorityReadingList persisted;
++            if (!persisted.load() || persisted.entries().size() != 2 ||
++                persisted.entries()[0].path != "/books/M.epub" || persisted.entries()[1].path != "/books/Z.epub" ||
++                !Storage.exists("/books/A.epub")) fail("Priority Reading didn't preserve order after reload");
++            action('Z', 0);
++            break;
++          }
++          case 19:
++            inspect({'M'});
++            tap(library->simulatorHeaderControl(0));
++            break;
++          case 20:
++          case 21: {
++            if (!library->simulatorPriorityPicking() || library->simulatorRowCount() != 3)
++              fail("Add books did not show a checklist for the full library");
++            if (priorityPhase == 21) { RenderLock lock; captureStatusBarScreen("priority-reading-pick"); }
++            const auto path = priorityPhase == 21 ? "/books/Z.epub" : "/books/A.epub";
++            int row = 0;
++            for (; row < library->simulatorRowCount(); ++row) {
++              RecentBook book;
++              if (library->simulatorReadBook(row, book) && book.path == path) break;
++            }
++            if (row == library->simulatorRowCount()) fail("Missing book in priority checklist");
++            library->simulatorSelectRow(row);
++            inputScript.clear();
++            addTap(MappedInputManager::Button::Confirm);
++            inputScript.push_back(render("Select priority book", 6));
++            break;
++          }
++          case 22:
++            if (!library->simulatorPriorityPicking()) fail("Checkbox selection left Add books");
++            tap(library->simulatorPriorityApplyRect());
++            break;
++          case 23:
++            inspect({'M', 'Z', 'A'});
++            tap(library->simulatorHeaderControl(0));
++            break;
++          case 24:
++            if (!library->simulatorPriorityPicking()) fail("Missing Add books checklist on second visit");
++            inputScript.clear();
++            addTap(MappedInputManager::Button::Back);
++            inputScript.push_back(render("Cancel Add books", 6));
++            break;
++          case 25:
++            inspect({'M', 'Z', 'A'});
++            LOG_INF("SMOKE", "Simulator smoke test passed: Priority Reading (empty, add, manual move, title sort, remove, undo, reload and checklist)");
++            std::_Exit(0);
++          default: fail("Unexpected Priority Reading phase");
++        }
++        scriptIndex = 0;
++        inputCompletionStep = SmokeStep::LibraryPriority;
++        step = SmokeStep::ReaderInput;
++#endif
++        break;
++      }
+       case SmokeStep::LibraryDeltaInitial: {
+         auto* libraryActivity = dynamic_cast<LibraryActivity*>(activityManager.simulatorCurrentActivity());
+         if (!libraryActivity) fail("Library delta fixture did not open Library");
