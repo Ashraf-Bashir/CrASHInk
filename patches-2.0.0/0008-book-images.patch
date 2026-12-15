@@ -2715,3 +2715,200 @@ index 712994a..d975c26 100644
  void Page::prepareImageCaches(const bool grayscale) const {
    for (const auto& element : elements) {
      if (element->getTag() == TAG_PageImage) {
+diff --git a/lib/GfxRenderer/Bitmap.cpp b/lib/GfxRenderer/Bitmap.cpp
+index 163c68e..7f2466f 100644
+--- a/lib/GfxRenderer/Bitmap.cpp
++++ b/lib/GfxRenderer/Bitmap.cpp
+@@ -88,6 +88,8 @@ const char* Bitmap::errorToString(BmpReaderError err) {
+ }
+ 
+ BmpReaderError Bitmap::parseHeaders() {
++  rowWindow.invalidate();
++  rowWindowAttempted = false;
+   if (!file) return BmpReaderError::FileInvalid;
+   if (!file.seek(0)) return BmpReaderError::SeekStartFailed;
+ 
+@@ -262,6 +264,26 @@ uint8_t Bitmap::pixelLuminance(const uint8_t* row, const int x) const {
+   }
+ }
+ 
++bool Bitmap::readRawRow(uint8_t* rowBuffer) const {
++  // One bounded transient PSRAM window per bitmap, with a direct-read fallback
++  // on C3, wide rows or memory pressure. Avoid an allocation on every row.
++  constexpr size_t WindowBytes = 8 * 1024;
++  if (!rowWindowAttempted) {
++    rowWindowAttempted = true;
++    const auto heap = byteHeapSnapshot(MemoryPool::Psram);
++    if (rowBytes > 0 && static_cast<size_t>(rowBytes) <= WindowBytes / 2 &&
++        heap.free >= WindowBytes + 128 * 1024 && heap.largest >= WindowBytes) {
++      rowWindow.allocate(WindowBytes);
++    }
++  }
++  if (rowWindow.capacity() < static_cast<size_t>(rowBytes)) {
++    return file.read(rowBuffer, rowBytes) == rowBytes;
++  }
++  return rowWindow.serveRow(rowBuffer, rowBytes, [this](uint8_t* dst, size_t want) {
++    return file.read(dst, want);
++  });
++}
++
+ BmpReaderError Bitmap::readAveragedRow(uint8_t* rowBuffer) const {
+   std::fill_n(resampleSums.get(), outputWidth, 0U);
+   // Integer overlap weights preserve fractional source pixels without floating
+@@ -273,6 +295,7 @@ BmpReaderError Bitmap::readAveragedRow(uint8_t* rowBuffer) const {
+   if (sourceRowsRead != firstRow) {
+     // Fractional footprints can share a source row. Re-read it rather than
+     // retaining another row buffer or relying on the caller's scratch contents.
++    rowWindow.invalidate();
+     if (!file.seek(bfOffBits + static_cast<uint32_t>(firstRow) * rowBytes)) {
+       LOG_ERR("BMP", "Failed to seek resampling row %d", firstRow);
+       return BmpReaderError::SeekPixelDataFailed;
+@@ -280,7 +303,7 @@ BmpReaderError Bitmap::readAveragedRow(uint8_t* rowBuffer) const {
+     sourceRowsRead = firstRow;
+   }
+   for (int y = firstRow; y < endRow; ++y) {
+-    if (file.read(rowBuffer, rowBytes) != rowBytes) {
++    if (!readRawRow(rowBuffer)) {
+       LOG_ERR("BMP", "Incomplete resampling row %d", y);
+       return BmpReaderError::ShortReadRow;
+     }
+@@ -312,7 +335,7 @@ BmpReaderError Bitmap::readNextRow(uint8_t* data, uint8_t* rowBuffer) const {
+     const auto result = readAveragedRow(rowBuffer);
+     if (result != BmpReaderError::Ok) return result;
+   } else {
+-    if (file.read(rowBuffer, rowBytes) != rowBytes) return BmpReaderError::ShortReadRow;
++    if (!readRawRow(rowBuffer)) return BmpReaderError::ShortReadRow;
+     ++sourceRowsRead;
+   }
+ 
+@@ -388,6 +411,7 @@ BmpReaderError Bitmap::readNextRow(uint8_t* data, uint8_t* rowBuffer) const {
+ 
+ BmpReaderError Bitmap::readRowGray(const int y, uint8_t* gray, uint8_t* rowBuffer) const {
+   if (y < 0 || y >= height) return BmpReaderError::BadDimensions;
++  rowWindow.invalidate();
+   const uint32_t fileRow = topDown ? y : height - 1 - y;
+   if (!file.seek(bfOffBits + fileRow * rowBytes)) return BmpReaderError::SeekPixelDataFailed;
+   if (file.read(rowBuffer, rowBytes) != rowBytes) return BmpReaderError::ShortReadRow;
+@@ -396,6 +420,7 @@ BmpReaderError Bitmap::readRowGray(const int y, uint8_t* gray, uint8_t* rowBuffe
+ }
+ 
+ BmpReaderError Bitmap::rewindToData() const {
++  rowWindow.invalidate();
+   if (!file.seek(bfOffBits)) {
+     return BmpReaderError::SeekPixelDataFailed;
+   }
+diff --git a/lib/GfxRenderer/Bitmap.h b/lib/GfxRenderer/Bitmap.h
+index 6b77614..53e9080 100644
+--- a/lib/GfxRenderer/Bitmap.h
++++ b/lib/GfxRenderer/Bitmap.h
+@@ -6,6 +6,7 @@
+ #include <memory>
+ 
+ #include "BitmapHelpers.h"
++#include "RowWindow.h"
+ 
+ #pragma pack(push, 1)
+ struct BmpHeader {
+@@ -91,6 +92,7 @@ class Bitmap {
+   static uint32_t readLE32(HalFile& f);
+   uint8_t pixelLuminance(const uint8_t* row, int x) const;
+   BmpReaderError readAveragedRow(uint8_t* rowBuffer) const;
++  bool readRawRow(uint8_t* rowBuffer) const;
+ 
+   HalFile& file;
+   bool dithering = false;
+@@ -111,6 +113,8 @@ class Bitmap {
+   // Dithering state (mutable for const methods)
+   mutable int16_t* errorCurRow = nullptr;
+   mutable int16_t* errorNextRow = nullptr;
++  mutable RowWindow rowWindow;
++  mutable bool rowWindowAttempted = false;
+   mutable int sourceRowsRead = 0;
+   mutable int outputRowsRead = 0;
+ 
+diff --git a/lib/GfxRenderer/RowWindow.h b/lib/GfxRenderer/RowWindow.h
+new file mode 100644
+index 0000000..3d3654f
+--- /dev/null
++++ b/lib/GfxRenderer/RowWindow.h
+@@ -0,0 +1,45 @@
++#pragma once
++
++#include <Memory.h>
++#include <cstring>
++
++// Adapted from CrossPoint #4654. The window owns the unread tail; invalidate
++// it whenever the underlying file seeks. Never skip bytes between rows.
++class RowWindow {
++ public:
++  bool allocate(size_t cap, bool psram = true) {
++    if (cap <= capacity_) return true;
++    auto buffer = psram ? makePsramByteBufferNoThrow(cap) : makeHeapByteBufferNoThrow(cap);
++    if (!buffer) return false;
++    buffer_ = std::move(buffer);
++    capacity_ = cap;
++    invalidate();
++    return true;
++  }
++  size_t capacity() const { return capacity_; }
++  void invalidate() { length_ = position_ = 0; }
++
++  template <typename Reader>
++  bool serveRow(uint8_t* output, size_t bytes, Reader&& read) {
++    if (!bytes || bytes > capacity_) return false;
++    if (length_ - position_ < bytes) {
++      const size_t tail = length_ - position_;
++      if (tail) memmove(buffer_.get(), buffer_.get() + position_, tail);
++      position_ = 0;
++      length_ = tail;
++      const size_t want = capacity_ - tail;
++      const int got = read(buffer_.get() + tail, want);
++      if (got > 0) length_ += static_cast<size_t>(got);
++      if (length_ < bytes) return false;
++    }
++    memcpy(output, buffer_.get() + position_, bytes);
++    position_ += bytes;
++    return true;
++  }
++
++ private:
++  HeapByteBuffer buffer_;
++  size_t capacity_ = 0;
++  size_t length_ = 0;
++  size_t position_ = 0;
++};
+diff --git a/test/bitmap_resample/BitmapResampleTest.cpp b/test/bitmap_resample/BitmapResampleTest.cpp
+index 4c6f09e..fa02644 100644
+--- a/test/bitmap_resample/BitmapResampleTest.cpp
++++ b/test/bitmap_resample/BitmapResampleTest.cpp
+@@ -412,3 +412,30 @@ TEST(BitmapResample, MonochromeExpansionPreservesPalettePixelsAndPadding) {
+     }
+   }
+ }
++
++TEST(BitmapRowWindow, PreservesUnalignedRowsAndInvalidatesAfterSeek) {
++  RowWindow window;
++  ASSERT_TRUE(window.allocate(17, false));
++  std::vector<uint8_t> bytes(70);
++  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = i;
++  size_t pos = 0;
++  int reads = 0;
++  auto read = [&](uint8_t* dst, size_t want) {
++    ++reads;
++    const size_t got = std::min(want, bytes.size() - pos);
++    memcpy(dst, bytes.data() + pos, got);
++    pos += got;
++    return static_cast<int>(got);
++  };
++  uint8_t row[7];
++  for (size_t i = 0; i < 10; ++i) {
++    ASSERT_TRUE(window.serveRow(row, sizeof(row), read));
++    EXPECT_TRUE(std::equal(row, row + sizeof(row), bytes.data() + i * sizeof(row)));
++  }
++  EXPECT_LT(reads, 10);
++  EXPECT_FALSE(window.serveRow(row, sizeof(row), read));
++  window.invalidate();
++  pos = 7;
++  ASSERT_TRUE(window.serveRow(row, sizeof(row), read));
++  EXPECT_TRUE(std::equal(row, row + sizeof(row), bytes.data() + 7));
++}

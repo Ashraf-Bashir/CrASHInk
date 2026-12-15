@@ -175,6 +175,119 @@ index 13ab102a9627c9eb2732cbd10b5446c2c3cc9a9c..bc20eeae9890ec83b3418fc0cac29e57
        tempCapacity = tempBuf ? group.uncompressedSize : 0;
      }
      if (!tempBuf) {
+diff --git a/lib/EpdFont/GlyphReadBatch.h b/lib/EpdFont/GlyphReadBatch.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5973b0da68be7efbba64900e7845798ca2b303c
+--- /dev/null
++++ b/lib/EpdFont/GlyphReadBatch.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++
++// Adapted from CrossPoint #4601: group nearby sorted font bitmap extents
++// without reading large unused gaps. The caller validates glyph file bounds.
++namespace glyphReadBatch {
++constexpr size_t Capacity = 16 * 1024;
++constexpr size_t MaxGap = 1024;
++
++struct Window {
++  uint64_t start = 0;
++  uint64_t end = 0;
++  bool contains(uint64_t offset, size_t bytes) const {
++    return offset >= start && offset <= end && bytes <= end - offset;
++  }
++  bool extend(uint64_t offset, size_t bytes) {
++    if (offset < start || offset > end + MaxGap || offset - start > Capacity ||
++        bytes > Capacity - (offset - start)) return false;
++    end = std::max(end, offset + bytes);
++    return true;
++  }
++};
++}  // namespace glyphReadBatch
+diff --git a/lib/EpdFont/SdCardFont.cpp b/lib/EpdFont/SdCardFont.cpp
+index da3569d67a7b5a3915128114d05bc29f576e4c04..5adf2445c6ff01fe1f7de72e645adf91f3e87890 100644
+--- a/lib/EpdFont/SdCardFont.cpp
++++ b/lib/EpdFont/SdCardFont.cpp
+@@ -14,6 +14,7 @@
+ #include <memory>
+ 
+ #include "EpdFontFamily.h"
++#include "GlyphReadBatch.h"
+ 
+ static_assert(sizeof(EpdGlyph) == 16, "EpdGlyph must be 16 bytes to match .cpfont file layout");
+ static_assert(sizeof(EpdUnicodeInterval) == 12, "EpdUnicodeInterval must be 12 bytes to match .cpfont file layout");
+@@ -1697,6 +1698,13 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
+ 
+     uint32_t miniBitmapOffset = incremental ? s.miniBitmapUsed : 0;
+     uint32_t lastBitmapEnd = UINT32_MAX;
++    // Optional bounded, transient PSRAM read-ahead. Keep the existing mini
++    // cache admission and rollback unchanged; without space, read as before.
++    const auto scratchHeap = byteHeapSnapshot(MemoryPool::Psram);
++    auto readBatch = readCount > 1 && scratchHeap.free >= glyphReadBatch::Capacity + 128 * 1024 &&
++                             scratchHeap.largest >= glyphReadBatch::Capacity
++                         ? makePsramByteBufferNoThrow(glyphReadBatch::Capacity) : HeapByteBuffer{};
++    glyphReadBatch::Window batch;
+     for (uint32_t i = 0; i < readCount; i++) {
+       uint32_t mapIdx = readOrder[i];
+       EpdGlyph& glyph = glyphs[mapIdx];
+@@ -1707,18 +1715,45 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
+       }
+ 
+       uint32_t fileOff = s.bitmapFileOffset + glyph.dataOffset;
+-      if (fileOff != lastBitmapEnd) {
+-        if (!file.seekSet(fileOff)) {
+-          LOG_ERR("SDCF", "Prewarm: failed to seek to bitmap (style %u)", styleIdx);
++      if (readBatch && glyph.dataLength <= glyphReadBatch::Capacity) {
++        if (!batch.contains(fileOff, glyph.dataLength)) {
++          batch = {fileOff, static_cast<uint64_t>(fileOff) + glyph.dataLength};
++          for (uint32_t j = i + 1; j < readCount; ++j) {
++            const auto& candidate = glyphs[readOrder[j]];
++            if (!candidate.dataLength) continue;
++            if (!batch.extend(static_cast<uint64_t>(s.bitmapFileOffset) + candidate.dataOffset,
++                              candidate.dataLength)) break;
++          }
++          if (fileOff != lastBitmapEnd) {
++            if (!file.seekSet(fileOff)) {
++              LOG_ERR("SDCF", "Prewarm: failed to seek bitmap batch (style %u)", styleIdx);
++              return failed();
++            }
++            ++seekCount;
++          }
++          const size_t bytes = batch.end - batch.start;
++          if (file.read(readBatch.get(), bytes) != static_cast<int>(bytes)) {
++            LOG_ERR("SDCF", "Prewarm: short bitmap batch (style %u)", styleIdx);
++            return failed();
++          }
++          lastBitmapEnd = static_cast<uint32_t>(batch.end);
++        }
++        memcpy(bitmap + miniBitmapOffset, readBatch.get() + (fileOff - batch.start), glyph.dataLength);
++      } else {
++        if (fileOff != lastBitmapEnd) {
++          if (!file.seekSet(fileOff)) {
++            LOG_ERR("SDCF", "Prewarm: failed to seek to bitmap (style %u)", styleIdx);
++            return failed();
++          }
++          seekCount++;
++        }
++        if (file.read(bitmap + miniBitmapOffset, glyph.dataLength) != static_cast<int>(glyph.dataLength)) {
++          LOG_ERR("SDCF", "Prewarm: short bitmap read (style %u)", styleIdx);
+           return failed();
+         }
+-        seekCount++;
+-      }
+-      if (file.read(bitmap + miniBitmapOffset, glyph.dataLength) != static_cast<int>(glyph.dataLength)) {
+-        LOG_ERR("SDCF", "Prewarm: short bitmap read (style %u)", styleIdx);
+-        return failed();
++        lastBitmapEnd = fileOff + glyph.dataLength;
++        batch = {};
+       }
+-      lastBitmapEnd = fileOff + glyph.dataLength;
+ 
+       glyph.dataOffset = miniBitmapOffset;
+       miniBitmapOffset += glyph.dataLength;
 diff --git a/lib/Epub/Epub.cpp b/lib/Epub/Epub.cpp
 index a9c2a537eeb33aaba1e24c45ae6bb9b23ddd5aa1..66403d791ccb828929a38b581b539325a5916050 100644
 --- a/lib/Epub/Epub.cpp
@@ -296,7 +409,7 @@ index 12a6bb00e8129620ee9a4fb1867ac687cfd86ec5..652c20ce7351c39f95152e4bddad2beb
    mix(spec.focusReadingEnabled);
    mix(spec.guideReadingEnabled);
 diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
-index d39ac9f..20f8764 100644
+index d39ac9fa213f08ada4867bfa215c8a85da6beeb0..20f87644b4f1229fdbfb456e4d0d4e62efd9d41f 100644
 --- a/lib/Epub/Epub/Section.cpp
 +++ b/lib/Epub/Epub/Section.cpp
 @@ -52,11 +52,13 @@ constexpr uint32_t SECTION_CACHE_MAGIC = 0x535843FF;  // bytes: 0xFF, "CXS"
@@ -397,7 +510,7 @@ index e5573105b73d9abb8138975a7f3bd69547b6922c..62fa72b479d2217f58073d4f7248419c
  
   private:
 diff --git a/lib/Epub/Epub/css/CssParser.cpp b/lib/Epub/Epub/css/CssParser.cpp
-index 94dfca2..f341703 100644
+index 94dfca26596b5ab648c09d16e77fcf359327b4e8..f3417031d1517491ac8aab985935ad6ff9a98b1c 100644
 --- a/lib/Epub/Epub/css/CssParser.cpp
 +++ b/lib/Epub/Epub/css/CssParser.cpp
 @@ -1111,6 +1111,89 @@ bool CssParser::processRuleBlockWithStyle(std::string_view selectorGroup, const
@@ -711,7 +824,7 @@ index 94dfca2..f341703 100644
        ESP.getMaxAllocHeap() >= sizeof(DiskRuleMemoEntry) * DISK_RULE_MEMO_COUNT) {
      // Allocate once per loaded fallback cache, not once per selector. A bounded
 diff --git a/lib/Epub/Epub/css/CssParser.h b/lib/Epub/Epub/css/CssParser.h
-index 4fb6b34..0344f02 100644
+index 4fb6b3443a7ffefc95f2364b0ca9b190d299f975..0344f02e9bc0b34af72e48c7153ce33e75bef260 100644
 --- a/lib/Epub/Epub/css/CssParser.h
 +++ b/lib/Epub/Epub/css/CssParser.h
 @@ -66,7 +66,7 @@ class CssParser {
@@ -756,7 +869,7 @@ index 4fb6b34..0344f02 100644
      std::string ancestorSelector;  // e.g. "div", ".chapter", "section.body"
      std::string subjectSelector;   // e.g. "p", ".indent", "p.indent"
 diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
-index 61a2fb0..743d9cd 100644
+index 61a2fb01e46d0457e34e248dd5286acb323ec7e4..743d9cddaa9bff5860211b8e7a0021d69d56d700 100644
 --- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
 +++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
 @@ -451,8 +451,10 @@ void ChapterHtmlSlimParser::applyDirectionToEntry(StyleStackEntry& entry, const
@@ -960,7 +1073,7 @@ index 0000000000000000000000000000000000000000..9567e4d127e481c9a7dbf3e0e59382aa
 +}
 +}  // namespace generatedTextInk
 diff --git a/lib/GfxRenderer/GfxRenderer.cpp b/lib/GfxRenderer/GfxRenderer.cpp
-index a13edf39426a5266bf77e2ad06ef23dae1ddc48e..2236be8e2703b41b720a77368ebc9c51db422ef9 100644
+index a13edf39426a5266bf77e2ad06ef23dae1ddc48e..ce6ea1b08dc951d60365cc38ec40ebb70d327126 100644
 --- a/lib/GfxRenderer/GfxRenderer.cpp
 +++ b/lib/GfxRenderer/GfxRenderer.cpp
 @@ -1,4 +1,6 @@
@@ -970,10 +1083,152 @@ index a13edf39426a5266bf77e2ad06ef23dae1ddc48e..2236be8e2703b41b720a77368ebc9c51
  #if CROSSINK_SCALABLE_FONTS
  #include <HalScalableFont.h>
  #endif
-@@ -877,6 +879,78 @@ static void renderCharSmallCaps(const GfxRenderer& renderer, GfxRenderer::Render
+@@ -20,6 +22,7 @@
+ 
+ #include "FontCacheManager.h"
+ #include "GlyphBitmap.h"
++#include "ScaledGlyph.h"
+ 
+ namespace {
+ 
+@@ -73,10 +76,6 @@ int scaleSmallCapsMetric(const int value) { return value * 3 / 4; }
+ 
+ int smallCapsScaledExtent(const int value) { return (value * 3 + 3) / 4; }
+ 
+-int scaled75SourceEnd(const int dst, const int srcLimit) {
+-  const int srcStart = dst * 4 / 3;
+-  return std::min(srcLimit, std::max(srcStart + 1, ((dst + 1) * 4 + 2) / 3));
+-}
+ 
+ void draw2BitFontPixel(const GfxRenderer& renderer, const GfxRenderer::RenderMode renderMode, const int x, const int y,
+                        uint8_t raw, const bool pixelState) {
+@@ -735,143 +734,125 @@ static void drawSyntheticGreekGlyphRotated90CW(const GfxRenderer& renderer, cons
+ 
+ // Shared glyph rendering logic for normal and rotated text.
+ // Coordinate mapping and cursor advance direction are selected at compile time via the template parameter.
+-// Render a glyph at 50% scale. Used for SUP/SUB.
+-//
+-// Each destination pixel represents a 2x2 source block. Drawing when that block
+-// contains ink preserves thin strokes that nearest-neighbor sampling can skip.
+-//
+-// The advance width is also halved in drawText() so layout reserves exactly the right
+-// horizontal space for the scaled glyph.
+-static void renderCharScaled(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
+-                             const EpdFontFamily& fontFamily, const uint32_t cp, int cursorX, int cursorY,
+-                             const bool pixelState, const EpdFontFamily::Style style) {
+-  if (renderer.grayPlanesAreAbsolute()) renderMode = GfxRenderer::BW;
++// Area-weighted glyph coverage, adapted from CrossPoint #4738. Keep the
++// existing advances/bearings and draw through the normal 2bpp rasterizer,
++// including paired AA masks. A packed row costs at most 64 stack bytes.
++static void renderReducedGlyph(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
++                               const EpdFontFamily& fontFamily, uint32_t cp, int cursorX, int cursorY,
++                               bool pixelState, EpdFontFamily::Style style, int scaleNum, int scaleDen) {
+   const auto glyphData = fontFamily.getGlyphData(cp, style);
+   const EpdGlyph* glyph = glyphData.glyph;
+   const EpdFontData* fontData = glyphData.fontData;
+   if (!glyph || !fontData) return;
+-
+-  const int srcW = glyph->width;
+-  const int srcH = glyph->height;
+-  const int dstW = (srcW + 1) / 2;  // ceil so odd-width glyphs aren't clipped
+-  const int dstH = (srcH + 1) / 2;
+-  // Scale the glyph bearing by the same factor so the scaled glyph sits at the correct
+-  // pixel offset from the (already-shifted) cursor position.
+-  const int baseX = cursorX + glyph->left / 2;
+-  const int baseY = cursorY - glyph->top / 2;
+-
++  const int srcW = glyph->width, srcH = glyph->height;
++  if (!srcW || !srcH) return;
++  const int dstW = scaledGlyph::scaledExtent(srcW, scaleNum, scaleDen);
++  const int dstH = scaledGlyph::scaledExtent(srcH, scaleNum, scaleDen);
++  const int baseX = cursorX + glyph->left * scaleNum / scaleDen;
++  const int baseY = cursorY - glyph->top * scaleNum / scaleDen;
+   if (!renderer.glyphIntersectsStrip(baseX, baseY, baseX + dstW - 1, baseY + dstH - 1)) return;
+-  const uint8_t* bitmap = renderer.getGlyphBitmap(fontData, glyph);
++  const auto* bitmap = renderer.getGlyphBitmap(fontData, glyph);
+   if (!bitmap) return;
+-
+-  if (fontData->is2Bit) {
+-    // 2-bit packed format: 4 pixels per byte, MSB first, 2 bits per pixel.
+-    // raw value: 0=white, 1=light-gray, 2=dark-gray, 3=black.
+-    for (int dstY = 0; dstY < dstH; dstY++) {
+-      const int srcY = dstY * 2;
+-      for (int dstX = 0; dstX < dstW; dstX++) {
+-        const int srcX = dstX * 2;
+-        uint8_t coverage = 0;
+-        uint8_t maxRaw = 0;
+-        for (int sampleY = 0; sampleY < 2 && srcY + sampleY < srcH; sampleY++) {
+-          for (int sampleX = 0; sampleX < 2 && srcX + sampleX < srcW; sampleX++) {
+-            const int pos = (srcY + sampleY) * srcW + srcX + sampleX;
+-            const uint8_t byte = bitmap[pos >> 2];
+-            const uint8_t raw = (byte >> ((3 - (pos & 3)) * 2)) & 0x3;
+-            coverage += raw;
+-            if (raw > maxRaw) maxRaw = raw;
+-          }
+-        }
+-        if (maxRaw >= 2 || coverage >= 2) {
+-          renderer.drawPixel(baseX + dstX, baseY + dstY, pixelState);
+-        }
+-      }
+-    }
+-  } else {
+-    // 1-bit packed format: 8 pixels per byte, MSB first.
+-    for (int dstY = 0; dstY < dstH; dstY++) {
+-      const int srcY = dstY * 2;
+-      for (int dstX = 0; dstX < dstW; dstX++) {
+-        const int srcX = dstX * 2;
+-        bool hasInk = false;
+-        for (int sampleY = 0; sampleY < 2 && srcY + sampleY < srcH; sampleY++) {
+-          for (int sampleX = 0; sampleX < 2 && srcX + sampleX < srcW; sampleX++) {
+-            const int pos = (srcY + sampleY) * srcW + srcX + sampleX;
+-            const uint8_t byte = bitmap[pos >> 3];
+-            const uint8_t bit = 7 - (pos & 7);
+-            if ((byte >> bit) & 1) {
+-              hasInk = true;
+-            }
+-          }
+-        }
+-        if (hasInk) {
+-          renderer.drawPixel(baseX + dstX, baseY + dstY, pixelState);
+-        }
+-      }
++  const auto sample = [&](int x, int y) -> uint8_t {
++    const int pos = y * srcW + x;
++    if (fontData->is2Bit) return (bitmap[pos >> 2] >> (6 - (pos & 3) * 2)) & 3;
++    return (bitmap[pos >> 3] & (0x80 >> (pos & 7))) ? 3 : 0;
++  };
++  uint8_t row[64];
++  for (int y = 0; y < dstH; ++y) {
++    memset(row, 0, (dstW + 3) / 4);
++    const auto rows = scaledGlyph::srcSpan(y, srcH, scaleNum, scaleDen);
++    bool anyInk = false;
++    for (int x = 0; x < dstW; ++x) {
++      const int level = scaledGlyph::downscaledLevel(sample, srcW, rows, x, y, scaleNum, scaleDen);
++      if (!level) continue;
++      row[x >> 2] |= static_cast<uint8_t>(level << (6 - (x & 3) * 2));
++      anyInk = true;
+     }
++    if (anyInk) renderer.drawGlyphBitmap(row, dstW, 1, {baseX, baseY + y, 1, 0, 0, 1}, true, renderMode, pixelState);
    }
  }
  
++static void renderCharScaled(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
++                             const EpdFontFamily& fontFamily, const uint32_t cp, int cursorX, int cursorY,
++                             const bool pixelState, const EpdFontFamily::Style style) {
++  if (renderer.grayPlanesAreAbsolute()) renderMode = GfxRenderer::BW;
++  renderReducedGlyph(renderer, renderMode, fontFamily, cp, cursorX, cursorY, pixelState, style, 1, 2);
++}
++
+ static void renderCharSmallCaps(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
+                                 const EpdFontFamily& fontFamily, const uint32_t cp, int cursorX, int cursorY,
+                                 const bool pixelState, const EpdFontFamily::Style style) {
+-  const auto glyphData = fontFamily.getGlyphData(cp, style);
+-  const EpdGlyph* glyph = glyphData.glyph;
+-  const EpdFontData* fontData = glyphData.fontData;
+-  if (!glyph || !fontData) return;
++  renderReducedGlyph(renderer, renderMode, fontFamily, cp, cursorX, cursorY, pixelState, style, 3, 4);
++}
++
 +// Draws a glyph lighter or bolder than it was built. Works on an "effective level"
 +// per pixel (0 black, 1 dark grey, 2 light grey, 3 white - the same scale the
 +// unweighted path derives from the bitmap) and then emits it exactly like the
@@ -991,16 +1246,43 @@ index a13edf39426a5266bf77e2ad06ef23dae1ddc48e..2236be8e2703b41b720a77368ebc9c51
 +  const int height = glyph->height;
 +  const uint8_t* bitmap = renderer.getGlyphBitmap(fontData, glyph);
 +  if (bitmap == nullptr || width <= 0 || height <= 0) return;
-+
+ 
+-  const int srcW = glyph->width;
+-  const int srcH = glyph->height;
+-  const int dstW = smallCapsScaledExtent(srcW);
+-  const int dstH = smallCapsScaledExtent(srcH);
+-  const int baseX = cursorX + scaleSmallCapsMetric(glyph->left);
+-  const int baseY = cursorY - scaleSmallCapsMetric(glyph->top);
 +  const int baseX = cursorX + glyph->left;
 +  const int baseY = cursorY - glyph->top;
 +  const int extraRight = weight >= 1 ? 1 : 0;
 +  const int extraDown = weight >= 2 ? 1 : 0;
-+
+ 
+-  if (!renderer.glyphIntersectsStrip(baseX, baseY, baseX + dstW - 1, baseY + dstH - 1)) return;
+-  const uint8_t* bitmap = renderer.getGlyphBitmap(fontData, glyph);
+-  if (!bitmap) return;
 +  if (!renderer.glyphIntersectsStrip(baseX, baseY, baseX + width - 1 + extraRight, baseY + height - 1 + extraDown)) {
 +    return;
 +  }
-+
+ 
+-  if (fontData->is2Bit) {
+-    for (int dstY = 0; dstY < dstH; dstY++) {
+-      const int srcY = dstY * 4 / 3;
+-      const int srcYEnd = scaled75SourceEnd(dstY, srcH);
+-      for (int dstX = 0; dstX < dstW; dstX++) {
+-        const int srcX = dstX * 4 / 3;
+-        const int srcXEnd = scaled75SourceEnd(dstX, srcW);
+-        uint8_t maxRaw = 0;
+-        for (int sampleY = srcY; sampleY < srcYEnd; sampleY++) {
+-          for (int sampleX = srcX; sampleX < srcXEnd; sampleX++) {
+-            const int pos = sampleY * srcW + sampleX;
+-            const uint8_t byte = bitmap[pos >> 2];
+-            const uint8_t raw = (byte >> ((3 - (pos & 3)) * 2)) & 0x3;
+-            if (raw > maxRaw) maxRaw = raw;
+-          }
+-        }
+-        draw2BitFontPixel(renderer, renderMode, baseX + dstX, baseY + dstY, maxRaw, pixelState);
+-      }
 +  // Source level at glyph coordinates; outside the glyph is white.
 +  const auto levelAt = [&](const int gx, const int gy) -> int {
 +    if (gx < 0 || gy < 0 || gx >= width || gy >= height) return 3;
@@ -1009,7 +1291,28 @@ index a13edf39426a5266bf77e2ad06ef23dae1ddc48e..2236be8e2703b41b720a77368ebc9c51
 +      const uint8_t byte = bitmap[position >> 2];
 +      const uint8_t bitIndex = (3 - (position & 3)) * 2;
 +      return 3 - ((byte >> bitIndex) & 0x3);
-+    }
+     }
+-  } else {
+-    for (int dstY = 0; dstY < dstH; dstY++) {
+-      const int srcY = dstY * 4 / 3;
+-      const int srcYEnd = scaled75SourceEnd(dstY, srcH);
+-      for (int dstX = 0; dstX < dstW; dstX++) {
+-        const int srcX = dstX * 4 / 3;
+-        const int srcXEnd = scaled75SourceEnd(dstX, srcW);
+-        bool hasInk = false;
+-        for (int sampleY = srcY; sampleY < srcYEnd && !hasInk; sampleY++) {
+-          for (int sampleX = srcX; sampleX < srcXEnd; sampleX++) {
+-            const int pos = sampleY * srcW + sampleX;
+-            const uint8_t byte = bitmap[pos >> 3];
+-            const uint8_t bit = 7 - (pos & 7);
+-            if ((byte >> bit) & 1) {
+-              hasInk = true;
+-              break;
+-            }
+-          }
+-        }
+-        if (hasInk) {
+-          renderer.drawPixel(baseX + dstX, baseY + dstY, pixelState);
 +    return ((bitmap[position >> 3] >> (7 - (position & 7))) & 1) ? 0 : 3;
 +  };
 +
@@ -1021,7 +1324,7 @@ index a13edf39426a5266bf77e2ad06ef23dae1ddc48e..2236be8e2703b41b720a77368ebc9c51
 +        if (weight >= 2) {
 +          level = std::min(level, levelAt(gx, gy - 1));
 +          level = std::min(level, levelAt(gx - 1, gy - 1));
-+        }
+         }
 +      } else if (is2Bit) {
 +        level = std::min(3, level + (-weight));
 +      } else if (level == 0) {
@@ -1041,15 +1344,10 @@ index a13edf39426a5266bf77e2ad06ef23dae1ddc48e..2236be8e2703b41b720a77368ebc9c51
 +        renderer.drawPixel(screenX, screenY, false);
 +      } else if (renderMode == GfxRenderer::GRAYSCALE_LSB && level == 1) {
 +        renderer.drawPixel(screenX, screenY, false);
-+      }
-+    }
-+  }
-+}
-+
- template <TextRotation rotation = TextRotation::None>
- static void renderCharImpl(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
-                            const EpdFontFamily& fontFamily, const uint32_t cp, int cursorX, int cursorY,
-@@ -894,6 +968,12 @@ static void renderCharImpl(const GfxRenderer& renderer, GfxRenderer::RenderMode
+       }
+     }
+   }
+@@ -894,6 +875,12 @@ static void renderCharImpl(const GfxRenderer& renderer, GfxRenderer::RenderMode
    const uint8_t height = glyph->height;
    const int left = glyph->left;
    const int top = glyph->top;
@@ -1062,7 +1360,7 @@ index a13edf39426a5266bf77e2ad06ef23dae1ddc48e..2236be8e2703b41b720a77368ebc9c51
  
    // Tiled-grayscale band culling: if this glyph's physical y-extent is entirely
    // outside the active strip, skip it before the expensive bitmap decode. This
-@@ -989,6 +1069,17 @@ void GfxRenderer::drawGlyphBitmap(const uint8_t* bitmap, const int width, const
+@@ -989,6 +976,17 @@ void GfxRenderer::drawGlyphBitmap(const uint8_t* bitmap, const int width, const
    const glyphBitmap::Plane plane = mode == BW              ? glyphBitmap::Plane::BW
                                     : mode == GRAYSCALE_MSB ? glyphBitmap::Plane::GrayMSB
                                                             : glyphBitmap::Plane::GrayLSB;
@@ -1147,6 +1445,82 @@ index 360fc6c213ef26408ca2d4c0f806b9cfe58f0956..402af2e195f88d47ff0a798a296a00bc
    // Grayscale preconditioning settle pass (no-op on X4). The rect overload
    // takes the gray region in LOGICAL screen coordinates and rotates it to the
    // panel; the no-arg overload settles the full frame. Call after the BW base
+diff --git a/lib/GfxRenderer/ScaledGlyph.h b/lib/GfxRenderer/ScaledGlyph.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..877cbee4fb46c467769b6a94ba1be3e72f912bd0
+--- /dev/null
++++ b/lib/GfxRenderer/ScaledGlyph.h
+@@ -0,0 +1,70 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++// Scaled-glyph rules shared by text drawing and measurement. No dependency on
++// GfxRenderer, so the host tests exercise them directly.
++namespace scaledGlyph {
++
++// SUP/SUB glyphs draw at half size.
++constexpr int SUP_SUB_SCALE_NUM = 1;
++constexpr int SUP_SUB_SCALE_DEN = 2;
++
++// Synthesized small caps draw the full-size capitals at this scale.
++constexpr int SMALL_CAPS_SCALE_NUM = 3;
++constexpr int SMALL_CAPS_SCALE_DEN = 4;
++
++// Destination size of n source pixels scaled by scaleNum/scaleDen, rounded up so edge
++// rows and columns aren't clipped.
++constexpr int scaledExtent(const int n, const int scaleNum, const int scaleDen) {
++  return (n * scaleNum + scaleDen - 1) / scaleDen;
++}
++
++// 12.4 fixed-point advance of one glyph: halved for SUP/SUB, scaled for a small cap
++// synthesized from the full-size capital. A small cap from the smaller companion font
++// already has its own size, so its advance is kept.
++constexpr int32_t advanceFP(const int32_t advance, const bool supSub, const bool smallCap,
++                            const bool fromCompanionFont) {
++  if (supSub) return (advance * SUP_SUB_SCALE_NUM + SUP_SUB_SCALE_DEN / 2) / SUP_SUB_SCALE_DEN;
++  if (smallCap && !fromCompanionFont) {
++    return (advance * SMALL_CAPS_SCALE_NUM + SMALL_CAPS_SCALE_DEN / 2) / SMALL_CAPS_SCALE_DEN;
++  }
++  return advance;
++}
++
++// Source pixels [begin, end) that destination pixel dst covers along one axis of length
++// srcLen, scaled by scaleNum/scaleDen <= 1.
++struct SrcSpan {
++  int begin;
++  int end;
++};
++
++constexpr SrcSpan srcSpan(const int dst, const int srcLen, const int scaleNum, const int scaleDen) {
++  const int begin = dst * scaleDen / scaleNum;
++  const int end = std::min(srcLen, std::max(begin + 1, ((dst + 1) * scaleDen + scaleNum - 1) / scaleNum));
++  return {begin, end};
++}
++
++// 2bpp level (0 white .. 3 black) of destination pixel (dstX, dstY) of a srcW-wide glyph
++// scaled by scaleNum/scaleDen <= 1. rows is srcSpan(dstY, srcH, ...), computed once per
++// destination row. Each source pixel counts by the part of it the destination pixel
++// covers, so strokes keep their weight; the mean is rounded. sample(x, y) returns the
++// source level 0..3.
++template <typename Sample>
++inline int downscaledLevel(const Sample& sample, const int srcW, const SrcSpan rows, const int dstX, const int dstY,
++                           const int scaleNum, const int scaleDen) {
++  const SrcSpan cols = srcSpan(dstX, srcW, scaleNum, scaleDen);
++  int coverage = 0;
++  for (int y = rows.begin; y < rows.end; y++) {
++    const int wy = std::min((y + 1) * scaleNum, (dstY + 1) * scaleDen) - std::max(y * scaleNum, dstY * scaleDen);
++    for (int x = cols.begin; x < cols.end; x++) {
++      const int wx = std::min((x + 1) * scaleNum, (dstX + 1) * scaleDen) - std::max(x * scaleNum, dstX * scaleDen);
++      coverage += sample(x, y) * wx * wy;
++    }
++  }
++  const int area = scaleDen * scaleDen;  // full weight of one destination pixel
++  return (2 * coverage + area) / (2 * area);
++}
++
++}  // namespace scaledGlyph
 diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
 index 2300ada569517640da5123414b5b5addb3c13b01..2eaa322ee827e5b51edae79edbb0ec5ad184f18b 100644
 --- a/lib/I18n/translations/english.yaml
@@ -2273,7 +2647,7 @@ index aaa7ed84ddc74a9b2ac8fac547cba4c450465c40..884d80df92ae82e7f960c7d9a8f29088
    auto src = makeUniqueNoThrow<ChunkSource>();
 diff --git a/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp b/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp
 new file mode 100644
-index 0000000..7de1c6b
+index 0000000000000000000000000000000000000000..7de1c6b341ea1a826de37a276def10e3b1c49a90
 --- /dev/null
 +++ b/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp
 @@ -0,0 +1,170 @@
@@ -3251,8 +3625,40 @@ index 0000000000000000000000000000000000000000..b95061420dacff91e1c24a33fc558073
 +a=s.index('  // Network teardown may release',s.index('void DictionaryDefinitionActivity::loop()'))
 +b=s.index('  // Own the complete',a)
 +Path(sys.argv[2]).with_name('DictionaryFontRetry.inc').write_text(s[a:b])
+diff --git a/test/glyph_bitmap/GlyphBitmapTest.cpp b/test/glyph_bitmap/GlyphBitmapTest.cpp
+index acbb5d065d7c0e480b1238dda08ca490250e9d00..d1536a16c333afe4e7098d3f9761b62e43644cbc 100644
+--- a/test/glyph_bitmap/GlyphBitmapTest.cpp
++++ b/test/glyph_bitmap/GlyphBitmapTest.cpp
+@@ -1,3 +1,4 @@
++#include "lib/GfxRenderer/ScaledGlyph.h"
+ #include <gtest/gtest.h>
+ 
+ #include <array>
+@@ -6,6 +7,22 @@
+ 
+ #include "lib/GfxRenderer/GlyphBitmap.h"
+ 
++TEST(ScaledGlyphCoverage, HalfScalePreservesMeanInsteadOfExpandingStroke) {
++  const auto sample = [](int x, int y) { return x == 0 && y == 0 ? 3 : 0; };
++  const auto rows = scaledGlyph::srcSpan(0, 2, 1, 2);
++  EXPECT_EQ(scaledGlyph::downscaledLevel(sample, 2, rows, 0, 0, 1, 2), 1);
++  const auto solid = [](int, int) { return 3; };
++  EXPECT_EQ(scaledGlyph::downscaledLevel(solid, 2, rows, 0, 0, 1, 2), 3);
++}
++
++TEST(ScaledGlyphCoverage, ThreeQuarterScaleWeightsFractionalEdge) {
++  const auto sample = [](int x, int) { return x == 0 ? 3 : 0; };
++  const auto rows = scaledGlyph::srcSpan(0, 4, 3, 4);
++  EXPECT_EQ(scaledGlyph::downscaledLevel(sample, 4, rows, 0, 0, 3, 4), 2);
++  EXPECT_EQ(scaledGlyph::downscaledLevel(sample, 4, rows, 1, 0, 3, 4), 0);
++  EXPECT_EQ(scaledGlyph::scaledExtent(5, 3, 4), 4);
++}
++
+ namespace {
+ constexpr int PANEL_WIDTH = 40;
+ constexpr int PANEL_HEIGHT = 32;
 diff --git a/test/memory_policy/CssArenaBackingTest.cpp b/test/memory_policy/CssArenaBackingTest.cpp
-index b2b6ecb..66f7b86 100644
+index b2b6ecbfdf37ea754928eacdaf8e7a965d059b7b..66f7b86ef7db961b9325d182471e593fc8fafe25 100644
 --- a/test/memory_policy/CssArenaBackingTest.cpp
 +++ b/test/memory_policy/CssArenaBackingTest.cpp
 @@ -568,3 +568,58 @@ TEST_F(CssArenaBackingTest, TerminalFlagWithoutPartialIsMalformed) {
@@ -3386,3 +3792,30 @@ index 0000000000000000000000000000000000000000..ea24ba11f65d3d7dbb555ae1f47c323d
 +  }
 + }
 +}
+diff --git a/test/sd_card_font_intervals/SdCardFontIntervalsTest.cpp b/test/sd_card_font_intervals/SdCardFontIntervalsTest.cpp
+index 71d6c2ed7d2682b8dd8208c6934d8939091d2ab1..57dd1bd8d9cb8bc807829d48e08c79b0646841fb 100644
+--- a/test/sd_card_font_intervals/SdCardFontIntervalsTest.cpp
++++ b/test/sd_card_font_intervals/SdCardFontIntervalsTest.cpp
+@@ -14,6 +14,7 @@
+ #include <vector>
+ 
+ #include "EpdFont.h"
++#include "GlyphReadBatch.h"
+ #include "SdCardFontManager.h"
+ #include "SdCardFontRegistry.h"
+ #include "util/WordSelectNavigator.h"
+@@ -1098,6 +1099,14 @@ void upstreamFontTests(const std::string& path) {
+ }
+ 
+ int main() {
++  // Bounding-window regression: exact-fit, sparse glyph offsets, and reuse.
++  glyphReadBatch::Window batch{10000, 10020};
++  assert(batch.extend(11020, 200) && batch.contains(11020, 200));
++  assert(!batch.extend(13000, 64));
++  assert(!batch.extend(batch.end, glyphReadBatch::Capacity));
++  assert(!batch.contains(9999, 1));
++  assert(!batch.contains(batch.end, 1));
++
+   auto dir = std::filesystem::temp_directory_path() / "crossink-font-interval-tests";
+   std::filesystem::create_directories(dir);
+   const auto path = (dir / "test.cpfont").string();
