@@ -17,6 +17,12 @@
 
 ### Changed
 
+- X4 Pro reuses full-page PSRAM text AA masks on cleanup refreshes as well as ordinary page turns; eligible two-tone text pages rasterize both masks together. Unsupported draw operations and low-memory conditions retain the existing rendering path.
+- Superscripts, subscripts and synthesized small caps use area-weighted antialiasing while keeping their existing layout metrics.
+- Batch adjacent SD font bitmap reads in a bounded PSRAM window and read ahead sequential BMP rows, preserving the original per-glyph and per-row paths when memory is unavailable.
+
+- Manual Readest sync reviews group clippings by pull, push, and deletion, plus an independent reading-position checkbox. The deletion row displays counts for each destination; per-clipping reconciliation and stale-plan validation still run internally.
+
 - Preserve the existing feature-domain patches in `patches-1.6.1`, with checksum verification and pinned upstream/SDK revisions. Builds no longer follow newer tags automatically. A separate `patches-2.0.0` port is in progress and is not enabled as a build target yet.
 
 - Workflowy compact calendar rows hide tags between the time and task title.
