@@ -1,33 +1,31 @@
 # CrASHInk Updater for Android
 
-Use a local Wi-Fi connection to install signed firmware on the Xteink X4 Pro. The reader only listens while **Receive updates** is open.
+Use a local Wi-Fi connection to install firmware on the Xteink X4 Pro. The reader only listens while **Receive updates** is open.
 
 ## First-time setup
 
-1. Install the regular X4 Pro firmware `.bin` using **SD Card Firmware Update**. This installs the receiver and the public key it uses to verify future updates.
-2. Install the CrASHInk Updater APK. The app automatically asks for file access if it is missing, so it can read firmware downloaded by the browser. Grant it once; later launches skip this step.
-3. Save a signed `crASHInk-*-wifi-x4pro.bin` in Android Downloads.
+1. Install the regular X4 Pro firmware `.bin` using **SD Card Firmware Update**. This installs the receiver and its trusted public key.
+2. Install the CrASHInk Updater APK. Grant Downloads access if you want automatic firmware selection.
+3. Save a signed `crASHInk-*-wifi-x4pro.bin` in Android Downloads, or configure optional local signing below.
+
+## Optional: sign on Android
+
+Tap **Import signing key** once and select your original unencrypted RSA PEM (PKCS#8 or PKCS#1) through Android’s document picker, directly from USB-backed storage or a private local location. Do not put the key in shared Downloads or bundle it in the APK. The updater verifies it matches the reader, then stores an encrypted copy protected by Android Keystore and excluded from backups. Keep a separate secure backup. **Remove signing key** disables local signing. If GitHub Actions has the only copy, continue using Actions for signed firmware.
 
 ## Update
 
-1. On the reader, open **Settings → System → Receive updates**. The reader connects to saved Wi-Fi and displays its IP. With no saved network, select Wi-Fi the first time.
-2. On Android, tap the IP field to see saved addresses, or type an address manually. Suggestions filter as you type, including partial IP matches. Tap the single **Update** button. The app remembers successful addresses and selects the most recently downloaded signed Wi-Fi build. The dark interface shows transfer progress and an estimate. If file access was revoked, Update requests it again and continues after it is granted.
-3. Once the reader verifies the signature, digest and firmware image, it turns Wi-Fi off and installs. The reader shows flash progress and restarts on success. The phone's receipt acknowledges transfer and validation.
+1. On the reader, open **Settings → System → Receive updates** and note its IP address.
+2. Enter or select that address on Android. **Update** uses the newest eligible X4 Pro build in Downloads, or choose a specific file with **Choose firmware file**. Signed builds are sent as-is. The app validates compatible raw firmware and signs it locally if your key is set up. An automatically selected raw file requires confirmation of its filename and digest before signing. Only sign firmware from a source you trust: integrity checks do not prove who published it.
+3. The reader verifies the firmware and its signature before installing and restarting. The receive session expires after five minutes.
 
-The receiving session expires after five minutes. The raw SD image and signed Wi-Fi image are two versions of the same firmware. Use the raw image for SD installation and the signed image for Android.
-
-## Build the APK and sign firmware
+## Build and sign
 
 With Android SDK Platform 35, JDK 17 and Gradle 8.11.1, run `gradle :app:assembleDebug :app:lintDebug`. The APK is in `app/build/outputs/apk/debug/`.
 
-Create a signed Wi-Fi image using the private key matching the receiver's public key.
+For desktop signing, use the matching private key:
 
 ```sh
 python3 sign-firmware.py firmware.bin crASHInk-example-wifi-x4pro.bin --key /path/to/firmware.pem
 ```
 
-Keep the private key outside version control. It is not used on the phone or reader.
-
-## GitHub Actions
-
-Run **Build crASHink X4 Pro** on `main` to get both a regular SD `.bin` and a signed Wi-Fi `.bin`. Signing runs in a separate job and uses the repository Actions secret `CRASHINK_WIFI_SIGNING_KEY`. Its public key must match the one in the firmware patch. Builds dispatched from other branches produce the regular firmware only.
+In GitHub Actions, run **Build crASHink X4 Pro** on `main` for both regular SD and signed Wi-Fi builds. The signing job uses the `CRASHINK_WIFI_SIGNING_KEY` repository secret. A build from another branch produces the regular image only.
