@@ -1,0 +1,483 @@
+diff --git a/lib/GfxRenderer/GfxRenderer.cpp b/lib/GfxRenderer/GfxRenderer.cpp
+index 3245b16f03632ff52ee3992d88cf376af9b152c5..127daf5925fdbc469bb2f25502c370f020c6c067 100644
+--- a/lib/GfxRenderer/GfxRenderer.cpp
++++ b/lib/GfxRenderer/GfxRenderer.cpp
+@@ -83,6 +83,7 @@ int scaled75SourceEnd(const int dst, const int srcLimit) {
+ 
+ void draw2BitFontPixel(const GfxRenderer& renderer, const GfxRenderer::RenderMode renderMode, const int x, const int y,
+                        uint8_t raw, const bool pixelState) {
++  renderer.invalidateGrayPair();
+   if (renderMode != GfxRenderer::BW) raw = textDarkness::coverage(raw, renderer.getTextDarkness());
+   const uint8_t bmpVal = 3 - raw;
+   if (renderer.grayPlanesAreAbsolute() && renderMode != GfxRenderer::BW) {
+@@ -897,6 +898,7 @@ static void renderCharSmallCaps(const GfxRenderer& renderer, GfxRenderer::Render
+ static void renderCharWeighted(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
+                                const EpdFontData* fontData, const EpdGlyph* glyph, const int cursorX,
+                                const int cursorY, const bool pixelState, const int weight) {
++  renderer.invalidateGrayPair();
+   const bool is2Bit = fontData->is2Bit;
+   const int width = glyph->width;
+   const int height = glyph->height;
+@@ -1089,12 +1091,17 @@ void GfxRenderer::drawGlyphBitmap(const uint8_t* bitmap, const int width, const
+       }
+     return;
+   }
+-  glyphBitmap::draw(bitmap, width, height, twoBit, plane, state, target, clip, absoluteGrayPlanes, textDarkness_);
++  if (grayPairMsb_ && grayPairValid_ && mode == GRAYSCALE_LSB && !absoluteGrayPlanes) {
++    glyphBitmap::draw<true>(bitmap, width, height, twoBit, plane, state, target, clip, false, textDarkness_, grayPairMsb_);
++  } else {
++    glyphBitmap::draw(bitmap, width, height, twoBit, plane, state, target, clip, absoluteGrayPlanes, textDarkness_);
++  }
+ }
+ 
+ // IMPORTANT: This function is in critical rendering path and is called for every pixel. Please keep it as simple and
+ // efficient as possible.
+ bool GfxRenderer::isPixelBlack(const int x, const int y) const {
++  invalidateGrayPair();
+   int phyX = 0;
+   int phyY = 0;
+   screenToPanel(x, y, phyX, phyY);
+@@ -1120,6 +1127,7 @@ bool GfxRenderer::isPixelBlack(const int x, const int y) const {
+ // Check a logical rectangle in framebuffer bytes, including only the requested
+ // bits in the first and last bytes. Off-screen pixels and absent strip rows are white.
+ bool GfxRenderer::hasBlackPixels(int x, int y, int width, int height) const {
++  invalidateGrayPair();
+   if (width <= 0 || height <= 0) return false;
+   int x0, y0, x1, y1;
+   rotateCoordinates(orientation, x, y, &x0, &y0, panelWidth, panelHeight);
+@@ -1186,8 +1194,10 @@ void GfxRenderer::drawPixel(const int x, const int y, const bool state) const {
+ 
+   if (state) {
+     target[byteIndex] &= ~(1 << bitPosition);  // Clear bit
++    if (grayPairMsb_) grayPairMsb_[byteIndex] &= ~(1 << bitPosition);
+   } else {
+     target[byteIndex] |= 1 << bitPosition;  // Set bit
++    if (grayPairMsb_) grayPairMsb_[byteIndex] |= 1 << bitPosition;
+   }
+ }
+ 
+@@ -1898,6 +1908,7 @@ void GfxRenderer::shadeRect(int x, int y, int width, int height, Color shade) co
+ 
+ template <Color C, bool PreserveInk, int Coverage>
+ void GfxRenderer::fillRectImpl(const int x, const int y, const int width, const int height) const {
++  invalidateGrayPair();
+   if constexpr (C == Color::Clear) return;
+   if (width <= 0 || height <= 0) return;
+   if (fontCacheManager_ && fontCacheManager_->isScanning()) return;
+@@ -2333,6 +2344,7 @@ void GfxRenderer::drawLegacyIcon(const uint8_t bitmap[], const int x, const int
+ 
+ bool GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, const int maxWidth, const int maxHeight,
+                              const float cropX, const float cropY, const bool monochromeMask) const {
++  invalidateGrayPair();
+   if (fontCacheManager_ && fontCacheManager_->isScanning()) return false;
+   // For 1-bit bitmaps, use optimized 1-bit rendering path (no crop support for 1-bit)
+   if (bitmap.is1Bit() && cropX == 0.0f && cropY == 0.0f) {
+@@ -2511,6 +2523,7 @@ void GfxRenderer::preserveImagePolarity(const int x, const int y, const int widt
+ 
+ void GfxRenderer::drawPerspectiveBitmap(const Bitmap& bitmap, const int x, const int y, const int w, const int hL,
+                                         const int hR) const {
++  invalidateGrayPair();
+   if (fontCacheManager_ && fontCacheManager_->isScanning()) return;
+   if (w <= 0 || hL <= 0 || hR <= 0) return;
+ 
+@@ -2639,7 +2652,9 @@ void GfxRenderer::fillPolygon(const int* xPoints, const int* yPoints, int numPoi
+ void GfxRenderer::clearScreen(const uint8_t color) const {
+   if (_stripActive) {
+     // Clear only the active band's scratch, not the shared framebuffer.
+-    memset(_stripBuf, color, static_cast<size_t>(panelWidthBytes) * _stripRows);
++    const size_t bytes = static_cast<size_t>(panelWidthBytes) * _stripRows;
++    memset(_stripBuf, color, bytes);
++    if (grayPairMsb_) memset(grayPairMsb_, color, bytes);
+     return;
+   }
+   display.clearScreen(color);
+@@ -2656,7 +2671,22 @@ void GfxRenderer::beginStripTarget(uint8_t* scratch, int stripY0, int stripRows)
+   _stripActive = true;
+ }
+ 
++void GfxRenderer::beginGrayPairTarget(uint8_t* lsb, uint8_t* msb) const {
++  assert(msb && !grayPairMsb_ && renderMode == GRAYSCALE_LSB);
++  beginStripTarget(lsb, 0, panelHeight);
++  grayPairMsb_ = msb;
++  grayPairValid_ = !absoluteGrayPlanes;
++}
++
++bool GfxRenderer::endGrayPairTarget() const {
++  const bool ok = grayPairValid_;
++  endStripTarget();
++  return ok;
++}
++
+ void GfxRenderer::endStripTarget() const {
++  grayPairMsb_ = nullptr;
++  grayPairValid_ = false;
+   _stripActive = false;
+   _stripBuf = nullptr;
+   _stripY0 = 0;
+@@ -2729,6 +2759,7 @@ void GfxRenderer::invertScreen() const {
+ 
+ void GfxRenderer::invertRect(const int x, const int y, const int width, const int height,
+                              const uint8_t* source) const {
++  invalidateGrayPair();
+   if (frameBuffer == nullptr || width <= 0 || height <= 0) return;
+ 
+   const int lx0 = std::max(0, x);
+@@ -3657,6 +3688,15 @@ bool GfxRenderer::combinesGrayscaleBase() const {
+ #endif
+ }
+ 
++bool GfxRenderer::supportsSingleToneTextOverlay() const {
++#ifdef SIMULATOR
++  return false;
++#else
++  const auto caps = display.grayscaleCapabilities(HalDisplay::GrayscaleMode::Overlay);
++  return caps.supported() && caps.base == HalDisplay::GrayscaleBase::Combined && caps.singleToneTextOverlay;
++#endif
++}
++
+ bool GfxRenderer::displayWindow(int x, int y, int width, int height) const {
+   if (fadingFix) return false;
+   int x0, y0, x1, y1;
+@@ -3769,6 +3809,7 @@ void GfxRenderer::markGrayProtectionRect(uint8_t* mask, int x, int y, int width,
+ 
+ void GfxRenderer::protectGrayscaleHighlights(const uint8_t* mask) const {
+   if (!mask || renderMode == BW) return;
++  invalidateGrayPair();
+   auto* target = getWriteTarget();
+   const int origin = getWriteOriginY();
+   if (!target || origin < 0) return;
+diff --git a/lib/GfxRenderer/GfxRenderer.h b/lib/GfxRenderer/GfxRenderer.h
+index 4398a93bf4771ab34f32caccc1352d51ead27169..a0176d71b6772998896b51a8f9a4dcb6ab765a1b 100644
+--- a/lib/GfxRenderer/GfxRenderer.h
++++ b/lib/GfxRenderer/GfxRenderer.h
+@@ -115,6 +115,10 @@ class GfxRenderer {
+   // operate on a caller-owned scratch holding one horizontal band of physical
+   // rows [_stripY0, _stripY0 + _stripRows) instead of the shared framebuffer.
+   mutable uint8_t* _stripBuf = nullptr;
++  // Optional second overlay mask for text-only page composition. Unsupported
++  // draw operations invalidate the speculative pair; the caller replays both masks.
++  mutable uint8_t* grayPairMsb_ = nullptr;
++  mutable bool grayPairValid_ = false;
+   mutable int _stripY0 = 0;
+   mutable int _stripRows = 0;
+   mutable bool _stripActive = false;
+@@ -300,6 +304,9 @@ class GfxRenderer {
+ 
+   void beginStripTarget(uint8_t* scratch, int stripY0, int stripRows) const;
+   void endStripTarget() const;
++  void beginGrayPairTarget(uint8_t* lsb, uint8_t* msb) const;
++  bool endGrayPairTarget() const;
++  void invalidateGrayPair() const { if (grayPairMsb_) grayPairValid_ = false; }
+   bool glyphIntersectsStrip(int x0, int y0, int x1, int y1) const;
+   // One immutable page replay, under the renderer's RenderLock. Bounds must not
+   // survive font/layout changes or the next page turn. No heap allocation.
+@@ -363,6 +370,7 @@ class GfxRenderer {
+   void setReaderRefresh(RefreshContent content) const;
+   bool supportsTextGrayscale() const;
+   bool combinesGrayscaleBase() const;
++  bool supportsSingleToneTextOverlay() const;
+   bool displayRetainedGrayscaleOverlay(int x, int y, int width, int height, bool restore = false) const;
+   // Trapezoidal blit used by Flow/iPod-style carousels. Fits the bitmap into a
+   // bounding box of width `w` and height `max(hL, hR)` whose top-left is (x, y).
+diff --git a/lib/GfxRenderer/GlyphBitmap.h b/lib/GfxRenderer/GlyphBitmap.h
+index a5a06015c5acbc794c74a03ce0352c4bada6101e..80313884acac87c7d8e23efcc5a3145c4f7fba82 100644
+--- a/lib/GfxRenderer/GlyphBitmap.h
++++ b/lib/GfxRenderer/GlyphBitmap.h
+@@ -95,8 +95,9 @@ __attribute__((always_inline)) inline void paint(uint8_t* buffer, int destinatio
+ // Absolute gray planes replace nonzero coverage with the complete shade;
+ // zero coverage leaves the seeded background untouched.
+ // Clipping happens before pixel decoding, so fully hidden glyphs cost nothing.
++template <bool Pair = false>
+ inline void draw(const uint8_t* bitmap, int width, int height, bool twoBit, Plane plane, bool state,
+-                 const Target& target, Clip clip, bool absolute = false, uint8_t darkness = 0) {
++                 const Target& target, Clip clip, bool absolute = false, uint8_t darkness = 0, uint8_t* pairedMsb = nullptr) {
+   // Bit n of levels set means source value n is painted.
+   uint8_t levels = 0x02;
+   uint8_t clearLevels = state ? 0xff : 0;
+@@ -126,6 +127,22 @@ inline void draw(const uint8_t* bitmap, int width, int height, bool twoBit, Plan
+     }
+   }
+ 
++  // The paired path is used only for overlay masks. Derive the MSB mask
++  // from the same corrected coverage values as a separate MSB render.
++  uint8_t msbLevels = 0x02;
++  const uint8_t msbClearLevels = twoBit ? 0 : (state ? 0xff : 0);
++  if constexpr (Pair) {
++    if (twoBit) {
++      msbLevels = 0;
++      for (uint8_t ink = 1; ink <= 3; ++ink)
++        if (0x06 & (1u << textDarkness::coverage(ink, darkness))) msbLevels |= 1u << ink;
++    }
++  }
++  const auto paintInk = [&](int destination, uint8_t ink) {
++    paint(target.buffer, destination, ink, levels, clearLevels);
++    if constexpr (Pair) paint(pairedMsb, destination, ink, msbLevels, msbClearLevels);
++  };
++
+   // Intersect with the glyph bounds, then with the panel width and the
+   // buffered row band.
+   clip.left = std::max(clip.left, 0);
+@@ -150,17 +167,17 @@ inline void draw(const uint8_t* bitmap, int width, int height, bool twoBit, Plan
+     if (twoBit) {
+       // Rows are bit-contiguous, not byte-padded. Align after any clipped prefix.
+       while (remaining && (source & 3)) {
+-        paint(target.buffer, destination, (bitmap[source >> 2] >> (6 - (source & 3) * 2)) & 3, levels, clearLevels);
++        paintInk(destination, (bitmap[source >> 2] >> (6 - (source & 3) * 2)) & 3);
+         ++source;
+         destination += stepX;
+         --remaining;
+       }
+       while (remaining >= 4) {
+         const uint8_t packed = bitmap[source >> 2];
+-        paint(target.buffer, destination, packed >> 6, levels, clearLevels);
+-        paint(target.buffer, destination + stepX, (packed >> 4) & 3, levels, clearLevels);
+-        paint(target.buffer, destination + 2 * stepX, (packed >> 2) & 3, levels, clearLevels);
+-        paint(target.buffer, destination + 3 * stepX, packed & 3, levels, clearLevels);
++        paintInk(destination, packed >> 6);
++        paintInk(destination + stepX, (packed >> 4) & 3);
++        paintInk(destination + 2 * stepX, (packed >> 2) & 3);
++        paintInk(destination + 3 * stepX, packed & 3);
+         source += 4;
+         destination += 4 * stepX;
+         remaining -= 4;
+@@ -170,7 +187,7 @@ inline void draw(const uint8_t* bitmap, int width, int height, bool twoBit, Plan
+     while (remaining--) {
+       const uint8_t ink = twoBit ? ((bitmap[source >> 2] >> (6 - (source & 3) * 2)) & 3)
+                                  : ((bitmap[source >> 3] >> (7 - (source & 7))) & 1);
+-      paint(target.buffer, destination, ink, levels, clearLevels);
++      paintInk(destination, ink);
+       ++source;
+       destination += stepX;
+     }
+diff --git a/src/activities/reader/DeferredGrayscale.h b/src/activities/reader/DeferredGrayscale.h
+index bee0a21842ee07ca7c853f6d9a40b2a32e13e5c4..09f40abd9944742a189f66655ec1eacff498b3b0 100644
+--- a/src/activities/reader/DeferredGrayscale.h
++++ b/src/activities/reader/DeferredGrayscale.h
+@@ -11,21 +11,23 @@ struct DeferredGrayscalePlanes {
+   size_t bytes = 0;
+ };
+ 
+-// Two whole AA planes in PSRAM: render each plane once, either during a base
+-// refresh or before a combined presentation. False without room for both.
+-inline bool allocateDeferredGrayscalePlanes(const GfxRenderer& renderer, DeferredGrayscalePlanes& planes) {
++// Reuse whole AA planes in PSRAM, one for a single-tone text overlay or
++// two when the driver needs distinct masks. The strip fallback handles low memory.
++inline bool allocateDeferredGrayscalePlanes(const GfxRenderer& renderer, DeferredGrayscalePlanes& planes,
++                                           bool singleMask = false) {
+   if (!psramHeapAvailable()) return false;
+   constexpr size_t PSRAM_PLANE_RESERVE = 128 * 1024;
+   const size_t planeBytes = static_cast<size_t>(renderer.getDisplayWidthBytes()) * renderer.getDisplayHeight();
+-  if (planes.bytes == planeBytes && planes.lsb && planes.msb) return true;
++  if (planes.bytes == planeBytes && planes.msb && (singleMask || planes.lsb)) return true;
+   planes = {};
+   auto& lsb = planes.lsb;
+   auto& msb = planes.msb;
+   const auto psram = byteHeapSnapshot(MemoryPool::Psram);
+-  if (psram.free < 2 * planeBytes + PSRAM_PLANE_RESERVE || psram.largest < planeBytes) return false;
+-  lsb = makePsramByteBufferNoThrow(planeBytes);
+-  if (lsb) msb = makePsramByteBufferNoThrow(planeBytes);
+-  if (!lsb || !msb) {
++  const size_t need = (singleMask ? 1 : 2) * planeBytes;
++  if (psram.free < need + PSRAM_PLANE_RESERVE || psram.largest < planeBytes) return false;
++  if (!singleMask) lsb = makePsramByteBufferNoThrow(planeBytes);
++  if (singleMask || lsb) msb = makePsramByteBufferNoThrow(planeBytes);
++  if ((!singleMask && !lsb) || !msb) {
+     LOG_ERR("READER", "Deferred grayscale allocation failed; using blocking pass");
+     lsb.reset();
+     msb.reset();
+@@ -41,28 +43,45 @@ inline bool allocateDeferredGrayscalePlanes(const GfxRenderer& renderer, Deferre
+ // The framebuffer stays untouched, so no BW snapshot/restore. renderPlane()
+ // draws one plane (clearScreen(0x00) already done, render mode set) and
+ // returns false on failure, which drops the gray pass. Returns false, with
+-// nothing displayed, on cleanup turns or when the panel/PSRAM cannot use this path:
++// nothing displayed, on unsupported cleanup turns or when the panel/PSRAM cannot use this path:
+ // the caller takes its blocking path.
+ template <typename PlaneFn>
+ bool displayDeferredGrayscale(GfxRenderer& renderer, int& pagesUntilFullRefresh, DeferredGrayscalePlanes& planes,
+-                              PlaneFn&& renderPlane) {
+-  if (pagesUntilFullRefresh <= 1) return false;
++                              PlaneFn&& renderPlane, bool allowSingleTextMask = false, bool allowPair = false,
++                              int cleanupFrequency = 0, HalDisplay::RefreshMode cleanupMode = HalDisplay::FAST_REFRESH) {
+   const bool combined = renderer.combinesGrayscaleBase();
++  const bool cleanup = pagesUntilFullRefresh <= 1;
++  if (cleanup && (!combined || cleanupFrequency <= 0)) return false;
+   if (!combined && !renderer.supportsDeferredGrayscaleBase()) return false;
+-  if (!allocateDeferredGrayscalePlanes(renderer, planes)) return false;
++  // The caller must guarantee that the page is text-only and that LSB is
++  // a subset of MSB; other sources (notably photos) do not have that property.
++  const bool singleMask = combined && allowSingleTextMask && renderer.supportsSingleToneTextOverlay();
++  if (!allocateDeferredGrayscalePlanes(renderer, planes, singleMask)) return false;
+   auto& lsb = planes.lsb;
+   auto& msb = planes.msb;
+   if (combined) {
+     LOG_DBG("READER", "Combined grayscale: preparing full-page planes");
+-    renderer.displayGrayscaleBase(HalDisplay::FAST_REFRESH);
++    renderer.displayGrayscaleBase(cleanup ? cleanupMode : HalDisplay::FAST_REFRESH);
+   } else {
+     LOG_DBG("READER", "Deferred grayscale: preparing planes during base refresh");
+     renderer.displayGrayscaleBaseAsync(HalDisplay::FAST_REFRESH);
+   }
+-  pagesUntilFullRefresh--;
++  if (cleanup) pagesUntilFullRefresh = cleanupFrequency;
++  else --pagesUntilFullRefresh;
+   bool ok = true;
++  bool paired = false;
++  if (!singleMask && allowPair) {
++    renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
++    renderer.beginGrayPairTarget(lsb.get(), msb.get());
++    renderer.clearScreen(0x00);
++    ok = renderPlane();
++    paired = renderer.endGrayPairTarget() && ok;
++  }
++  // All unsupported pair operations are replayed from cleared masks. Never
++  // upload partially composed output; keep the existing allocation fallback.
+   for (const auto mode : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
+-    if (!ok) break;
++    if (!ok || paired) break;
++    if (singleMask && mode == GfxRenderer::GRAYSCALE_LSB) continue;
+     renderer.setRenderMode(mode);
+     renderer.beginStripTarget(mode == GfxRenderer::GRAYSCALE_LSB ? lsb.get() : msb.get(), 0,
+                               renderer.getDisplayHeight());
+@@ -73,7 +92,7 @@ bool displayDeferredGrayscale(GfxRenderer& renderer, int& pagesUntilFullRefresh,
+   renderer.setRenderMode(GfxRenderer::BW);
+   if (!combined) renderer.waitRefreshComplete();
+   if (ok) {
+-    renderer.copyGrayscalePlanes(lsb.get(), msb.get());
++    renderer.copyGrayscalePlanes(singleMask ? msb.get() : lsb.get(), msb.get());
+     renderer.displayGrayBuffer();
+   }
+   renderer.cleanupGrayscaleWithFrameBuffer();
+diff --git a/test/epub_grayscale/DeferredGrayscaleTest.cpp b/test/epub_grayscale/DeferredGrayscaleTest.cpp
+index c1f07fee500c24ecf6b839da9d659fb314b026ab..723f920556360a269cc92dfb9a52dd3049658ed4 100644
+--- a/test/epub_grayscale/DeferredGrayscaleTest.cpp
++++ b/test/epub_grayscale/DeferredGrayscaleTest.cpp
+@@ -1,7 +1,7 @@
+ #include <gtest/gtest.h>
+ class HalDisplay {
+  public:
+-  enum { FAST_REFRESH };
++  enum RefreshMode { FAST_REFRESH, HALF_REFRESH };
+ };
+ #include "DeferredGrayscale.h"
+ #include "ReaderGrayscale.h"
+@@ -120,6 +120,34 @@ TEST_F(DeferredGrayscaleTest, CombinedPageRendersEachPlaneOnceAndReusesBuffers)
+   EXPECT_EQ(fakeheap::external.attempts, allocations);
+ }
+ 
++TEST_F(DeferredGrayscaleTest, OneToneTextRendersOnceAndFallsBackToTwoMasksForOtherContent) {
++  GfxRenderer renderer(800, 480);
++  renderer.deferredSupported = false;
++  renderer.combinedBase = true;
++  renderer.singleToneTextOverlay = true;
++  ReaderUtils::DeferredGrayscalePlanes planes;
++  int cadence = 5;
++  int passes = 0;
++  auto draw = [&] {
++    ++passes;
++    renderer.clearScreen(renderer.mode == GfxRenderer::GRAYSCALE_MSB ? 0xAB : 0xA1);
++    return true;
++  };
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, draw, true));
++  EXPECT_EQ(passes, 1);
++  EXPECT_EQ(renderer.lsb, std::vector<uint8_t>(48000, 0xAB));
++  EXPECT_EQ(renderer.lsb, renderer.msb);
++  EXPECT_FALSE(planes.lsb);
++  EXPECT_EQ(renderer.events, (std::vector<std::string>{"combined-base", "copy", "gray", "cleanup"}));
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, draw, false));
++  EXPECT_EQ(passes, 3);
++  EXPECT_NE(renderer.lsb, renderer.msb);
++  renderer.singleToneTextOverlay = false;
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, draw, true));
++  EXPECT_EQ(passes, 5);
++  EXPECT_NE(renderer.lsb, renderer.msb);
++}
++
+ TEST_F(DeferredGrayscaleTest, CombinedAllocationFailureLeavesStripFallbackUntouched) {
+   GfxRenderer renderer;
+   renderer.deferredSupported = false;
+@@ -162,3 +190,38 @@ TEST_F(DeferredGrayscaleTest, CombinedCleanupTurnsAndMissingPsramKeepExistingFal
+   EXPECT_TRUE(renderer.events.empty());
+   EXPECT_EQ(cadence, 5);
+ }
++
++TEST_F(DeferredGrayscaleTest, CombinedCleanupUsesFullPlanesAndRetainsRefreshCadence) {
++  GfxRenderer renderer;
++  renderer.combinedBase = true;
++  renderer.singleToneTextOverlay = true;
++  ReaderUtils::DeferredGrayscalePlanes planes;
++  int cadence = 1;
++  int passes = 0;
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, [&] { ++passes; return true; },
++    true, false, 6, HalDisplay::HALF_REFRESH));
++  EXPECT_EQ(passes, 1);
++  EXPECT_EQ(cadence, 6);
++  EXPECT_EQ(renderer.baseMode, HalDisplay::HALF_REFRESH);
++}
++TEST_F(DeferredGrayscaleTest, PairedMasksRenderOnceOrReplayWhenUnsupported) {
++  GfxRenderer renderer;
++  renderer.combinedBase = true;
++  ReaderUtils::DeferredGrayscalePlanes planes;
++  int cadence = 5, calls = 0;
++  auto paint = [&] {
++    ++calls;
++    renderer.clearScreen(renderer.mode == GfxRenderer::GRAYSCALE_LSB ? 0x35 : 0xA9);
++    if (renderer.pair) memset(renderer.pair, 0xA9, renderer.getBufferSize());
++    return true;
++  };
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, paint, false, true));
++  EXPECT_EQ(calls, 1);
++  EXPECT_EQ(renderer.lsb.front(), 0x35);
++  EXPECT_EQ(renderer.msb.front(), 0xA9);
++  renderer.rejectPair = true;
++  ASSERT_TRUE(ReaderUtils::displayDeferredGrayscale(renderer, cadence, planes, paint, false, true));
++  EXPECT_EQ(calls, 4);
++  EXPECT_EQ(renderer.lsb.front(), 0x35);
++  EXPECT_EQ(renderer.msb.front(), 0xA9);
++}
+diff --git a/test/epub_grayscale/stubs/GfxRenderer.h b/test/epub_grayscale/stubs/GfxRenderer.h
+index 6f504c5b6ab6ccdae3bcbce1058bc04ed8b44c2d..d3d29e3e63d1674cfb310cedf0550d727fd198ef 100644
+--- a/test/epub_grayscale/stubs/GfxRenderer.h
++++ b/test/epub_grayscale/stubs/GfxRenderer.h
+@@ -105,7 +105,14 @@ class GfxRenderer {
+   }
+   void clearScreen(uint8_t c = 0xff) { memset(getWriteTarget(), c, size_t(stride) * getWriteRows()); }
+   bool combinesGrayscaleBase() const { return combinedBase && !inverted; }
+-  void displayGrayscaleBase(int) { events.push_back("combined-base"); }
++  int baseMode = -1;
++  uint8_t* pair = nullptr;
++  bool rejectPair = false;
++  void beginGrayPairTarget(uint8_t* low, uint8_t* high) { beginStripTarget(low, 0, height); pair = high; }
++  bool endGrayPairTarget() { pair = nullptr; endStripTarget(); return !rejectPair; }
++  void displayGrayscaleBase(int m) { baseMode = m; events.push_back("combined-base"); }
++  bool singleToneTextOverlay = false;
++  bool supportsSingleToneTextOverlay() const { return singleToneTextOverlay; }
+   bool supportsDeferredGrayscaleBase() const { return deferredSupported && !inverted; }
+   void displayGrayscaleBaseAsync(int) { events.push_back("base"); }
+   void copyGrayscalePlanes(const uint8_t* low, const uint8_t* high) {
+diff --git a/test/glyph_bitmap/GlyphBitmapTest.cpp b/test/glyph_bitmap/GlyphBitmapTest.cpp
+index acbb5d065d7c0e480b1238dda08ca490250e9d00..4c15ce131728278f1e0011979afb56724090f705 100644
+--- a/test/glyph_bitmap/GlyphBitmapTest.cpp
++++ b/test/glyph_bitmap/GlyphBitmapTest.cpp
+@@ -176,3 +176,22 @@ TEST(GlyphBitmap, StrongerTextRetainsGrayEdgesAndSolidCores) {
+     for (uint8_t ink = 1; ink < 3; ++ink) EXPECT_GE(textDarkness::coverage(ink, level), ink);
+   }
+ }
++
++TEST(GlyphBitmapPair, TwoMasksMatchSeparatePasses) {
++  const uint8_t source[] = {0x1b, 0xe4, 0x39, 0x6c, 0xa5, 0x91};
++  for (bool twoBit : {false, true}) for (bool state : {false, true})
++    for (uint8_t darkness : {0, 1, 2}) for (const auto& axes : AXES) {
++      const auto [dxX, dxY, dyX, dyY] = axes;
++      const glyphBitmap::Frame f{5, 5, dxX, dxY, dyX, dyY};
++      std::vector<uint8_t> low(32, 0x52), high(32, 0xA9), expectedLow = low, expectedHigh = high;
++      const glyphBitmap::Clip clip{1, 0, 5, 4};
++      glyphBitmap::Target t{expectedLow.data(), 16, 2, 0, 16, f};
++      glyphBitmap::draw(source, 5, 4, twoBit, Plane::GrayLSB, state, t, clip, false, darkness);
++      t.buffer = expectedHigh.data();
++      glyphBitmap::draw(source, 5, 4, twoBit, Plane::GrayMSB, state, t, clip, false, darkness);
++      t.buffer = low.data();
++      glyphBitmap::draw<true>(source, 5, 4, twoBit, Plane::GrayLSB, state, t, clip, false, darkness, high.data());
++      EXPECT_EQ(low, expectedLow);
++      EXPECT_EQ(high, expectedHigh);
++    }
++}
