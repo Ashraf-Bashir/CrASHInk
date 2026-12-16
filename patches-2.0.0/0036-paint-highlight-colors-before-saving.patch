@@ -1,0 +1,493 @@
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 695d0f4..d1b4208 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -6395,6 +6395,27 @@ void EpubReaderActivity::showHighlightError(const char* notice) {
+   requestUpdate();
+ }
+ 
++void EpubReaderActivity::queueHighlightRecolor(size_t index, ClippingColor requested) {
++  pollHighlightWrite();
++  RenderLock lock(*this);
++  const auto* saved = CLIPPINGS.clippingAt(index);
++  if (!saved) {
++    showHighlightError(tr(STR_CLIPPING_FAILED));
++    return;
++  }
++  const bool samePending = pendingHighlightColor && pendingHighlightColor->index == index;
++  if ((samePending ? pendingHighlightColor->color : saved->color) == requested) return;
++  onUserInput();  // Renew the idle-work quiet window after the popup.
++  const auto ticket = highlightWrite::submitColorAfterPresentation(index, requested);
++  if (!ticket) {
++    showHighlightError(tr(STR_CLIPPING_FAILED));
++    return;
++  }
++  pendingHighlightColor = PendingHighlightColor{ticket, CLIPPINGS.contentRevision(), index, requested};
++  if (mappedInput.hasTouch() && SETTINGS.touchReaderControls)
++    freshClippingTouch = FreshClippingTouch{clippingTouchPage(), static_cast<uint32_t>(millis()), std::nullopt};
++}
++
+ bool EpubReaderActivity::sameClippingViewport(const ClippingTouchPage& first,
+                                              const ClippingTouchPage& second) const {
+   return first.spine == second.spine && first.page == second.page && first.layout == second.layout;
+@@ -6503,9 +6524,9 @@ void EpubReaderActivity::pollHighlightWrite() {
+       } else {
+         const auto page = clippingTouchPage();
+         const auto* saved = CLIPPINGS.clippingAt(preview.index);
+-        if (page.revision == preview.revision + 1 && saved && saved->color == preview.color) {
+-          if (clippingPageMatches) clippingPageMatches->rekeyColorOnlyRevision(preview.revision, page.revision);
+-          if (lastHighlightPaint && lastHighlightPaint->page.revision == preview.revision &&
++        if (page.revision == recolor->baseRevision + 1 && saved && saved->color == preview.color) {
++          if (clippingPageMatches) clippingPageMatches->rekeyColorOnlyRevision(recolor->baseRevision, page.revision);
++          if (lastHighlightPaint && lastHighlightPaint->page.revision == recolor->baseRevision &&
+               sameClippingViewport(lastHighlightPaint->page, page)) {
+             for (size_t i = 0; i < lastHighlightPaint->entry.count; ++i)
+               if (lastHighlightPaint->entry.clippingIndices[i] == preview.index)
+@@ -6513,7 +6534,7 @@ void EpubReaderActivity::pollHighlightWrite() {
+             lastHighlightPaint->page.revision = page.revision;
+           }
+           auto before = page;
+-          before.revision = preview.revision;
++          before.revision = recolor->baseRevision;
+           if (paintedClippingTouchPage == before && paintedHighlightColorTicket == ticket) {
+             // The identical tint is already visible. Keep the saved quote
+             // and every other quote tappable without a second panel update.
+@@ -10410,28 +10431,7 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex,
+         return;
+       }
+       if (action->recolor) {
+-        // The quick toolbar can return another choice after the previous
+-        // write settled while the reader was suspended.
+-        pollHighlightWrite();
+-        {
+-          RenderLock lock(*this);
+-          const auto index = action->clippingIndex;
+-          const auto requested = static_cast<ClippingColor>(action->requestedColor);
+-          const auto* saved = CLIPPINGS.clippingAt(index);
+-          if (!saved) {
+-            showHighlightError(tr(STR_CLIPPING_FAILED));
+-          } else if (saved->color != requested) {
+-            onUserInput();  // Renew the reader's idle-work quiet window after the popup.
+-            const auto ticket = highlightWrite::submitColorAfterPresentation(index, requested);
+-            if (ticket) {
+-              pendingHighlightColor = PendingHighlightColor{ticket, CLIPPINGS.contentRevision(), index, requested};
+-              if (mappedInput.hasTouch() && SETTINGS.touchReaderControls)
+-                freshClippingTouch = FreshClippingTouch{clippingTouchPage(), static_cast<uint32_t>(millis()), std::nullopt};
+-            } else {
+-              showHighlightError(tr(STR_CLIPPING_FAILED));
+-            }
+-          }
+-        }
++        queueHighlightRecolor(action->clippingIndex, static_cast<ClippingColor>(action->requestedColor));
+         resumeReadingPaceTimer("highlight_recolor");
+         requestUpdate();
+         return;
+@@ -10466,10 +10466,18 @@ void EpubReaderActivity::showClippingEditor(const size_t clippingIndex) {
+   const float hint = section && section->pageCount > 1
+                          ? static_cast<float>(section->currentPage) / (section->pageCount - 1) : -1.0f;
+   // The child owns its draft; cancellation leaves the original clipping intact.
+-  auto editor = makeUniqueNoThrow<HighlightEditActivity>(renderer, mappedInput, epub, clippingIndex, hint);
++  auto editor = makeUniqueNoThrow<HighlightEditActivity>(renderer, mappedInput, epub, clippingIndex, hint, true);
+   if (!editor) { LOG_ERR("CLIP", "Cannot allocate highlight editor"); return; }
+   pauseReadingPaceTimer("highlight_edit");
+   startActivityForResult(std::move(editor), [this](const ActivityResult& result) {
++#if FREEINK_DEVICE_X4PRO
++    if (const auto* action = std::get_if<HighlightPageAction>(&result.data); action && action->recolor) {
++      queueHighlightRecolor(action->clippingIndex, static_cast<ClippingColor>(action->requestedColor));
++      resumeReadingPaceTimer("highlight_recolor");
++      requestUpdate();
++      return;
++    }
++#endif
+     const auto* jump = !result.isCancelled ? std::get_if<ClippingJumpResult>(&result.data) : nullptr;
+     if (jump)
+       handleClippingJump(*jump);
+@@ -10789,8 +10797,9 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+ #if FREEINK_DEVICE_X4PRO
+     if (undoPreview || clip) {
+       auto color = undoPreview ? undoPreview->colors[i] : clip->color;
+-      if (pendingHighlightColor && pendingHighlightColor->revision == CLIPPINGS.contentRevision() &&
+-          pendingHighlightColor->index == matchClippingIndices[i]) {
++      if (pendingHighlightColor && pendingHighlightColor->index == matchClippingIndices[i] &&
++          (pendingHighlightColor->revision == CLIPPINGS.contentRevision() ||
++           highlightWrite::colorPreviewMatches(pendingHighlightColor->ticket, CLIPPINGS.contentRevision()))) {
+         color = pendingHighlightColor->color;
+         paintedHighlightColorTicket = pendingHighlightColor->ticket;
+       }
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index a119deb..3f2d893 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -451,6 +451,7 @@ class EpubReaderActivity final : public Activity {
+   uint32_t writeHighlightNoticeDeadline = 0;
+   void pollHighlightWrite();
+   void showHighlightError(const char* notice);
++  void queueHighlightRecolor(size_t index, ClippingColor requested);
+ #endif
+ 
+ #endif
+diff --git a/src/activities/reader/HighlightEditActivity.cpp b/src/activities/reader/HighlightEditActivity.cpp
+index 8c5e732..0527faf 100644
+--- a/src/activities/reader/HighlightEditActivity.cpp
++++ b/src/activities/reader/HighlightEditActivity.cpp
+@@ -80,8 +80,15 @@ std::string nextLine(const GfxRenderer& renderer, const std::string& text, size_
+ }  // namespace
+ 
+ HighlightEditActivity::HighlightEditActivity(GfxRenderer& renderer, MappedInputManager& input,
+-                                             std::shared_ptr<Epub> book, size_t index, float positionHint)
+-    : Activity("HighlightEdit", renderer, input), book(std::move(book)), index(index), hint(positionHint) {}
++                                             std::shared_ptr<Epub> book, size_t index, float positionHint,
++                                             bool recolorInReader)
++    : Activity("HighlightEdit", renderer, input), book(std::move(book)), index(index), hint(positionHint) {
++#if FREEINK_DEVICE_X4PRO
++  this->recolorInReader = recolorInReader;
++#else
++  (void)recolorInReader;
++#endif
++}
+ 
+ void HighlightEditActivity::onEnter() {
+   Activity::onEnter();
+@@ -249,6 +256,14 @@ void HighlightEditActivity::accept() {
+   const std::optional<ClippingColor> color = colorChanged ? std::make_optional(draftColor) : std::nullopt;
+ #if FREEINK_DEVICE_X4PRO
+   if (highlightWriteTicket) return;
++  if (!changed && recolorInReader) {
++    // Drop the editor and its text buffers before painting the reader and
++    // starting storage. A range change still needs the transactional editor.
++    setResult(HighlightPageAction{false, static_cast<uint16_t>(index), 0, 0, 0, false, true,
++                                  static_cast<uint8_t>(draftColor)});
++    finish();
++    return;
++  }
+   highlightWrite::Request save;
+   save.kind = changed ? highlightWrite::Request::Kind::Edit : highlightWrite::Request::Kind::Color;
+   save.index = index;
+@@ -410,8 +425,17 @@ void HighlightEditActivity::render(RenderLock&&) {
+     const std::string text = nextLine(renderer, draft, offset, width);
+     if (line >= previewPage * rows) {
+       const int y = top + (line % rows) * lineStep;
++#if FREEINK_DEVICE_X4PRO
++      const Color shade = draftColor == ClippingColor::LightGrey ? Color::LightGray
++                          : draftColor == ClippingColor::Green ? Color::HighlightGreen
++                          : draftColor == ClippingColor::DarkGrey ? Color::DeepGray : Color::Black;
++      const bool dark = draftColor == ClippingColor::DarkGrey || draftColor == ClippingColor::Solid;
++      renderer.fillRectDither(safe.x + 10, y, width + 4, lineStep, shade);
++      renderer.drawText(UI_10_FONT_ID, safe.x + 12, y, text.c_str(), !dark);
++#else
+       renderer.fillRect(safe.x + 10, y, width + 4, lineStep, true);
+       renderer.drawText(UI_10_FONT_ID, safe.x + 12, y, text.c_str(), false);
++#endif
+     }
+   }
+   if (previewPage == 0 && !beforeContext.empty()) {
+diff --git a/src/activities/reader/HighlightEditActivity.h b/src/activities/reader/HighlightEditActivity.h
+index 1979d12..60d83bd 100644
+--- a/src/activities/reader/HighlightEditActivity.h
++++ b/src/activities/reader/HighlightEditActivity.h
+@@ -20,12 +20,15 @@ enum class ClippingColor : uint8_t;
+ class HighlightEditActivity final : public Activity {
+  public:
+   HighlightEditActivity(GfxRenderer& renderer, MappedInputManager& input, std::shared_ptr<Epub> book, size_t index,
+-                        float positionHint);
++                        float positionHint, bool recolorInReader = false);
+   void onEnter() override;
+   void loop() override;
+   void render(RenderLock&&) override;
+ 
+  private:
++#if defined(SIMULATOR)
++  friend struct ClippingSelectionSmokeTest;
++#endif
+   std::shared_ptr<Epub> book;
+   size_t index;
+   uint16_t spine = 0;
+@@ -43,6 +46,7 @@ class HighlightEditActivity final : public Activity {
+   std::atomic<unsigned> actionRead{0}, actionWrite{0};
+   bool failed = false;
+ #if FREEINK_DEVICE_X4PRO
++  bool recolorInReader = false;
+   uint32_t highlightWriteTicket = 0;
+   bool saveFailed = false;
+ #endif
+diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
+index 722499a..0c956bb 100644
+--- a/src/activities/reader/OnPageHighlightActivity.cpp
++++ b/src/activities/reader/OnPageHighlightActivity.cpp
+@@ -708,8 +708,17 @@ bool OnPageHighlightActivity::processProvisional() {
+   }
+   if (mappedInput.wasScreenTapped(x, y)) {
+     if (const auto slot = toolbar.indexAt(x, y)) {
++      const auto action = toolbar.actionAt(*slot);
++      if (provisional->existing && action <= HighlightToolbar::Action::Green &&
++          highlightWrite::colorCanSupersede(index)) {
++        // A saved index remains valid during a pure recolor. Don't keep the
++        // popup open until the previous SD write completes: the reader can
++        // show this newer choice immediately and serialize it behind the first.
++        applyToolbarAction(action);
++        return true;
++      }
+       RenderLock lock(*this);
+-      queuedProvisionalAction = toolbar.actionAt(*slot);
++      queuedProvisionalAction = action;
+       requestUpdate();
+     } else {
+       finish();
+diff --git a/src/clippings/HighlightWriteTask.cpp b/src/clippings/HighlightWriteTask.cpp
+index bb4f82e..6c72d36 100644
+--- a/src/clippings/HighlightWriteTask.cpp
++++ b/src/clippings/HighlightWriteTask.cpp
+@@ -44,6 +44,8 @@ struct DeferredColor {
+ };
+ std::optional<DeferredColor> deferredColor;  // UI task only
+ std::atomic<uint32_t> presentationTicket{0};
++std::atomic<uint32_t> previewTicket{0};
++std::atomic<uint32_t> previewRevision{0};
+ std::atomic<uint32_t> presentedAt{0};  // millis + 1; zero means not presented
+ constexpr uint32_t PresentationQuietMs = 100;
+ constexpr uint32_t MissingFrameFallbackMs = 1200;
+@@ -118,6 +120,7 @@ bool startWrite(Request request, uint32_t ticket) {
+                            : !CLIPPINGS.beginBackgroundWrite(candidate->snapshot, kind == Kind::Add, true)) return false;
+   }
+   candidate->result.ticket = ticket;
++  candidate->result.baseRevision = CLIPPINGS.contentRevision();
+   job = std::move(candidate);
+   if (xTaskCreate(prepare, "highlight-write", WorkerStack, job.get(), tskIDLE_PRIORITY, nullptr) != pdPASS) {
+     std::optional<RenderLock> lock;
+@@ -146,14 +149,26 @@ uint32_t submit(Request request) {
+ }
+ 
+ uint32_t submitColorAfterPresentation(size_t index, ClippingColor color) {
+-  if (busy() || !CLIPPINGS.clippingAt(index) || color > ClippingColor::Green) return 0;
++  if ((busy() && !colorCanSupersede(index)) || !CLIPPINGS.clippingAt(index) || color > ClippingColor::Green) return 0;
+   const auto ticket = nextWriteTicket();
+   deferredColor = DeferredColor{index, color, CLIPPINGS.contentRevision(), static_cast<uint32_t>(millis()), ticket};
++  previewRevision.store(deferredColor->revision, std::memory_order_relaxed);
++  previewTicket.store(ticket, std::memory_order_release);
+   presentedAt.store(0, std::memory_order_relaxed);
+   presentationTicket.store(ticket, std::memory_order_release);
+   return ticket;
+ }
+ 
++bool colorCanSupersede(size_t index) {
++  return (!deferredColor || deferredColor->index == index) &&
++         (!job || (job->request.kind == Kind::Color && job->request.index == index));
++}
++
++bool colorPreviewMatches(uint32_t ticket, uint32_t revision) {
++  return previewTicket.load(std::memory_order_acquire) == ticket &&
++         previewRevision.load(std::memory_order_acquire) == revision;
++}
++
+ void colorPresented(uint32_t ticket) {
+   if (!ticket || presentationTicket.load(std::memory_order_acquire) != ticket) return;
+   uint32_t expected = 0;
+@@ -173,36 +188,46 @@ std::optional<Result> publishedResult(const uint32_t ticket) {
+ }
+ 
+ void poll() {
+-  if (deferredColor) {
+-    if (!colorReadyToWrite(static_cast<uint32_t>(millis()), *deferredColor)) return;
+-    RenderLock lock(RenderLock::Mode::Try);
+-    if (!lock.ownsLock() || !colorReadyToWrite(static_cast<uint32_t>(millis()), *deferredColor)) return;
+-    const auto pending = *std::exchange(deferredColor, std::nullopt);
+-    presentationTicket.store(0, std::memory_order_release);
+-    Request request;
+-    request.kind = Kind::Color;
+-    request.index = pending.index;
+-    request.color = pending.color;
+-    if (pending.revision != CLIPPINGS.contentRevision() || !startWrite(std::move(request), pending.ticket)) {
+-      Result result;
+-      result.ticket = pending.ticket;
+-      result.index = pending.index;
+-      completions[nextCompletion++ % completions.size()] = result;
+-    }
+-    return;
+-  }
+-  if (!job || !job->ready.load(std::memory_order_acquire)) return;
+-  {
++  // Retire the earlier transaction first. It may have a newer color waiting
++  // for this exact same record; never create concurrent snapshots.
++  if (job) {
++    if (!job->ready.load(std::memory_order_acquire)) return;
+     RenderLock lock(RenderLock::Mode::Try);
+     if (!lock.ownsLock()) return;
++    const auto revision = CLIPPINGS.contentRevision();
+     if (job->result.status != Status::Added) {
+       CLIPPINGS.discardBackgroundWrite(job->snapshot);
+     } else if (!CLIPPINGS.commitBackgroundWrite(job->snapshot)) {
+       job->result.status = Status::SaveFailed;
++    } else if (deferredColor && deferredColor->revision == revision &&
++               job->request.kind == Kind::Color && deferredColor->index == job->request.index) {
++      // Only a published color-only write for this same record keeps the
++      // index and geometry valid. Do not paper over unrelated store changes.
++      deferredColor->revision = CLIPPINGS.contentRevision();
++      previewRevision.store(deferredColor->revision, std::memory_order_release);
+     }
++    completions[nextCompletion++ % completions.size()] = job->result;
++    if (previewTicket.load(std::memory_order_relaxed) == job->result.ticket)
++      previewTicket.store(0, std::memory_order_release);
++    job.reset();
++    return;
++  }
++  if (!deferredColor || !colorReadyToWrite(static_cast<uint32_t>(millis()), *deferredColor)) return;
++  RenderLock lock(RenderLock::Mode::Try);
++  if (!lock.ownsLock() || !colorReadyToWrite(static_cast<uint32_t>(millis()), *deferredColor)) return;
++  const auto pending = *std::exchange(deferredColor, std::nullopt);
++  presentationTicket.store(0, std::memory_order_release);
++  Request request;
++  request.kind = Kind::Color;
++  request.index = pending.index;
++  request.color = pending.color;
++  if (pending.revision != CLIPPINGS.contentRevision() || !startWrite(std::move(request), pending.ticket)) {
++    Result result;
++    result.ticket = pending.ticket;
++    result.index = pending.index;
++    completions[nextCompletion++ % completions.size()] = result;
++    previewTicket.store(0, std::memory_order_release);
+   }
+-  completions[nextCompletion++ % completions.size()] = job->result;
+-  job.reset();
+ }
+ 
+ std::optional<Result> takeResult(const uint32_t ticket) {
+diff --git a/src/clippings/HighlightWriteTask.h b/src/clippings/HighlightWriteTask.h
+index c17e1c1..c8f006d 100644
+--- a/src/clippings/HighlightWriteTask.h
++++ b/src/clippings/HighlightWriteTask.h
+@@ -24,6 +24,7 @@ struct Result {
+   size_t index = SIZE_MAX;
+   XPathTextLocation location{};
+   bool merged = false;
++  uint32_t baseRevision = 0;
+ };
+ 
+ // One task at a time: no subsequent index-based mutation may address a
+@@ -32,6 +33,11 @@ uint32_t submit(Request request);
+ // Reserve only the proposed color and ticket. No stack, snapshot, or SD
+ // work starts until the visible repaint has finished and the panel can settle.
+ uint32_t submitColorAfterPresentation(size_t index, ClippingColor color);
++// The same saved highlight can accept a newer choice while its previous color is writing.
++bool colorCanSupersede(size_t index);
++// The render task may use the pending shade after an earlier color of the same
++// record commits and advances the content revision.
++bool colorPreviewMatches(uint32_t ticket, uint32_t revision);
+ void colorPresented(uint32_t ticket);
+ bool colorPresentationPending();
+ bool busy();
+diff --git a/src/simulator/ClippingSelectionSmokeTest.cpp b/src/simulator/ClippingSelectionSmokeTest.cpp
+index cc45794..104fcf1 100644
+--- a/src/simulator/ClippingSelectionSmokeTest.cpp
++++ b/src/simulator/ClippingSelectionSmokeTest.cpp
+@@ -20,6 +20,7 @@
+ #include "activities/reader/DictionaryDefinitionActivity.h"
+ #include "activities/reader/DictionaryWordSelectActivity.h"
+ #include "activities/reader/EpubReaderActivity.h"
++#include "activities/reader/HighlightEditActivity.h"
+ #include "activities/reader/EpubReaderClippingListActivity.h"
+ #include "components/TouchHeaderBackButton.h"
+ #include "activities/reader/OnPageHighlightActivity.h"
+@@ -548,6 +549,8 @@ bool ClippingSelectionSmokeTest::tick() {
+     static unsigned long at = 0;
+     static int fromX, fromY, toX, toY, hitX, hitY, buttonX, buttonY, startPage;
+     static bool presentedBeforeSave = false, retappedWhileBusy = false, repeatVisible = false;
++    static unsigned long repeatRelease = 0, editorSaveRelease = 0;
++    static bool editorReturned = false;
+     static uint32_t firstWriteRevision = 0;
+     static unsigned undoPhase = 0;
+     static Clipping original{}, other{};
+@@ -1075,27 +1078,90 @@ bool ClippingSelectionSmokeTest::tick() {
+       case 14:
+         mappedInputManager.simulatorClearInputFrame();
+         mappedInputManager.simulatorInjectTouchRelease(buttonX, buttonY);
++        repeatRelease = millis();
+         step = 15;
+         break;
+       case 15: {
+         mappedInputManager.simulatorClearInputFrame();
+-        if (reader && !RenderLock::peek() && reader->pendingHighlightColor &&
++        if (!repeatVisible && reader && !RenderLock::peek() && reader->pendingHighlightColor &&
+             reader->pendingHighlightColor->color == ClippingColor::LightGrey &&
+             reader->paintedHighlightColorTicket == reader->pendingHighlightColor->ticket &&
+-            highlightWrite::colorPresentationPending() && CLIPPINGS.clippingAt(0)->color == ClippingColor::Green) {
++            CLIPPINGS.contentRevision() == firstWriteRevision && CLIPPINGS.clippingAt(0)->color == ClippingColor::LightGrey) {
++          require(millis() - repeatRelease < 400, "The newer color took more than 400 ms to reach the reader");
+           repeatVisible = true;
++          LOG_INF("SMOKE", "Second color painted %lu ms after tap, before the first write committed",
++                  millis() - repeatRelease);
+         }
+         if (!reader || !CLIPPINGS.clippingAt(0) || CLIPPINGS.clippingAt(0)->color != ClippingColor::LightGrey ||
+             CLIPPINGS.contentRevision() != firstWriteRevision + 2 || highlightWrite::busy() || RenderLock::peek()) {
+           require(millis() - at < 2900, "Second quick color was not saved");
+           return false;
+         }
+-        require(repeatVisible, "The second color did not paint before its save");
++        require(repeatVisible, "The second color waited for the first color to be saved");
+         ClippingStore reloaded;
+         require(reloaded.loadForBook(reader->epub->getPath(), reader->epub->getTitle(), reader->epub->getAuthor(), "epub") &&
+                     reloaded.clippingCount() == seedCount + 1 && reloaded.clippingAt(0)->color == ClippingColor::LightGrey,
+                 "Reopening the saved clipping store did not preserve the newest color");
+-        LOG_INF("SMOKE", "Simulator smoke test passed: two rapid recolors paint first and the latest survives reload");
++        reader->showClippingEditor(0);
++        step = 140;
++        break;
++      }
++      case 140: {
++        mappedInputManager.simulatorClearInputFrame();
++        auto* editor = dynamic_cast<HighlightEditActivity*>(active);
++        if (!editor || RenderLock::peek()) return false;
++        const auto button = editor->buttonRect(9);  // Red / dark grey
++        buttonX = button.x + button.width / 2;
++        buttonY = button.y + button.height / 2;
++        mappedInputManager.simulatorInjectTouchDown(buttonX, buttonY);
++        ++step;
++        break;
++      }
++      case 141:
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchRelease(buttonX, buttonY);
++        ++step;
++        break;
++      case 142: {
++        mappedInputManager.simulatorClearInputFrame();
++        auto* editor = dynamic_cast<HighlightEditActivity*>(active);
++        if (!editor || RenderLock::peek()) return false;
++        require(editor->draftColor == ClippingColor::DarkGrey && !highlightWrite::busy() &&
++                    CLIPPINGS.clippingAt(0)->color == ClippingColor::LightGrey,
++                "Choosing a color in the editor did not remain a private draft until Save");
++        const auto button = editor->buttonRect(6);
++        buttonX = button.x + button.width / 2;
++        buttonY = button.y + button.height / 2;
++        mappedInputManager.simulatorInjectTouchDown(buttonX, buttonY);
++        ++step;
++        break;
++      }
++      case 143:
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchRelease(buttonX, buttonY);
++        editorSaveRelease = millis();
++        ++step;
++        break;
++      case 144: {
++        mappedInputManager.simulatorClearInputFrame();
++        if (!editorReturned && reader && !RenderLock::peek() && reader->pendingHighlightColor &&
++            reader->pendingHighlightColor->color == ClippingColor::DarkGrey &&
++            reader->paintedHighlightColorTicket == reader->pendingHighlightColor->ticket &&
++            CLIPPINGS.clippingAt(0)->color == ClippingColor::LightGrey) {
++          require(millis() - editorSaveRelease < 400, "Color-only editor Save blocked returning to the reader");
++          editorReturned = true;
++        }
++        if (!reader || !CLIPPINGS.clippingAt(0) || CLIPPINGS.clippingAt(0)->color != ClippingColor::DarkGrey ||
++            highlightWrite::busy() || RenderLock::peek()) {
++          require(millis() - editorSaveRelease < 2600, "Full editor color-only commit did not complete");
++          return false;
++        }
++        require(editorReturned, "The editor did not present the reader with the revised color before storage");
++        ClippingStore reloaded;
++        require(reloaded.loadForBook(reader->epub->getPath(), reader->epub->getTitle(), reader->epub->getAuthor(), "epub") &&
++                    reloaded.clippingCount() == seedCount + 1 && reloaded.clippingAt(0)->color == ClippingColor::DarkGrey,
++                "Reopening the saved clipping store did not preserve the editor color");
++        LOG_INF("SMOKE", "Simulator smoke test passed: two rapid recolors and full-editor Save paint first and persist");
+         return true;
+       }
+     }
