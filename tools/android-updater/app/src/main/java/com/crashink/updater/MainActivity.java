@@ -2,6 +2,7 @@ package com.crashink.updater;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -36,11 +37,18 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.IOException;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Executors;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.ExecutorService;
 
 public final class MainActivity extends Activity {
@@ -58,7 +66,11 @@ public final class MainActivity extends Activity {
     private boolean accessRequestInFlight;
     private boolean updateAfterAccess;
     private boolean initialAccessRequested;
-    private Button update;
+    private static final int PICK_KEY = 41;
+    private static final int PICK_FIRMWARE = 42;
+    private Button update, importKey, removeKey, chooseFirmware;
+    private SigningKeyVault vault;
+    private Uri selectedFirmware;
     private TextView status;
     private ProgressBar bar;
 
@@ -70,6 +82,11 @@ public final class MainActivity extends Activity {
             initialAccessRequested = state.getBoolean("initialAccessRequested");
         }
         recent.addAll(AddressHistory.load(getPreferences(MODE_PRIVATE).getString("recent", "")));
+        vault = new SigningKeyVault(this);
+        if (state != null) {
+            String selected = state.getString("firmwareUri");
+            if (selected != null) selectedFirmware = Uri.parse(selected);
+        }
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
         getWindow().getDecorView().setSystemUiVisibility(0);
@@ -141,6 +158,20 @@ public final class MainActivity extends Activity {
         status.setId(R.id.status);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(layout, status, 16);
+        chooseFirmware = pickerButton("Choose firmware file", PICK_FIRMWARE);
+        importKey = pickerButton(keyLabel(), PICK_KEY);
+        removeKey = new Button(this);
+        removeKey.setAllCaps(false);
+        removeKey.setText("Remove signing key");
+        removeKey.setVisibility(vault.configured() ? View.VISIBLE : View.GONE);
+        removeKey.setOnClickListener(view -> new android.app.AlertDialog.Builder(this)
+                .setMessage("Remove the local signing key? Signed firmware files will still work.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Remove", (dialog, button) -> changeKey(null))
+                .show());
+        add(layout, chooseFirmware, 12);
+        add(layout, importKey, 4);
+        add(layout, removeKey, 4);
         scroll.addView(layout);
         setContentView(scroll);
         layout.requestFocus();
@@ -149,6 +180,60 @@ public final class MainActivity extends Activity {
                 initialAccessRequested = true;
                 requestDownloads(false);
             }
+        });
+    }
+
+    private String keyLabel() { return vault.configured() ? "Replace signing key" : "Import signing key"; }
+
+    private Button pickerButton(String text, int request) {
+        Button pick = new Button(this);
+        pick.setText(text);
+        pick.setAllCaps(false);
+        pick.setOnClickListener(view -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                    .putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try { startActivityForResult(intent, request); }
+            catch (ActivityNotFoundException missing) { status.setText("Android file picker is unavailable."); }
+        });
+        return pick;
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == PICK_KEY) changeKey(data.getData());
+        if (request == PICK_FIRMWARE) {
+            selectedFirmware = data.getData();
+            chooseFirmware.setText("Choose another firmware file");
+            status.setText("Firmware selected. Tap Update to use it.");
+        }
+    }
+
+    private void changeKey(Uri source) {
+        if (busy) return;
+        setBusy(true);
+        executor.execute(() -> {
+            String message;
+            try {
+                if (source == null) vault.remove();
+                else try (InputStream input = getContentResolver().openInputStream(source)) {
+                    vault.importFrom(input);
+                }
+                message = source == null ? "Local signing key removed."
+                        : "Signing key saved on this phone. Update will sign compatible raw firmware automatically.";
+            } catch (Exception failure) {
+                message = source == null ? "Could not remove the local signing key."
+                        : "Could not import the key. Choose the original unencrypted RSA PEM for this reader.";
+            }
+            String result = message;
+            postUi(() -> {
+                importKey.setText(keyLabel());
+                removeKey.setVisibility(vault.configured() ? View.VISIBLE : View.GONE);
+                status.setText(result);
+                setBusy(false);
+            });
         });
     }
 
@@ -225,6 +310,7 @@ public final class MainActivity extends Activity {
         else status.setText("Ready. Choose a saved IP or enter the address shown on your reader.");
     }
     @Override protected void onSaveInstanceState(Bundle state) {
+        if (selectedFirmware != null) state.putString("firmwareUri", selectedFirmware.toString());
         state.putBoolean("accessRequestInFlight", accessRequestInFlight);
         state.putBoolean("updateAfterAccess", updateAfterAccess);
         state.putBoolean("initialAccessRequested", initialAccessRequested);
@@ -234,12 +320,56 @@ public final class MainActivity extends Activity {
         busy = value;
         update.setEnabled(!value);
         address.setEnabled(!value);
+        importKey.setEnabled(!value);
+        removeKey.setEnabled(!value);
+        chooseFirmware.setEnabled(!value);
         if (value) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
     private void postUi(Runnable action) {
         runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) action.run(); });
     }
+    private boolean confirmDiscoveredRaw(String name, byte[] snapshot) {
+        CompletableFuture<Boolean> consent = new CompletableFuture<>();
+        AtomicReference<AlertDialog> dialog = new AtomicReference<>();
+        String digest;
+        try {
+            digest = FirmwareClient.hex(java.security.MessageDigest.getInstance("SHA-256").digest(snapshot));
+        } catch (java.security.GeneralSecurityException impossible) {
+            return false;
+        }
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || consent.isDone()) {
+                consent.complete(false);
+                return;
+            }
+            AlertDialog prompt = new AlertDialog.Builder(this)
+                    .setTitle("Sign and update?")
+                    .setMessage(name + "\nSHA-256: " + digest
+                            + "\n\nOnly continue if you trust this firmware file.")
+                    .setNegativeButton("Cancel", (d, button) -> consent.complete(false))
+                    .setPositiveButton("Sign & Update", (d, button) -> consent.complete(true))
+                    .create();
+            prompt.setOnDismissListener(d -> consent.complete(false));
+            dialog.set(prompt);
+            prompt.show();
+        });
+        try {
+            return consent.get(2, TimeUnit.MINUTES);
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException stopped) {
+            return false;
+        } finally {
+            consent.complete(false);
+            runOnUiThread(() -> {
+                AlertDialog prompt = dialog.get();
+                if (prompt != null && prompt.isShowing()) prompt.dismiss();
+            });
+        }
+    }
+
     private void startUpdate() {
         if (busy || accessRequestInFlight) return;
         String ip = AddressHistory.normalize(address.getText().toString());
@@ -248,7 +378,8 @@ public final class MainActivity extends Activity {
             address.requestFocus();
             return;
         }
-        if (!canReadDownloads()) {
+        Uri selectedUri = selectedFirmware;
+        if (selectedUri == null && !canReadDownloads()) {
             requestDownloads(true);
             return;
         }
@@ -262,24 +393,64 @@ public final class MainActivity extends Activity {
         setBusy(true);
         bar.setVisibility(View.VISIBLE);
         bar.setIndeterminate(true);
-        status.setText("Finding the latest signed firmware in Downloads…");
+        status.setText(selectedUri == null ? "Finding the latest compatible firmware in Downloads…" : "Checking selected firmware…");
         executor.execute(() -> {
+            File temporary = null;
             try {
-                File folder = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                File[] files = folder.listFiles(file -> file.isFile() && file.getName().toLowerCase(Locale.ROOT)
-                        .matches("crashink-.*-wifi-x4pro\\.bin"));
-                File newest = null;
-                if (files != null) {
-                    for (File file : files) {
-                        if (newest == null || file.lastModified() > newest.lastModified()
-                                || (file.lastModified() == newest.lastModified()
-                                    && file.getName().compareTo(newest.getName()) > 0)) newest = file;
+                File upload;
+                String name;
+                File selected = null;
+                if (selectedUri == null) {
+                    File folder = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    boolean canSign = vault.configured();
+                    File[] files = folder.listFiles(file -> file.isFile() && file.getName().toLowerCase(Locale.ROOT)
+                            .matches(canSign ? "crashink-.*-x4pro\\.bin" : "crashink-.*-wifi-x4pro\\.bin"));
+                    if (files != null) {
+                        for (File file : files) {
+                            if (selected == null || file.lastModified() > selected.lastModified()
+                                    || (file.lastModified() == selected.lastModified()
+                                        && file.getName().compareTo(selected.getName()) > 0)) selected = file;
+                        }
+                    }
+                    if (selected == null) throw new IOException(canSign
+                            ? "No CrASHInk X4 Pro firmware in Downloads. Choose a firmware file."
+                            : "No signed firmware in Downloads. To use a raw .bin, import the signing key.");
+                }
+                name = selected == null ? "Selected firmware" : selected.getName();
+                byte[] snapshot;
+                try (InputStream input = selected == null ? getContentResolver().openInputStream(selectedUri)
+                        : new FileInputStream(selected)) {
+                    snapshot = LocalFirmwareSigner.readBounded(input, LocalFirmwareSigner.MAX_IMAGE + 265);
+                }
+                temporary = File.createTempFile("crashink-upload-", ".bin", getCacheDir());
+                try (FileOutputStream stream = new FileOutputStream(temporary)) {
+                    if (LocalFirmwareSigner.hasSignature(snapshot)) {
+                        stream.write(snapshot);
+                    } else {
+                        if (!vault.configured())
+                            throw new IOException("Import your signing key to use raw firmware, or choose a signed .bin.");
+                        LocalFirmwareSigner.validateRaw(snapshot);
+                        // Downloads is writable by other applications. Confirm the
+                        // exact immutable snapshot, not a path we may read later.
+                        if (selectedUri == null && !confirmDiscoveredRaw(name, snapshot)) {
+                            postUi(() -> {
+                                bar.setVisibility(View.GONE);
+                                status.setText("Update cancelled. No firmware was signed or sent.");
+                            });
+                            return;
+                        }
+                        postUi(() -> status.setText("Signing firmware on this phone…"));
+                        java.security.PrivateKey key;
+                        try { key = vault.load(); }
+                        catch (Exception unavailable) {
+                            throw new IOException("The signing key cannot be used. Import the original key again.");
+                        }
+                        LocalFirmwareSigner.sign(snapshot, stream, key);
                     }
                 }
-                if (newest == null) throw new IllegalStateException("No signed CrASHInk Wi-Fi firmware in Downloads.");
-                File selected = newest;
-                FirmwareClient.install(target, selected,
-                        (stage, done, total, started) -> showProgress(selected.getName(), stage, done, total, started));
+                upload = temporary;
+                FirmwareClient.install(target, upload,
+                        (stage, done, total, started) -> showProgress(name, stage, done, total, started));
                 postUi(() -> rememberAddress(ip));
             } catch (Exception error) {
                 postUi(() -> {
@@ -287,6 +458,7 @@ public final class MainActivity extends Activity {
                     status.setText(error.getMessage() == null ? "Update failed." : error.getMessage());
                 });
             } finally {
+                if (temporary != null) temporary.delete();
                 postUi(() -> {
                     setBusy(false);
                 });
