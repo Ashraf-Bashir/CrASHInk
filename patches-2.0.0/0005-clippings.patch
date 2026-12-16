@@ -3090,7 +3090,7 @@ index 0000000000000000000000000000000000000000..069912778e70f62d77a1c5dad573bbb3
 +Path(sys.argv[2]).write_text(s[a:b])
 diff --git a/test/highlight_word_edit/ExtractOnPagePaging.py b/test/highlight_word_edit/ExtractOnPagePaging.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..74eca624bdfcd9af5e1030fc7ca1f2cb0c9e58d3
+index 0000000000000000000000000000000000000000..9887e300282cb4637686df2b87aaab5b2ddcafa3
 --- /dev/null
 +++ b/test/highlight_word_edit/ExtractOnPagePaging.py
 @@ -0,0 +1,6 @@
@@ -3098,7 +3098,7 @@ index 0000000000000000000000000000000000000000..74eca624bdfcd9af5e1030fc7ca1f2cb
 +import sys
 +s=Path(sys.argv[1]).read_text()
 +a=s.index("bool OnPageHighlightActivity::turnPage(")
-+b=s.index("void OnPageHighlightActivity::returnAction(",a)
++b=s.index("bool OnPageHighlightActivity::moveBoundaryAcrossPages(",a)
 +Path(sys.argv[2]).write_text(s[a:b])
 diff --git a/test/highlight_word_edit/ExtractOnPageRender.py b/test/highlight_word_edit/ExtractOnPageRender.py
 new file mode 100644
@@ -9946,10 +9946,10 @@ index 0000000000000000000000000000000000000000..0ff1b0816241dc13a096646735ca99ef
 +}  // namespace HighlightUndoIcon
 diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..16cd69b2804c19d4e1a6dfaa75737c696cb1487d
+index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f8c639f85
 --- /dev/null
 +++ b/src/activities/reader/OnPageHighlightActivity.cpp
-@@ -0,0 +1,1036 @@
+@@ -0,0 +1,1110 @@
 +#include "clippings/HighlightMerge.h"
 +#include "clippings/HighlightWriteTask.h"
 +#include "OnPageHighlightActivity.h"
@@ -10235,7 +10235,7 @@ index 0000000000000000000000000000000000000000..16cd69b2804c19d4e1a6dfaa75737c69
 +  return true;
 +}
 +
-+bool OnPageHighlightActivity::buildWords() {
++bool OnPageHighlightActivity::buildWords(const bool allowOffRange) {
 +  std::string text;
 +  text.reserve(std::min<size_t>(CLIPPING_TEXT_MAX, 4096));
 +  struct Context {
@@ -10280,7 +10280,7 @@ index 0000000000000000000000000000000000000000..16cd69b2804c19d4e1a6dfaa75737c69
 +  const bool intersects = std::any_of(words.get(), words.get() + wordCount, [&](const Word& word) {
 +    return word.end >= range.start && word.start <= range.end;
 +  });
-+  return ok && wordCount && (dragging.load() || intersects);
++  return ok && wordCount && (allowOffRange || dragging.load() || intersects);
 +}
 +
 +bool OnPageHighlightActivity::turnPage(const int direction) {
@@ -10336,6 +10336,79 @@ index 0000000000000000000000000000000000000000..16cd69b2804c19d4e1a6dfaa75737c69
 +  return true;
 +}
 +
++bool OnPageHighlightActivity::moveBoundaryAcrossPages(const HighlightToolbar::Action action, BoundaryStep step) {
++  using A = HighlightToolbar::Action;
++  const bool first = action == A::ExtendStart || action == A::TrimStart;
++  const auto endpoint = first ? range.start : range.end;
++  const auto previousHint = hint;
++  const auto previousOffset = pageOffset;
++  const auto previousRow = buildRow, previousToken = buildToken;
++  const auto previousCount = wordCount;
++  const auto previousTop = firstTextY.load(), previousBottom = lastTextBottom.load();
++  const bool previousMapLines = mapLines;
++  auto previousPage = std::move(page);
++  auto previousWords = std::move(words);
++  // Locate the original endpoint before changing the range. If a target cannot
++  // be mapped, keep both the old range and page instead of guessing at a word.
++  auto load = [&](const int direction) {
++    for (;;) {
++      page = pageLoader(readerContext, pageOffset + direction, hint);
++      words.reset();
++      wordCount = 0;
++      if (!page) return false;
++      pageOffset += direction;
++      bool hasText = false;
++      if (!page->forEachTextLine([](const PageTextLine& line, void* context) {
++            if (line.block && !line.isTableText && line.block->wordCount()) *static_cast<bool*>(context) = true;
++            return true;
++          }, &hasText))
++        return false;
++      if (hasText) return buildWords(true);
++    }
++  };
++  bool valid = true;
++  if (step.seekEndpoint) {
++    const int direction = step.pageDirection;
++    do {
++      valid = load(direction);
++      if (!valid) break;
++      step = boundaryStep(action);
++    } while (step.seekEndpoint && step.pageDirection == direction);
++    valid = valid && !step.seekEndpoint;
++  }
++  if (valid && step.word >= wordCount && step.pageDirection) {
++    const auto direction = step.pageDirection;
++    valid = load(direction);
++    if (valid) step.word = direction > 0 ? 0 : wordCount - 1;
++  }
++  if (valid && step.word < wordCount) {
++    const auto& word = words[step.word];
++    const int direction = (first == (action == A::ExtendStart || action == A::ExtendEnd)) ? -1 : 1;
++    const auto target = first ? word.start : word.end;
++    if ((direction < 0 ? target < endpoint : target > endpoint) && range.move(first, word.start, word.end)) {
++#if FREEINK_DEVICE_X4PRO
++      rememberDraftSourceEdge(first, word);
++#endif
++      dragFrameReady = false;
++      firstSnapshot = {};
++      lastSnapshot = {};
++      toolbar = {};
++      return true;
++    }
++  }
++  page = std::move(previousPage);
++  words = std::move(previousWords);
++  hint = previousHint;
++  pageOffset = previousOffset;
++  buildRow = previousRow;
++  buildToken = previousToken;
++  wordCount = previousCount;
++  mapLines = previousMapLines;
++  firstTextY.store(previousTop);
++  lastTextBottom.store(previousBottom);
++  return false;
++}
++
 +void OnPageHighlightActivity::returnAction(bool editor, int x, int y) {
 +  setResult(HighlightPageAction{editor, static_cast<uint16_t>(index), x, y});
 +  finish();
@@ -10388,21 +10461,28 @@ index 0000000000000000000000000000000000000000..16cd69b2804c19d4e1a6dfaa75737c69
 +  const bool first = action == A::ExtendStart || action == A::TrimStart;
 +  const bool extend = action == A::ExtendStart || action == A::ExtendEnd;
 +  const auto endpoint = first ? range.start : range.end;
++  const bool canPage = pageLoader && readerContext;
++  if (canPage) {
++    if (endpoint < words[0].start) return {wordCount, -1, true};
++    if (endpoint > words[wordCount - 1].end) return {wordCount, 1, true};
++  }
++  const int direction = first == extend ? -1 : 1;
++  const bool moreText = direction < 0 ? endpoint > 0 : endpoint + 1 < original.total;
++  const auto canCrossEdge = canPage && moreText && (extend || (first ? range.end > words[wordCount - 1].end : range.start < words[0].start));
 +  size_t edge = std::lower_bound(words.get(), words.get() + wordCount, endpoint,
 +                                [](const Word& word, uint32_t offset) { return word.end < offset; }) - words.get();
 +  if (edge == wordCount || words[edge].start > endpoint) return unavailable;
 +  // Go to the next layout token, never to the other piece of a word
 +  // split at the original selection boundary.
-+  const int direction = first == extend ? -1 : 1;
 +  const auto token = words[edge].token;
 +  if (direction < 0) {
 +    while (edge && words[edge - 1].token == token) --edge;
-+    if (!edge) return extend && pageLoader && readerContext && endpoint ? BoundaryStep{wordCount, -1} : unavailable;
++    if (!edge) return canCrossEdge ? BoundaryStep{wordCount, -1} : unavailable;
 +    --edge;
 +  } else {
 +    while (edge + 1 < wordCount && words[edge + 1].token == token) ++edge;
 +    if (edge + 1 == wordCount)
-+      return extend && pageLoader && readerContext && endpoint + 1 < original.total ? BoundaryStep{wordCount, 1} : unavailable;
++      return canCrossEdge ? BoundaryStep{wordCount, 1} : unavailable;
 +    ++edge;
 +  }
 +  const auto targetToken = words[edge].token;
@@ -10446,6 +10526,8 @@ index 0000000000000000000000000000000000000000..16cd69b2804c19d4e1a6dfaa75737c69
 +
 +void OnPageHighlightActivity::closePopup(const bool share, const std::optional<ClippingColor> color) {
 +  if (!rangeChanged()) {
++    if (pageOffset)
++      setResult(HighlightPageAction{false, static_cast<uint16_t>(index), 0, 0, pageOffset, true});
 +    if (share) workflowy::shareClippings(index);
 +    finish();
 +    return;
@@ -10599,7 +10681,7 @@ index 0000000000000000000000000000000000000000..16cd69b2804c19d4e1a6dfaa75737c69
 +  unsigned long held = 0;
 +  if (mappedInput.isScreenTouchTapCandidate(x, y, held) && held >= HighlightTouchPolicy::SelectionHoldMs &&
 +      !toolbar.indexAt(x, y).has_value()) {
-+    if (rangeChanged()) closePopup();
++    if (rangeChanged() || pageOffset) closePopup();
 +    else returnAction(false, x, y);
 +    return;
 +  }
@@ -10665,15 +10747,7 @@ index 0000000000000000000000000000000000000000..16cd69b2804c19d4e1a6dfaa75737c69
 +          rememberDraftSourceEdge(first, word);
 +#endif
 +        }
-+      } else if (step.pageDirection) {
-+        activeEdge = first ? 0 : 1;
-+        dragging.store(true); // let the existing exact mapper accept the neighboring page
-+        const bool turned = turnPage(step.pageDirection);
-+        dragging.store(false);
-+        waitForPageMotion.store(false);
-+        activeEdge = -1;
-+        if (!turned) break;
-+      } else {
++      } else if (!step.pageDirection || !moveBoundaryAcrossPages(action, step)) {
 +        break;
 +      }
 +      failed = false;
@@ -10988,10 +11062,10 @@ index 0000000000000000000000000000000000000000..16cd69b2804c19d4e1a6dfaa75737c69
 +}
 diff --git a/src/activities/reader/OnPageHighlightActivity.h b/src/activities/reader/OnPageHighlightActivity.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b930effb8b25e22d87edc6ed498c3df4d0f54f0
+index 0000000000000000000000000000000000000000..a8cebf082daaffde7aeee09353bf28d67b8ab6f4
 --- /dev/null
 +++ b/src/activities/reader/OnPageHighlightActivity.h
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,122 @@
 +#pragma once
 +#include <Epub.h>
 +#include <Epub/Page.h>
@@ -11105,10 +11179,12 @@ index 0000000000000000000000000000000000000000..4b930effb8b25e22d87edc6ed498c3df
 +  struct BoundaryStep {
 +    size_t word;
 +    int pageDirection = 0;
++    bool seekEndpoint = false;
 +  };
 +  BoundaryStep boundaryStep(HighlightToolbar::Action action) const;
 +  bool shareAfterSave = false;
-+  bool buildWords();
++  bool moveBoundaryAcrossPages(HighlightToolbar::Action action, BoundaryStep step);
++  bool buildWords(bool allowOffRange = false);
 +  bool visitLine(const PageTextLine& line, bool measure, std::string& text);
 +  void returnAction(bool editor, int x = 0, int y = 0);
 +};
@@ -12410,7 +12486,7 @@ index 0000000000000000000000000000000000000000..dd2504c0212c073c30da0f63ed34a9da
 +
 +}  // namespace highlightWrite
 diff --git a/src/simulator/ClippingSelectionSmokeTest.cpp b/src/simulator/ClippingSelectionSmokeTest.cpp
-index 994efafd7b7c4efb68926078ecaef859c7a31344..83f6998b3cefc37ec4cc42b198a1ff5a89cb3ee0 100644
+index 994efafd7b7c4efb68926078ecaef859c7a31344..89e47fda515dc19a4311f4095e9305193841f362 100644
 --- a/src/simulator/ClippingSelectionSmokeTest.cpp
 +++ b/src/simulator/ClippingSelectionSmokeTest.cpp
 @@ -17,9 +17,15 @@
@@ -12438,10 +12514,138 @@ index 994efafd7b7c4efb68926078ecaef859c7a31344..83f6998b3cefc37ec4cc42b198a1ff5a
            "Could not save stable highlight");
    // Exercise the actual saved format before reflowing the passage.
    CLIPPINGS.unload();
-@@ -396,6 +402,1094 @@ void ClippingSelectionSmokeTest::verifySavedHighlightSpacing(EpubReaderActivity&
+@@ -396,6 +402,1222 @@ void ClippingSelectionSmokeTest::verifySavedHighlightSpacing(EpubReaderActivity&
  }
  
  bool ClippingSelectionSmokeTest::tick() {
++#if FREEINK_DEVICE_X4PRO
++  if (std::getenv("CROSSINK_SIM_CROSS_PAGE_HIGHLIGHT_BUTTONS")) {
++    using A = HighlightToolbar::Action;
++    static constexpr A actions[] = {A::TrimEnd, A::TrimStart, A::ExtendEnd, A::ExtendStart, A::TrimEnd};
++    static size_t edit = 0;
++    static unsigned stage = 0;
++    static unsigned long releasedAt = 0;
++    static int x, y;
++    static uint32_t revision = 0, expectedSourceEnd = 0;
++    static OnPageHighlightRange before{};
++    static constexpr uint16_t EndPage = 2;
++    auto* active = activityManager.simulatorCurrentActivity();
++    auto* reader = dynamic_cast<EpubReaderActivity*>(active);
++    auto* popup = dynamic_cast<OnPageHighlightActivity*>(active);
++    if (RenderLock::peek()) return false;
++    mappedInputManager.simulatorClearInputFrame();
++    if (stage == 0) {
++      if (!reader || !reader->section) return false;
++      require(reader->section->pageCount > EndPage, "Fixture must paginate to at least three pages");
++      SETTINGS.touchReaderControls = 1;
++      SETTINGS.disableReaderTouchscreen = 0;
++      size_t wordCount = 0;
++      uint16_t firstOrdinal = 0;
++      uint32_t sourceStart = UINT32_MAX, sourceEnd = UINT32_MAX;
++      std::string passage;
++      {
++        RenderLock lock;
++        for (uint16_t index = 0; index <= EndPage; ++index) {
++          auto page = reader->section->loadPage(index);
++          require(page != nullptr, "Could not load cross-page fixture");
++          std::vector<std::pair<std::string, std::pair<uint32_t, uint32_t>>> words;
++          require(page->forEachTextLine([](const PageTextLine& line, void* context) {
++            if (!line.block || line.isTableText) return true;
++            auto& out = *static_cast<decltype(words)*>(context);
++            for (uint16_t i = 0; i < line.block->wordCount(); ++i) {
++              const auto source = line.block->wordSourceRange(i);
++              if (source.valid()) out.push_back({line.block->wordText(i), {source.start, source.end}});
++            }
++            return true;
++          }, &words) && words.size() > 5, "Fixture page has too few mapped words");
++          const auto start = index == 0 ? words.size() - 3 : 0;
++          const auto end = index == EndPage ? 4 : words.size();
++          if (index == 0) {
++            firstOrdinal = static_cast<uint16_t>(start);
++            sourceStart = words[start].second.first;
++          } else if (index == EndPage) {
++            sourceEnd = words[end - 1].second.second;
++            expectedSourceEnd = words[end - 2].second.second;
++          }
++          for (size_t i = start; i < end; ++i) {
++            if (!passage.empty()) passage += ' ';
++            passage += words[i].first;
++            ++wordCount;
++          }
++        }
++        require(CLIPPINGS.addClipping(reader->currentSpineIndex, 0, EndPage, reader->section->pageCount,
++                    firstOrdinal, 3, wordCount, "Fixture", UINT16_MAX, passage, UINT16_MAX,
++                    clippingWordLayoutSignature(reader->section->layoutSignature()), nullptr,
++                    ClippingColor::LightGrey, sourceStart, sourceEnd) == ClippingStore::AddResult::Added,
++                "Could not seed a three-page highlight");
++      }
++      revision = CLIPPINGS.contentRevision();
++      reader->showOnPageHighlight(0);
++      ++stage;
++      return false;
++    }
++    if (stage == 4) {
++      if (!reader || highlightWrite::busy()) return false;
++      const auto* clip = CLIPPINGS.clippingAt(0);
++      require(clip && clip->startPage == 0 && clip->endPage == EndPage &&
++                  reader->section->currentPage == EndPage &&
++                  clip->sourceEnd == expectedSourceEnd && CLIPPINGS.contentRevision() == revision + 1,
++              "Closing did not save the exact trimmed range or keep its destination page");
++      LOG_INF("SMOKE", "Simulator smoke test passed: touch clipping actions, all four off-page boundary buttons and saved jump");
++      return true;
++    }
++    if (!popup || !popup->ready || popup->ignoreOpeningRelease || !popup->toolbar.count) return false;
++    const auto action = actions[edit];
++    const bool first = action == A::TrimStart || action == A::ExtendStart;
++    const bool extend = action == A::ExtendStart || action == A::ExtendEnd;
++    if (stage == 1) {
++      if (!edit) {
++        // Simulated taps do not supply the GPIO release that clears the
++        // overlay's opening-contact suppression on a physical reader.
++        mappedInputManager.simulatorInjectTouchDown(0, 0);
++        mappedInputManager.suppressCurrentTouchContact();
++        mappedInputManager.simulatorInjectTouchRelease(0, 0);
++        mappedInputManager.simulatorClearInputFrame();
++      }
++      const auto step = popup->boundaryStep(action);
++      require(step.seekEndpoint && step.pageDirection == (first ? -1 : 1), "Off-page boundary button is unavailable");
++      before = popup->range;
++      const auto slot = popup->toolbar.find(action);
++      require(slot.has_value(), "Cross-page boundary button missing");
++      const auto button = popup->toolbar.button(*slot);
++      x = button.x + button.width / 2;
++      y = button.y + button.height / 2;
++      mappedInputManager.simulatorInjectTouchDown(x, y);
++      ++stage;
++    } else if (stage == 2) {
++      mappedInputManager.simulatorInjectTouchRelease(x, y);
++      releasedAt = millis();
++      ++stage;
++    } else {
++      if (popup->range.start == before.start && popup->range.end == before.end) {
++        require(millis() - releasedAt < 2000, "Off-page toolbar tap did not change the draft");
++        return false;
++      }
++      if (popup->paintedRange.start != popup->range.start || popup->paintedRange.end != popup->range.end) return false;
++      require(popup->pageOffset == (first ? 0 : EndPage) && (first ? popup->firstHandle.width : popup->lastHandle.width),
++              "Toolbar press did not show the edited boundary page");
++      require(first ? popup->range.end == before.end && (extend ? popup->range.start < before.start
++                                                                : popup->range.start > before.start)
++                    : popup->range.start == before.start && (extend ? popup->range.end > before.end
++                                                                    : popup->range.end < before.end),
++              "Toolbar press did not move only the requested endpoint");
++      require(CLIPPINGS.contentRevision() == revision && !highlightWrite::busy(),
++              "Boundary preview was prematurely persisted");
++      if (++edit < std::size(actions)) {
++        stage = 1;
++      } else {
++        mappedInputManager.simulatorInjectRelease(MappedInputManager::Button::Back);
++        stage = 4;
++      }
++    }
++    return false;
++  }
++#endif
 +#if FREEINK_DEVICE_X4PRO
 +  if (std::getenv("CROSSINK_SIMULATOR_CRASHINK_HIGHLIGHT_STYLES")) {
 +    static int stage = 0, x = 0, y = 0, page = -1, spine = -1;
@@ -14980,10 +15184,10 @@ index 0000000000000000000000000000000000000000..d5408339f100a0746a937aab4916152b
 +}
 diff --git a/test/highlight_word_edit/OnPageHighlightActionsTest.cpp b/test/highlight_word_edit/OnPageHighlightActionsTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..1386954c29de4f28e2a617d64f2428d806a8d405
+index 0000000000000000000000000000000000000000..a46c484126cb4a10c972d48486b60528b781540f
 --- /dev/null
 +++ b/test/highlight_word_edit/OnPageHighlightActionsTest.cpp
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,254 @@
 +static unsigned long nowMs=0;
 +static unsigned long millis(){return nowMs;}
 +#include <algorithm>
@@ -15048,8 +15252,9 @@ index 0000000000000000000000000000000000000000..1386954c29de4f28e2a617d64f2428d8
 + struct StaticWords { Word* data; Word* get() const{return data;} Word& operator[](size_t i) const{return data[i];} } words{wordsRaw};
 + OnPageHighlightActivity() {for(size_t i=0;i<5;++i) words[i].token=i;}
 + void* readerContext=nullptr; void* pageLoader=nullptr;
-+ struct BoundaryStep{size_t word; int pageDirection=0;};
++ struct BoundaryStep{size_t word; int pageDirection=0; bool seekEndpoint=false;};
 + BoundaryStep boundaryStep(HighlightToolbar::Action) const;
++ bool moveBoundaryAcrossPages(HighlightToolbar::Action, BoundaryStep step) { return turnPage(step.pageDirection); }
 + bool rangeChanged() const { return range.start!=saved.start || range.end!=saved.end; }
 + bool shareAfterSave=false;
 + size_t wordCount=5,index=3;uint16_t spine=0;
@@ -15239,7 +15444,7 @@ index 0000000000000000000000000000000000000000..1386954c29de4f28e2a617d64f2428d8
 +}
 diff --git a/test/highlight_word_edit/OnPageMappingTest.cpp b/test/highlight_word_edit/OnPageMappingTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a91fe638f607c7a6672c50289a8fd0949dd3f8e
+index 0000000000000000000000000000000000000000..7afe547a95956bb225489cbcbc6aa7efa1cba03d
 --- /dev/null
 +++ b/test/highlight_word_edit/OnPageMappingTest.cpp
 @@ -0,0 +1,98 @@
@@ -15300,7 +15505,7 @@ index 0000000000000000000000000000000000000000..3a91fe638f607c7a6672c50289a8fd09
 + bool ready=false,failed=false,mapLines=false,fallback=false;uint32_t originalChapterLength=0;
 + std::atomic<bool>dragging{false};std::atomic<int>firstTextY{0},lastTextBottom{0};
 + void requestUpdate(){}void returnAction(bool editor){fallback=editor;}
-+ void onEnter();void loadSavedRange();bool visitLine(const PageTextLine&,bool,std::string&);bool buildWords();
++ void onEnter();void loadSavedRange(bool openFallbackEditor = true);bool visitLine(const PageTextLine&,bool,std::string&);bool buildWords(bool allowOffRange = false);
 +};
 +#include "OnPageMapping.inc"
 +OnPageHighlightActivity fixture(const std::string& html,std::vector<TextBlock> blocks,const std::string& quote)=delete;
