@@ -1,0 +1,804 @@
+diff --git a/src/activities/ActivityResult.h b/src/activities/ActivityResult.h
+index 8e34ef8..9592425 100644
+--- a/src/activities/ActivityResult.h
++++ b/src/activities/ActivityResult.h
+@@ -2,6 +2,7 @@
+ 
+ #include <cstdint>
+ #include <functional>
++#include <optional>
+ #include <string>
+ #include <type_traits>
+ #include <utility>
+@@ -164,6 +165,14 @@ struct HighlightPageAction {
+   uint8_t requestedColor = 0;
+   enum class Operation : uint8_t { None, Undo, Delete };
+   Operation operation = Operation::None;
++  // A just-created quote has no store index until its Add job publishes.
++  uint32_t creationTicket = 0;
++  struct DraftRange {
++    uint32_t start, end, total;  // strict chapter text, inclusive end
++    bool loose, ambiguous;
++    uint32_t sourceStart, sourceEnd;  // optional verified page-source endpoints
++  };
++  std::optional<DraftRange> draftRange;
+ #endif
+ };
+ 
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 854f2b1..3d88ed5 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -6330,6 +6330,7 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+           RenderLock lock(*this);
+           writeHighlightPage = clippingTouchPage();
+           writeHighlightMenuOpened = false;
++          requestedCreationColor.reset();
+           writeHighlightTicket = highlightWrite::submit(std::move(save));
+           if (writeHighlightTicket) {
+             writeHighlightPreview.emplace(metadata);
+@@ -6417,6 +6418,50 @@ void EpubReaderActivity::queueHighlightRecolor(size_t index, ClippingColor reque
+     freshClippingTouch = FreshClippingTouch{clippingTouchPage(), static_cast<uint32_t>(millis()), std::nullopt};
+ }
+ 
++void EpubReaderActivity::recolorPendingCreation(uint32_t ticket, ClippingColor requested) {
++  {
++    RenderLock lock(*this);
++    if (!ticket || ticket != writeHighlightTicket || !writeHighlightPreview) return;
++    requestedCreationColor = requested;
++  }
++  // An Add may already have published while the popup kept us suspended.
++  pollHighlightWrite();
++}
++
++void EpubReaderActivity::queueAdjustedRecolor(const HighlightPageAction& action) {
++  pollHighlightWrite();
++  RenderLock lock(*this);
++  const auto* saved = CLIPPINGS.clippingAt(action.clippingIndex);
++  if (!saved || !action.draftRange || saved->spineIndex != currentSpineIndex) {
++    showHighlightError(tr(STR_CLIPPING_FAILED));
++    return;
++  }
++  const auto& range = *action.draftRange;
++  const auto requested = static_cast<ClippingColor>(action.requestedColor);
++  const auto ticket = highlightWrite::submitColorAfterPresentation(
++      action.clippingIndex, requested, XPathTextLocation{range.start, range.end, range.total, range.loose, range.ambiguous});
++  if (!ticket) {
++    showHighlightError(tr(STR_CLIPPING_FAILED));
++    return;
++  }
++  auto preview = *saved;
++  preview.color = requested;
++  const bool exactSource = !range.loose && !range.ambiguous &&
++      range.sourceStart < range.sourceEnd && range.sourceEnd != UINT32_MAX &&
++      (!clippingHasSourceRange(*saved) || (range.sourceEnd > saved->sourceStart && range.sourceStart < saved->sourceEnd));
++  if (exactSource) {
++    preview.sourceStart = range.sourceStart;
++    preview.sourceEnd = range.sourceEnd;
++  }
++  // Older imported clippings may have no provable source positions; tint
++  // their saved geometry immediately rather than guessing a new boundary.
++  pendingAdjustColor = PendingAdjustColor{
++      ticket, CLIPPINGS.contentRevision(), action.clippingIndex, CLIPPINGS.clippingCount(), preview, exactSource};
++  if (section && section->pageCount > 0)
++    section->currentPage = std::clamp(section->currentPage + action.pageOffset, 0, section->pageCount - 1);
++  onUserInput();
++}
++
+ bool EpubReaderActivity::sameClippingViewport(const ClippingTouchPage& first,
+                                              const ClippingTouchPage& second) const {
+   return first.spine == second.spine && first.page == second.page && first.layout == second.layout;
+@@ -6551,12 +6596,41 @@ void EpubReaderActivity::pollHighlightWrite() {
+       }
+     }
+   }
++  if (pendingAdjustColor) {
++    if (const auto adjusted = highlightWrite::takeResult(pendingAdjustColor->ticket)) {
++      RenderLock lock(*this);
++      const auto preview = *std::exchange(pendingAdjustColor, std::nullopt);
++      if (adjusted->status != ClippingStore::AddResult::Added) {
++        showHighlightError(tr(STR_CLIPPING_FAILED));
++      } else {
++        const auto page = clippingTouchPage();
++        const auto* saved = CLIPPINGS.clippingAt(adjusted->index);
++        auto before = page;
++        before.revision = preview.revision;
++        if (preview.exactSource && saved && page.revision == preview.revision + 1 &&
++            adjusted->index == preview.index && CLIPPINGS.clippingCount() == preview.originalCount &&
++            saved->sourceStart == preview.preview.sourceStart && saved->sourceEnd == preview.preview.sourceEnd &&
++            saved->color == preview.preview.color && paintedClippingTouchPage == before &&
++            paintedHighlightColorTicket == preview.ticket) {
++          // The same exact range and shade are already on screen. Existing
++          // hit bounds are valid at the new revision; no second panel refresh.
++          paintedClippingTouchPage = page;
++        } else {
++          requestUpdate();  // A merge or an unverified preview can change geometry/indexes.
++        }
++        if (mappedInput.hasTouch() && SETTINGS.touchReaderControls && page.page >= 0)
++          freshClippingTouch = FreshClippingTouch{page, static_cast<uint32_t>(millis()), std::nullopt};
++      }
++    }
++  }
+   if (!writeHighlightTicket) return;
+   const auto published = highlightWrite::publishedResult(writeHighlightTicket);
+   if (published && published->status == ClippingStore::AddResult::Added) {
+     RenderLock lock(*this, RenderLock::Mode::Try);
+     if (!lock.ownsLock()) return;
+     if (writeHighlightPreview) {
++      const auto expectedColor = requestedCreationColor.value_or(writeHighlightPreview->color);
++      const auto requested = std::exchange(requestedCreationColor, std::nullopt);
+       writeHighlightPreview.reset();
+       const auto page = clippingTouchPage();
+       const auto nextRevision = writeHighlightPage.revision + 1;
+@@ -6565,8 +6639,28 @@ void EpubReaderActivity::pollHighlightWrite() {
+          page.spine == paintedClippingTouchPage.spine && page.page == paintedClippingTouchPage.page &&
+          page.layout == paintedClippingTouchPage.layout;
+       const auto end = currentPageClippingTouchTargets.begin() + currentPageClippingTouchTargetCount;
+-      const bool reusedPreview = sameFrame && std::any_of(currentPageClippingTouchTargets.begin(), end,
+-          [](const ClippingTouchTarget& target) { return target.clippingIndex == pendingClippingTouchIndex; });
++      const bool reusedPreview = sameFrame && paintedCreationColor == expectedColor &&
++          std::any_of(currentPageClippingTouchTargets.begin(), end,
++              [](const ClippingTouchTarget& target) { return target.clippingIndex == pendingClippingTouchIndex; });
++      if (requested) {
++        // Use the canonical surviving index, including when Add merged with
++        // a neighbour. Its range is now durable even if the color write fails.
++        const auto* saved = page.revision == nextRevision ? CLIPPINGS.clippingAt(published->index) : nullptr;
++        if (!saved) {
++          showHighlightError(tr(STR_CLIPPING_FAILED));
++        } else if (saved->color != *requested) {
++          const auto ticket = highlightWrite::submitColorAfterPresentation(published->index, *requested);
++          if (!ticket) {
++            showHighlightError(tr(STR_CLIPPING_FAILED));
++          } else {
++            pendingHighlightColor = PendingHighlightColor{ticket, page.revision, published->index, *requested};
++            if (reusedPreview) {
++              paintedHighlightColorTicket = ticket;
++              highlightWrite::colorPresented(ticket);
++            }
++          }
++        }
++      }
+       if (reusedPreview) {
+         // A single sorted insertion shifts later durable indexes. The
+         // visible draft itself matches these exact committed endpoints and
+@@ -6594,6 +6688,7 @@ void EpubReaderActivity::pollHighlightWrite() {
+       {
+         RenderLock lock(*this);
+         writeHighlightPreview.reset();
++        requestedCreationColor.reset();
+       }
+       freshClippingTouch.reset();
+       showHighlightError(result->status == Status::LimitReached ? tr(STR_CLIPPING_LIMIT_REACHED)
+@@ -7846,6 +7941,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
+   paintedClippingTouchPage = {};
+ #if FREEINK_DEVICE_X4PRO
+   paintedHighlightColorTicket = 0;
++  paintedCreationColor.reset();
+   paintedDeleteHighlightTicket = 0;
+ #endif
+ #endif
+@@ -10378,7 +10474,7 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex,
+     hint = section->pageCount > 1 ? static_cast<float>(section->currentPage) / (section->pageCount - 1) : -1.0f;
+   }
+   if (!page && !cachedBounds) return;
+-  // One modal page and <=28 KiB geometry, owned only during adjustment. The
++  // One modal page and <=36 KiB geometry, owned only during adjustment. The
+   // object itself is small; allocation must remain fallible on C3 devices.
+   auto editor = makeUniqueNoThrow<OnPageHighlightActivity>(
+       renderer, mappedInput, epub, std::move(page), clippingIndex, layout.marginLeft, layout.marginTop, hint, this,
+@@ -10395,7 +10491,7 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex,
+   if (cachedBounds || savedFallbackBounds) {
+     const auto* saved = !draft ? CLIPPINGS.clippingAt(clippingIndex) : nullptr;
+     if (!draft && !saved) return;
+-    auto color = draft ? writeHighlightPreview->color : saved->color;
++    auto color = draft ? requestedCreationColor.value_or(writeHighlightPreview->color) : saved->color;
+     if (quickExisting && pendingHighlightColor->index == clippingIndex) color = pendingHighlightColor->color;
+     editor->openProvisional({quickExisting ? pendingHighlightColor->ticket : draft ? writeHighlightTicket : 0,
+                              {provisionalTarget->x, provisionalTarget->y, provisionalTarget->width,
+@@ -10432,7 +10528,12 @@ void EpubReaderActivity::showOnPageHighlight(const size_t clippingIndex,
+         return;
+       }
+       if (action->recolor) {
+-        queueHighlightRecolor(action->clippingIndex, static_cast<ClippingColor>(action->requestedColor));
++        if (action->creationTicket)
++          recolorPendingCreation(action->creationTicket, static_cast<ClippingColor>(action->requestedColor));
++        else if (action->draftRange)
++          queueAdjustedRecolor(*action);
++        else
++          queueHighlightRecolor(action->clippingIndex, static_cast<ClippingColor>(action->requestedColor));
+         resumeReadingPaceTimer("highlight_recolor");
+         requestUpdate();
+         return;
+@@ -10723,6 +10824,8 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+ #endif
+ #if FREEINK_DEVICE_X4PRO
+   const auto viewport = clippingTouchPage();
++  const auto* adjusted = pendingAdjustColor && viewport.revision == pendingAdjustColor->revision &&
++      currentSpineIndex == pendingAdjustColor->preview.spineIndex ? &*pendingAdjustColor : nullptr;
+   if (!undoHighlightTicket && !deleteHighlightTicket && lastHighlightPaint) {
+     const auto beforeRevision = CLIPPINGS.highlightUndoBeforeRevision();
+     if (beforeRevision && lastHighlightPaint->page.revision == *beforeRevision &&
+@@ -10758,10 +10861,11 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+   }
+   if (!prepared->ready) collectClippingPageMatches(page, *prepared, false);
+ #if FREEINK_DEVICE_X4PRO
+-  if (previewDelete && !undoPreview) {
++  if ((previewDelete || (adjusted && adjusted->exactSource)) && !undoPreview) {
+     fallback = *prepared;
++    const auto replaced = previewDelete ? pendingDeleteHighlightIndex : adjusted->index;
+     for (size_t i = 0; i < fallback.count; ++i) {
+-      if (fallback.clippingIndices[i] != pendingDeleteHighlightIndex) continue;
++      if (fallback.clippingIndices[i] != replaced) continue;
+       for (size_t j = i + 1; j < fallback.count; ++j) {
+         fallback.clippingIndices[j - 1] = fallback.clippingIndices[j];
+         fallback.matches[j - 1] = fallback.matches[j];
+@@ -10769,6 +10873,13 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+       --fallback.count;
+       break;
+     }
++    if (adjusted && adjusted->exactSource && fallback.count < fallback.matches.size()) {
++      ClippingPageMatch draft;
++      if (findClippingSourceRangeOnPage(page, adjusted->preview, draft)) {
++        fallback.matches[fallback.count] = draft;
++        fallback.clippingIndices[fallback.count++] = adjusted->index;
++      }
++    }
+     prepared = &fallback;
+   }
+   if (pending && section->pageCount > 0 && section->pageCount <= UINT16_MAX &&
+@@ -10798,6 +10909,14 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+ #if FREEINK_DEVICE_X4PRO
+     if (undoPreview || clip) {
+       auto color = undoPreview ? undoPreview->colors[i] : clip->color;
++      if (matchClippingIndices[i] == pendingClippingTouchIndex) {
++        color = requestedCreationColor.value_or(color);
++        paintedCreationColor = color;
++      }
++      if (adjusted && matchClippingIndices[i] == adjusted->index) {
++        color = adjusted->preview.color;
++        paintedHighlightColorTicket = adjusted->ticket;
++      }
+       if (pendingHighlightColor && pendingHighlightColor->index == matchClippingIndices[i] &&
+           (pendingHighlightColor->revision == CLIPPINGS.contentRevision() ||
+            highlightWrite::colorPreviewMatches(pendingHighlightColor->ticket, CLIPPINGS.contentRevision()))) {
+@@ -10818,7 +10937,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+     undoPreviewPaintedTicket = undoHighlightTicket;
+     LOG_DBG("CLIP", "Undo painted from prior viewport before reindexing");
+   }
+-  if (!pending && !undoHighlightTicket)
++  if (!pending && !adjusted && !undoHighlightTicket)
+     lastHighlightPaint = UndoHighlightPaint{viewport, *prepared, colors};
+ #endif
+   if (matchCount == 0) return false;
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index e8f58f6..8b843c4 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -441,6 +441,14 @@ class EpubReaderActivity final : public Activity {
+   static constexpr size_t pendingClippingTouchIndex = SIZE_MAX - 1;
+   ClippingTouchPage writeHighlightPage{};
+   bool writeHighlightMenuOpened = false;
++  std::optional<ClippingColor> requestedCreationColor, paintedCreationColor;  // RenderLock
++  struct PendingAdjustColor {
++    uint32_t ticket, revision;
++    size_t index, originalCount;
++    Clipping preview;
++    bool exactSource;
++  };
++  std::optional<PendingAdjustColor> pendingAdjustColor;  // RenderLock
+   struct PendingHighlightColor {
+     uint32_t ticket, revision;
+     size_t index;
+@@ -453,6 +461,8 @@ class EpubReaderActivity final : public Activity {
+   void pollHighlightWrite();
+   void showHighlightError(const char* notice);
+   void queueHighlightRecolor(size_t index, ClippingColor requested);
++  void queueAdjustedRecolor(const HighlightPageAction& action);
++  void recolorPendingCreation(uint32_t ticket, ClippingColor requested);
+ #endif
+ 
+ #endif
+diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
+index 0c956bb..41d7c78 100644
+--- a/src/activities/reader/OnPageHighlightActivity.cpp
++++ b/src/activities/reader/OnPageHighlightActivity.cpp
+@@ -159,6 +159,10 @@ void OnPageHighlightActivity::loadSavedRange(bool openFallbackEditor) {
+     }
+   }
+   range = saved = {original.start, original.end};
++#if FREEINK_DEVICE_X4PRO
++  draftSourceStart = clip ? clip->sourceStart : UINT32_MAX;
++  draftSourceEnd = clip ? clip->sourceEnd : UINT32_MAX;
++#endif
+   text.clear();
+   text.shrink_to_fit();
+   ready = ready && buildWords();
+@@ -221,6 +225,17 @@ bool OnPageHighlightActivity::visitLine(const PageTextLine& line, bool measure,
+         return width;
+       };
+       const uint16_t tokenIndex = buildToken++;
++#if FREEINK_DEVICE_X4PRO
++      const auto source = block.wordSourceRange(i);
++      const auto characters = [&](size_t end) {
++        return static_cast<uint32_t>(std::count_if(token.begin(), token.begin() + end, [](unsigned char ch) {
++          return (ch & 0xC0) != 0x80;
++        }));
++      };
++      // NFC expansion, generated text, and other non-one-to-one mappings
++      // must not invent a physical source position for a partial word.
++      const bool exactSource = source.valid() && characters(token.size()) == source.end - source.start;
++#endif
+       forEachHighlightWordSlice(token, original.total, saved.start, saved.end,
+           [](std::string_view glyph) { return ChapterXPathResolver::strictTextLength(std::string(glyph)); },
+           [&](size_t first, size_t end, uint32_t start, uint32_t last) {
+@@ -240,6 +255,14 @@ bool OnPageHighlightActivity::visitLine(const PageTextLine& line, bool measure,
+             word.rtl = rtl;
+             word.start = start;
+             word.end = last;
++#if FREEINK_DEVICE_X4PRO
++            if (source.valid()) {
++              if (first == 0) word.sourceStart = source.start;
++              else if (exactSource) word.sourceStart = source.start + characters(first);
++              if (end == token.size()) word.sourceEnd = source.end;
++              else if (exactSource) word.sourceEnd = source.start + characters(end);
++            }
++#endif
+           });
+       original.total += length;
+     }
+@@ -264,7 +287,7 @@ bool OnPageHighlightActivity::buildWords() {
+   const uint32_t pageLength = ChapterXPathResolver::strictTextLength(text);
+   mapLines = !ChapterXPathResolver::locateText(book, spine, text, hint, pageLocation) || pageLocation.loose ||
+              pageLocation.end - pageLocation.start + 1 != pageLength;
+-  // Activity-lifetime page geometry: <=1024 words (~28 KiB), too large for
++  // Activity-lifetime page geometry: <=1024 words (up to ~36 KiB), too large for
+   // the task stack. Fallible and allocated once, never while dragging/rendering.
+   // The two saved endpoints can each split one layout word.
+   words = makeUniqueNoThrow<Word[]>(wordCount + 2);
+@@ -319,7 +342,14 @@ bool OnPageHighlightActivity::turnPage(const int direction) {
+     valid = candidate.move(activeEdge == 0, boundary.start, boundary.end) ||
+             (candidate.start == range.start && candidate.end == range.end &&
+              (activeEdge == 0 ? boundary.start == range.start : boundary.end == range.end));
+-    if (valid) range = candidate;
++    if (valid) {
++#if FREEINK_DEVICE_X4PRO
++      const bool first = activeEdge == 0;
++      if ((first ? range.start : range.end) != (first ? candidate.start : candidate.end))
++        rememberDraftSourceEdge(first, boundary);
++#endif
++      range = candidate;
++    }
+   }
+   if (!valid) {
+     page = std::move(previousPage);
+@@ -369,8 +399,21 @@ void OnPageHighlightActivity::updateDrag() {
+     const int distance = std::max({r.x - x, 0, x - (r.x + std::max(0, r.width - 1))});
+     if (distance < nearestX) { nearestX = distance; best = i; }
+   }
+-  if (best < wordCount) range.move(activeEdge == 0, words[best].start, words[best].end);
++  if (best < wordCount) {
++    const bool first = activeEdge == 0;
++    if (range.move(first, words[best].start, words[best].end)) {
++#if FREEINK_DEVICE_X4PRO
++      rememberDraftSourceEdge(first, words[best]);
++#endif
++    }
++  }
++}
++
++#if FREEINK_DEVICE_X4PRO
++void OnPageHighlightActivity::rememberDraftSourceEdge(const bool first, const Word& word) {
++  (first ? draftSourceStart : draftSourceEnd) = first ? word.sourceStart : word.sourceEnd;
+ }
++#endif
+ 
+ OnPageHighlightActivity::BoundaryStep OnPageHighlightActivity::boundaryStep(
+     const HighlightToolbar::Action action) const {
+@@ -492,7 +535,9 @@ void OnPageHighlightActivity::loop() {
+   }
+ #endif
+   int x = 0, y = 0;
+-  if (dragging.load()) {
++  // A release waiting on the render lock is final. A new held finger must
++  // not resume that old drag before the draft's handles are repainted.
++  if (dragging.load() && !releasePending) {
+     if (mappedInput.isScreenTouchHeld(x, y)) {
+       dragContact.released(true, millis());
+       if (x != dragX.load() || y != dragY.load()) {
+@@ -513,23 +558,32 @@ void OnPageHighlightActivity::loop() {
+       }
+       return;
+     }
++#if FREEINK_DEVICE_X4PRO
++    // A real release can finish immediately; only a transient dropout
++    // without an edge needs the contact grace window.
++    if (!mappedInput.wasScreenTouchReleased() && !dragContact.released(false, millis())) return;
++#else
+     if (!dragContact.released(false, millis())) return;
++#endif
+     releasePending = true;
+   }
+   if (releasePending) {
+     if (RenderLock::peek()) return;
+     RenderLock lock(*this);
+     updateDrag();
+-    saveRange();
+     activeEdge = -1;
+     dragging.store(false);
+     releasePending = false;
+ #if FREEINK_DEVICE_X4PRO
+-    if (highlightWriteTicket) {
+-      requestUpdate();
+-      return;
+-    }
+-#endif
++    // A handle lift finishes a gesture, not the edit. Keep the same popup,
++    // handles and accumulated draft alive for another drag, with no SD write.
++    dragContact.reset();
++    dragFrameReady = false;
++    ignoreOpeningRelease = false;
++    failed = saveFailed = false;
++    requestUpdate();
++#else
++    saveRange();
+     if (failed)
+       requestUpdate();
+     else {
+@@ -537,6 +591,7 @@ void OnPageHighlightActivity::loop() {
+       setResult(HighlightPageAction{false, static_cast<uint16_t>(index), 0, 0, pageOffset, true});
+       finish();
+     }
++#endif
+     return;
+   }
+   if (RenderLock::peek()) return;
+@@ -602,18 +657,23 @@ void OnPageHighlightActivity::applyToolbarAction(const HighlightToolbar::Action
+     case HighlightToolbar::Action::DarkGrey:
+     case HighlightToolbar::Action::Green:
+     case HighlightToolbar::Action::Solid: {
++#if FREEINK_DEVICE_X4PRO
++      RenderLock lock(*this);
++      // Hand the complete edit back before touching storage, so this popup
++      // closes and the reader displays the shade on the first frame back.
++      HighlightPageAction response{false, static_cast<uint16_t>(index), 0, 0, pageOffset, false, true,
++                                   static_cast<uint8_t>(action)};
++      if (rangeChanged())
++        response.draftRange = HighlightPageAction::DraftRange{
++            range.start, range.end, original.total, original.loose, original.ambiguous, draftSourceStart, draftSourceEnd};
++      setResult(response);
++      finish();
++#else
+       if (rangeChanged()) {
+         closePopup(false, static_cast<ClippingColor>(action));
+         break;
+       }
+       RenderLock lock(*this);
+-#if FREEINK_DEVICE_X4PRO
+-      // The parent starts the worker only after this popup's Page and word
+-      // geometry have been destroyed, so they don't overlap the save snapshot.
+-      setResult(HighlightPageAction{false, static_cast<uint16_t>(index), 0, 0, pageOffset, false, true,
+-                                    static_cast<uint8_t>(action)});
+-      finish();
+-#else
+       if (CLIPPINGS.setColor(index, static_cast<ClippingColor>(action))) {
+         finish();
+       } else {
+@@ -634,7 +694,12 @@ void OnPageHighlightActivity::applyToolbarAction(const HighlightToolbar::Action
+       const auto step = boundaryStep(action);
+       const bool first = action == HighlightToolbar::Action::ExtendStart || action == HighlightToolbar::Action::TrimStart;
+       if (step.word < wordCount) {
+-        range.move(first, words[step.word].start, words[step.word].end);
++        const auto& word = words[step.word];
++        if (range.move(first, word.start, word.end)) {
++#if FREEINK_DEVICE_X4PRO
++          rememberDraftSourceEdge(first, word);
++#endif
++        }
+       } else if (step.pageDirection) {
+         activeEdge = first ? 0 : 1;
+         dragging.store(true); // let the existing exact mapper accept the neighboring page
+@@ -709,6 +774,17 @@ bool OnPageHighlightActivity::processProvisional() {
+   if (mappedInput.wasScreenTapped(x, y)) {
+     if (const auto slot = toolbar.indexAt(x, y)) {
+       const auto action = toolbar.actionAt(*slot);
++      if (!provisional->existing && action <= HighlightToolbar::Action::Green) {
++        // The parent binds this choice by creation ticket, not a guessed
++        // clipping index (Add may merge the quote into an existing one).
++        HighlightPageAction response;
++        response.recolor = true;
++        response.requestedColor = static_cast<uint8_t>(action);
++        response.creationTicket = provisional->ticket;
++        setResult(response);
++        finish();
++        return true;
++      }
+       if (provisional->existing && action <= HighlightToolbar::Action::Green &&
+           highlightWrite::colorCanSupersede(index)) {
+         // A saved index remains valid during a pure recolor. Don't keep the
+diff --git a/src/activities/reader/OnPageHighlightActivity.h b/src/activities/reader/OnPageHighlightActivity.h
+index 837bc72..4b930ef 100644
+--- a/src/activities/reader/OnPageHighlightActivity.h
++++ b/src/activities/reader/OnPageHighlightActivity.h
+@@ -45,6 +45,9 @@ class OnPageHighlightActivity final : public Activity {
+     uint32_t start = 0, end = 0;
+     bool rtl = false;
+     uint16_t row = 0, token = 0;
++#if FREEINK_DEVICE_X4PRO
++    uint32_t sourceStart = UINT32_MAX, sourceEnd = UINT32_MAX;
++#endif
+   };
+   std::shared_ptr<Epub> book;
+   std::unique_ptr<Page> page;
+@@ -88,6 +91,8 @@ class OnPageHighlightActivity final : public Activity {
+   std::optional<ProvisionalClipping> provisional;
+   std::optional<HighlightToolbar::Action> queuedProvisionalAction;
+   bool processProvisional();
++  uint32_t draftSourceStart = UINT32_MAX, draftSourceEnd = UINT32_MAX;
++  void rememberDraftSourceEdge(bool first, const Word& word);
+ #endif
+   bool mapLines = false;
+   uint32_t originalChapterLength = 0;
+diff --git a/src/clippings/HighlightWriteTask.cpp b/src/clippings/HighlightWriteTask.cpp
+index 6c72d36..f27f700 100644
+--- a/src/clippings/HighlightWriteTask.cpp
++++ b/src/clippings/HighlightWriteTask.cpp
+@@ -41,6 +41,7 @@ struct DeferredColor {
+   uint32_t revision;
+   uint32_t queuedAt;
+   uint32_t ticket;
++  std::optional<XPathTextLocation> draftRange;
+ };
+ std::optional<DeferredColor> deferredColor;  // UI task only
+ std::atomic<uint32_t> presentationTicket{0};
+@@ -148,10 +149,12 @@ uint32_t submit(Request request) {
+   return startWrite(std::move(request), ticket) ? ticket : 0;
+ }
+ 
+-uint32_t submitColorAfterPresentation(size_t index, ClippingColor color) {
+-  if ((busy() && !colorCanSupersede(index)) || !CLIPPINGS.clippingAt(index) || color > ClippingColor::Green) return 0;
++uint32_t submitColorAfterPresentation(size_t index, ClippingColor color, std::optional<XPathTextLocation> draftRange) {
++  if ((busy() && (draftRange || !colorCanSupersede(index))) ||
++      !CLIPPINGS.clippingAt(index) || color > ClippingColor::Green) return 0;
+   const auto ticket = nextWriteTicket();
+-  deferredColor = DeferredColor{index, color, CLIPPINGS.contentRevision(), static_cast<uint32_t>(millis()), ticket};
++  deferredColor = DeferredColor{index, color, CLIPPINGS.contentRevision(), static_cast<uint32_t>(millis()), ticket,
++                                draftRange};
+   previewRevision.store(deferredColor->revision, std::memory_order_relaxed);
+   previewTicket.store(ticket, std::memory_order_release);
+   presentedAt.store(0, std::memory_order_relaxed);
+@@ -160,7 +163,7 @@ uint32_t submitColorAfterPresentation(size_t index, ClippingColor color) {
+ }
+ 
+ bool colorCanSupersede(size_t index) {
+-  return (!deferredColor || deferredColor->index == index) &&
++  return (!deferredColor || (!deferredColor->draftRange && deferredColor->index == index)) &&
+          (!job || (job->request.kind == Kind::Color && job->request.index == index));
+ }
+ 
+@@ -218,7 +221,8 @@ void poll() {
+   const auto pending = *std::exchange(deferredColor, std::nullopt);
+   presentationTicket.store(0, std::memory_order_release);
+   Request request;
+-  request.kind = Kind::Color;
++  request.kind = pending.draftRange ? Kind::AdjustOnPage : Kind::Color;
++  if (pending.draftRange) request.location = *pending.draftRange;
+   request.index = pending.index;
+   request.color = pending.color;
+   if (pending.revision != CLIPPINGS.contentRevision() || !startWrite(std::move(request), pending.ticket)) {
+diff --git a/src/clippings/HighlightWriteTask.h b/src/clippings/HighlightWriteTask.h
+index c8f006d..dd2504c 100644
+--- a/src/clippings/HighlightWriteTask.h
++++ b/src/clippings/HighlightWriteTask.h
+@@ -32,7 +32,8 @@ struct Result {
+ uint32_t submit(Request request);
+ // Reserve only the proposed color and ticket. No stack, snapshot, or SD
+ // work starts until the visible repaint has finished and the panel can settle.
+-uint32_t submitColorAfterPresentation(size_t index, ClippingColor color);
++uint32_t submitColorAfterPresentation(size_t index, ClippingColor color,
++                                      std::optional<XPathTextLocation> draftRange = std::nullopt);
+ // The same saved highlight can accept a newer choice while its previous color is writing.
+ bool colorCanSupersede(size_t index);
+ // The render task may use the pending shade after an earlier color of the same
+diff --git a/src/simulator/ClippingSelectionSmokeTest.cpp b/src/simulator/ClippingSelectionSmokeTest.cpp
+index 104fcf1..939b003 100644
+--- a/src/simulator/ClippingSelectionSmokeTest.cpp
++++ b/src/simulator/ClippingSelectionSmokeTest.cpp
+@@ -571,6 +571,13 @@ bool ClippingSelectionSmokeTest::tick() {
+       mappedInputManager.simulatorInjectTouchDown(buttonX, buttonY);
+     };
+     const bool runUndo = std::getenv("CROSSINK_SIMULATOR_CRASHINK_HIGHLIGHT_UNDO");
++    const bool runPopupContinuity = std::getenv("CROSSINK_SIMULATOR_CRASHINK_POPUP_CONTINUITY");
++    static bool earlyCreationShade = false, earlyAdjustedShade = false;
++    static uint32_t firstDraftEnd = 0, secondDraftEnd = 0, durableEnd = 0;
++    static unsigned dragNumber = 0;
++    static OnPageHighlightActivity* samePopup = nullptr;
++    static unsigned long draftTapReleasedAt = 0;
++
+     const auto exact = [](const Clipping& expected, const Clipping* actual) {
+       return actual && expected.sourceStart == actual->sourceStart && expected.sourceEnd == actual->sourceEnd &&
+              expected.startPage == actual->startPage && expected.endPage == actual->endPage &&
+@@ -640,9 +647,10 @@ bool ClippingSelectionSmokeTest::tick() {
+       case 4:
+         if (!selection || RenderLock::peek()) return false;
+         require(selection->navigator.getLookupSelectionWordCount() >= 3, "Drag did not reach the third word");
++        if (runPopupContinuity) setenv("CROSSINK_SIM_SLOW_HIGHLIGHT_WRITE_MS", "900", 1);
+         mappedInputManager.simulatorInjectTouchRelease(toX, toY);
+         at = millis();
+-        ++step;
++        step = runPopupContinuity ? 180 : 5;
+         break;
+       case 5:
+         mappedInputManager.simulatorClearInputFrame();
+@@ -1164,6 +1172,172 @@ bool ClippingSelectionSmokeTest::tick() {
+         LOG_INF("SMOKE", "Simulator smoke test passed: two rapid recolors and full-editor Save paint first and persist");
+         return true;
+       }
++      case 180: {
++        mappedInputManager.simulatorClearInputFrame();
++        if (!reader || RenderLock::peek() || !reader->writeHighlightPreview || !reader->paintedCreationColor) {
++          require(millis() - at < 900, "The provisional highlight was not painted");
++          return false;
++        }
++        require(CLIPPINGS.clippingCount() == seedCount, "The first write should still be pending");
++        // Clear any simulator-only stale contact suppressor before a genuine tap.
++        mappedInputManager.simulatorInjectTouchDown(0, 0);
++        mappedInputManager.suppressCurrentTouchContact();
++        mappedInputManager.simulatorInjectTouchRelease(0, 0);
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchDown(hitX, hitY);
++        ++step;
++        break;
++      }
++      case 181:
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchRelease(hitX, hitY);
++        ++step;
++        break;
++      case 182: {
++        mappedInputManager.simulatorClearInputFrame();
++        auto* popup = dynamic_cast<OnPageHighlightActivity*>(active);
++        if (!popup || RenderLock::peek() || !popup->toolbar.count) {
++          require(millis() - at < 900, "New highlight popup did not open during the Add write");
++          return false;
++        }
++        require(popup->provisional && !popup->provisional->existing, "The popup target is not the pending Add");
++        selectToolbar(*popup, ToolbarAction::Green);
++        ++step;
++        break;
++      }
++      case 183:
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchRelease(buttonX, buttonY);
++        draftTapReleasedAt = millis();
++        ++step;
++        break;
++      case 184: {
++        mappedInputManager.simulatorClearInputFrame();
++        if (!earlyCreationShade && reader && !RenderLock::peek() && CLIPPINGS.clippingCount() == seedCount &&
++            reader->paintedCreationColor == ClippingColor::Green) {
++          require(millis() - draftTapReleasedAt < 400, "Picking green kept the pending Add toolbar open");
++          LOG_INF("SMOKE", "New highlight popup closed and recolored in %lu ms, before Add persisted",
++                  millis() - draftTapReleasedAt);
++          earlyCreationShade = true;
++        }
++        if (!reader || RenderLock::peek() || highlightWrite::busy() ||
++            CLIPPINGS.clippingCount() != seedCount + 1 || CLIPPINGS.clippingAt(0)->color != ClippingColor::Green) {
++          require(millis() - at < 3400, "The provisional shade did not survive the Add and color writes");
++          return false;
++        }
++        require(earlyCreationShade, "The provisional shade never displayed before the Add write settled");
++        durableEnd = CLIPPINGS.clippingAt(0)->sourceEnd;
++        at = millis();
++        mappedInputManager.simulatorInjectTouchDown(hitX, hitY);
++        ++step;
++        break;
++      }
++      case 185:
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchRelease(hitX, hitY);
++        ++step;
++        break;
++      case 186: {
++        mappedInputManager.simulatorClearInputFrame();
++        auto* popup = dynamic_cast<OnPageHighlightActivity*>(active);
++        if (!popup || RenderLock::peek() || !popup->ready || !popup->lastHandle.width || !popup->toolbar.count) {
++          require(millis() - at < 800, "Saved highlight handles did not appear before drag");
++          return false;
++        }
++        require(!samePopup || samePopup == popup, "Second drag replaced or exited the clipping popup");
++        samePopup = popup;
++        const Rect handle = popup->lastHandle;
++        buttonX = handle.x + handle.width / 2;
++        buttonY = handle.y + handle.height / 2;
++        mappedInputManager.simulatorInjectTouchDown(buttonX, buttonY);
++        ++step;
++        break;
++      }
++      case 187: {
++        mappedInputManager.simulatorClearInputFrame();
++        auto* popup = dynamic_cast<OnPageHighlightActivity*>(active);
++        require(popup == samePopup && !highlightWrite::busy(), "The popup started storage before finishing its draft");
++        if (RenderLock::peek() || !popup->dragging.load()) {
++          require(millis() - at < 1400, "The next contact did not start a drag");
++          return false;
++        }
++        size_t target = popup->wordCount;
++        for (size_t i = 0; i < popup->wordCount; ++i) {
++          const auto& word = popup->words[i];
++          if (word.end >= popup->range.start && word.end < popup->range.end &&
++              (target == popup->wordCount || word.end > popup->words[target].end)) target = i;
++        }
++        require(target < popup->wordCount, "The fixture lacked a preceding word for the next trim");
++        const auto& word = popup->words[target];
++        toX = word.rect.x + word.rect.width / 2 - popup->dragOffsetX;
++        toY = word.rect.y + word.rect.height / 2 - popup->dragOffsetY;
++        (dragNumber ? secondDraftEnd : firstDraftEnd) = word.end;
++        mappedInputManager.simulatorInjectTouchMove(toX, toY);
++        ++step;
++        break;
++      }
++      case 188:
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchRelease(toX, toY);
++        at = millis();
++        ++step;
++        break;
++      case 189: {
++        mappedInputManager.simulatorClearInputFrame();
++        auto* popup = dynamic_cast<OnPageHighlightActivity*>(active);
++        require(popup == samePopup, "A handle release closed the popup");
++        if (RenderLock::peek() || popup->dragging.load() || !popup->toolbar.count ||
++            popup->range.end != popup->paintedRange.end) {
++          require(millis() - at < 650, "The handle release did not repaint its draft");
++          return false;
++        }
++        const auto expectedEnd = dragNumber ? secondDraftEnd : firstDraftEnd;
++        require(popup->range.end == expectedEnd && !highlightWrite::busy() &&
++                    CLIPPINGS.clippingAt(0)->sourceEnd == durableEnd,
++                "A draft drag failed to move its handle or wrote to disk before dismissal");
++        if (dragNumber++ == 0) {
++          step = 186; // The next contact goes directly to the same popup's handle.
++          break;
++        }
++        require(secondDraftEnd < firstDraftEnd, "The second drag did not change the first draft");
++        setenv("CROSSINK_SIM_SLOW_HIGHLIGHT_WRITE_MS", "900", 1);
++        selectToolbar(*popup, ToolbarAction::LightGrey);
++        ++step;
++        break;
++      }
++      case 190:
++        mappedInputManager.simulatorClearInputFrame();
++        mappedInputManager.simulatorInjectTouchRelease(buttonX, buttonY);
++        draftTapReleasedAt = millis();
++        ++step;
++        break;
++      case 191: {
++        mappedInputManager.simulatorClearInputFrame();
++        if (!earlyAdjustedShade && reader && !RenderLock::peek() && reader->pendingAdjustColor &&
++            reader->pendingAdjustColor->preview.color == ClippingColor::LightGrey &&
++            reader->paintedHighlightColorTicket == reader->pendingAdjustColor->ticket &&
++            CLIPPINGS.clippingAt(0)->color == ClippingColor::Green &&
++            CLIPPINGS.clippingAt(0)->sourceEnd == durableEnd) {
++          require(millis() - draftTapReleasedAt < 400, "The dirty popup waited for storage before recoloring");
++          LOG_INF("SMOKE", "Second drag accepted in same popup; its new shade painted in %lu ms, before storage",
++                  millis() - draftTapReleasedAt);
++          earlyAdjustedShade = true;
++        }
++        if (!reader || RenderLock::peek() || highlightWrite::busy() || CLIPPINGS.clippingAt(0)->color != ClippingColor::LightGrey) {
++          require(millis() - draftTapReleasedAt < 2200, "The adjusted range and color did not commit");
++          return false;
++        }
++        require(earlyAdjustedShade && CLIPPINGS.clippingCount() == seedCount + 1 &&
++                    CLIPPINGS.clippingAt(0)->sourceEnd < durableEnd,
++                "The draft shortened range and color did not survive together");
++        ClippingStore disk;
++        require(disk.loadForBook(reader->epub->getPath(), reader->epub->getTitle(), reader->epub->getAuthor(), "epub") &&
++                    disk.clippingAt(0)->sourceEnd == CLIPPINGS.clippingAt(0)->sourceEnd &&
++                    disk.clippingAt(0)->color == ClippingColor::LightGrey,
++                "Reload did not preserve the edited range and color atomically");
++        LOG_INF("SMOKE", "Simulator smoke test passed: provisional color, repeated live drags, atomic color and range");
++        return true;
++      }
+     }
+     return false;
+   }

@@ -1,0 +1,567 @@
+diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
+index bda96d6..3ecdd9b 100644
+--- a/lib/I18n/translations/english.yaml
++++ b/lib/I18n/translations/english.yaml
+@@ -1411,9 +1411,6 @@ STR_READEST_REVIEW_POS_READEST: "Update position in Readest"
+ STR_READEST_REVIEW_TOTAL_FORMAT: "%d of %d selected"
+ STR_READEST_REVIEW_DELETE_TOTAL_FORMAT: "%d of %d selected (%d to delete)"
+ STR_READEST_REVIEW_PAGE_FORMAT: "Page %d of %d"
+-STR_READEST_REVIEW_POSITION_FORMAT: "%d%% to %d%%"
+-STR_READEST_REVIEW_POSITION_ESTIMATE_FORMAT: "%d%% to about %d%%"
+-STR_READEST_REVIEW_POSITION_NEW_FORMAT: "Set to %d%%"
+ STR_READEST_REVIEW_NO_CHANGES: "No changes to review"
+ STR_READEST_REVIEW_CHANGED: "Something changed during review. Reopen Sync Readest to review again."
+ STR_READEST_REVIEW_POSITION_CHANGED: "Reading position changed during sync and was kept."
+@@ -1433,4 +1430,11 @@ STR_READEST_REVIEW_PULL_DETAIL: "From Readest"
+ STR_READEST_REVIEW_PUSH_DETAIL: "To Readest"
+ STR_READEST_REVIEW_LINK_DETAIL: "%d matching clippings to link"
+ STR_READEST_REVIEW_DELETE_DETAIL: "%d here, %d in Readest"
+-STR_READEST_REVIEW_NO_POSITION: "No position change proposed"
++STR_READEST_REVIEW_LINK_GROUP: "Link %d matching clippings"
++STR_READEST_REVIEW_LINK_ONLY_DETAIL: "Match this device with Readest"
++STR_READEST_REVIEW_POSITION_CURRENT: "This device: %s  |  Readest: %s"
++STR_READEST_REVIEW_POSITION_DOWNLOAD: "Readest to this device: %s to %s"
++STR_READEST_REVIEW_POSITION_UPLOAD: "This device to Readest: %s to %s"
++STR_READEST_REVIEW_POSITION_ABOUT: "about %d%%"
++STR_READEST_REVIEW_POSITION_UNKNOWN: "Unknown"
++STR_READEST_REVIEW_POSITION_NOT_SAVED: "Not saved"
+diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
+index 75a5706..bf369ac 100644
+--- a/src/activities/reader/ReadestSyncActivity.cpp
++++ b/src/activities/reader/ReadestSyncActivity.cpp
+@@ -12,6 +12,7 @@
+ #include <WiFi.h>
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -465,7 +466,7 @@ void ReadestSyncActivity::syncWithBook(const ReadestBook& book) {
+   if (reviewPosition.kind != PositionPlan::Kind::None) {
+     review.add(reviewPosition.kind == PositionPlan::Kind::Download ? readest::Change::PositionToDevice
+                                                                   : readest::Change::PositionToReadest,
+-               readest::SyncReview::Missing, readest::SyncReview::Missing, 0, reviewPosition.excerpt);
++               readest::SyncReview::Missing, readest::SyncReview::Missing, 0, {});
+   }
+   if (!planHighlights(book)) return;
+   if (review.size() == 0) {
+@@ -1089,7 +1090,9 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book, PositionP
+     progress = {};
+     LOG_ERR("RDS", "Local position unavailable; attempting remote restore");
+   }
+-  if (progress.spineIndex < 0 || progress.spineIndex >= epub->getSpineItemsCount()) progress.spineIndex = 0;
++  const bool savedDeviceSpine = haveLocalPosition && progress.spineIndex >= 0 &&
++                                progress.spineIndex < epub->getSpineItemsCount();
++  if (!savedDeviceSpine) progress.spineIndex = 0;
+   CrossPointPosition local = {progress.spineIndex, progress.pageNumber,
+                               progress.hasPageCount ? std::max(1, progress.pageCount) : 1};
+   if (progress.hasVisibleTextOffset) {
+@@ -1105,7 +1108,16 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book, PositionP
+     return unavailable(client.errorDetail(pulled));
+   }
+ 
++  const auto displayPercent = [](float fraction) {
++    return std::isfinite(fraction) && fraction >= 0.0f && fraction <= 1.0f
++               ? percentOf(fraction)
++               : PositionPlan::UnknownPercent;
++  };
+   if (plan) {
++    // ProgressMapper computes the percentage from the saved EPUB/page even
++    // when it cannot produce an exact XPath for uploading that position.
++    plan->devicePercent = savedDeviceSpine ? displayPercent(localKo.percentage) : PositionPlan::UnknownPercent;
++    plan->readestPercent = remote.found ? displayPercent(remote.fraction) : PositionPlan::NoSavedPosition;
+     MD5Builder digest;
+     digest.begin();
+     stampNumber(digest, haveLocalPosition);
+@@ -1238,9 +1250,10 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book, PositionP
+       plan->target = remotePos;
+       plan->timestamp = remote.updatedAtMs;
+       plan->percent = remote.fraction >= 0 ? remote.fraction : remotePct;
+-      plan->excerpt = formatCounts(uncertain ? tr(STR_READEST_REVIEW_POSITION_ESTIMATE_FORMAT)
+-                                             : tr(STR_READEST_REVIEW_POSITION_FORMAT),
+-                                    percentOf(localKo.percentage), percentOf(plan->percent));
++      // The receiving copy may have a different percentage for the same
++      // passage. Show its mapped destination, not Readest's current value.
++      plan->destinationPercent = displayPercent(remotePct);
++      plan->estimatedDestination = uncertain;
+       return {};
+     }
+     if (uncertain) {
+@@ -1323,10 +1336,7 @@ std::string ReadestSyncActivity::syncPosition(const ReadestBook& book, PositionP
+       plan->timestamp = uploadTime;
+       plan->percent = localKo.percentage;
+       plan->preserveTimestamp = progress.updatedAtMs <= 0;
+-      plan->excerpt = remote.fraction >= 0
+-                          ? formatCounts(tr(STR_READEST_REVIEW_POSITION_FORMAT), percentOf(remote.fraction),
+-                                         percentOf(plan->percent))
+-                          : formatCount(tr(STR_READEST_REVIEW_POSITION_NEW_FORMAT), percentOf(plan->percent));
++      plan->destinationPercent = displayPercent(localKo.percentage);
+       return {};
+     }
+     const auto pushed = client.pushProgress(book, readestXPath, localKo.percentage, uploadTime, nativeLocation);
+@@ -1555,7 +1565,6 @@ void ReadestSyncActivity::finishAutoSync(const bool skipped) {
+ 
+ namespace {
+ using readest::ReviewGroup;
+-constexpr size_t REVIEW_GROUPS = readest::SyncReview::GroupCount;
+ 
+ struct ReviewLayout {
+   Rect header;
+@@ -1565,20 +1574,23 @@ struct ReviewLayout {
+   Rect previous;
+   Rect next;
+   int rowHeight;
++  int lineHeight;
+   size_t pageRows;
+-  Rect row(size_t i) const {
+-    return Rect{area.x, area.y + static_cast<int>(i) * rowHeight, area.width, rowHeight};
++  Rect row(size_t i, bool position = false) const {
++    // Position is the last group, so its extra line cannot move later hit targets.
++    return Rect{area.x, area.y + static_cast<int>(i) * rowHeight, area.width, rowHeight + (position ? lineHeight : 0)};
+   }
+ };
+ 
+-ReviewLayout makeReviewLayout(const GfxRenderer& renderer, MappedInputManager& input) {
++ReviewLayout makeReviewLayout(const GfxRenderer& renderer, MappedInputManager& input, bool position) {
+   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+   const Rect header = TouchHeaderBackButton::headerRect(renderer, input);
+   const int line = renderer.getLineHeight(UI_10_FONT_ID);
+   const int top = header.y + header.height + line + 16;
+   const int bottom = safe.y + safe.height - 52;
+   const int rowHeight = line * 2 + 13;
+-  const int available = std::max(rowHeight, bottom - top - line - 24);
++  const int extra = position ? line : 0;
++  const int available = std::max(rowHeight + extra, bottom - top - line - 24);
+   const int buttonWidth = (safe.width - 30) / 2;
+   const Rect area{safe.x + 12, top, safe.width - 24, available};
+   return {header, area,
+@@ -1586,20 +1598,44 @@ ReviewLayout makeReviewLayout(const GfxRenderer& renderer, MappedInputManager& i
+           Rect{safe.x + 12, bottom, buttonWidth, 42},
+           Rect{area.x, bottom - line - 20, 54, line + 16},
+           Rect{area.x + area.width - 54, bottom - line - 20, 54, line + 16},
+-          rowHeight, static_cast<size_t>(available / rowHeight)};
++          rowHeight, line, static_cast<size_t>((available - extra) / rowHeight)};
+ }
+ }  // namespace
+ 
++std::array<std::string, 2> ReadestSyncActivity::reviewPositionLines() const {
++  const auto percentLabel = [](int percent, bool estimated = false) {
++    if (percent == PositionPlan::NoSavedPosition) return std::string(tr(STR_READEST_REVIEW_POSITION_NOT_SAVED));
++    if (percent < 0) return std::string(tr(STR_READEST_REVIEW_POSITION_UNKNOWN));
++    return formatCount(estimated ? tr(STR_READEST_REVIEW_POSITION_ABOUT) : "%d%%", percent);
++  };
++  const auto device = percentLabel(reviewPosition.devicePercent);
++  const auto readest = percentLabel(reviewPosition.readestPercent);
++  const auto proposed = percentLabel(reviewPosition.destinationPercent, reviewPosition.estimatedDestination);
++  char current[128]{}, change[128]{};
++  snprintf(current, sizeof(current), tr(STR_READEST_REVIEW_POSITION_CURRENT), device.c_str(), readest.c_str());
++  if (reviewPosition.kind == PositionPlan::Kind::Download)
++    snprintf(change, sizeof(change), tr(STR_READEST_REVIEW_POSITION_DOWNLOAD), device.c_str(), proposed.c_str());
++  else
++    snprintf(change, sizeof(change), tr(STR_READEST_REVIEW_POSITION_UPLOAD), readest.c_str(), proposed.c_str());
++  return {current, change};
++}
++
+ #ifdef SIMULATOR
+ Rect ReadestSyncActivity::simulatorReviewControl(int row) const {
+-  const auto ui = makeReviewLayout(renderer, mappedInput);
++  const auto groups = review.visibleGroups();
++  const auto ui = makeReviewLayout(renderer, mappedInput, groups.indexOf(ReviewGroup::Position) < groups.count);
+   if (row < 0) return row == -1 ? ui.cancel : ui.apply;
+-  return ui.row(static_cast<size_t>(row) % ui.pageRows);
++  const auto group = static_cast<ReviewGroup>(row);
++  const size_t index = groups.indexOf(group);
++  const size_t pageStart = (reviewFocus / ui.pageRows) * ui.pageRows;
++  if (index >= groups.count || index < pageStart || index >= pageStart + ui.pageRows) return Rect();
++  return ui.row(index - pageStart, group == ReviewGroup::Position);
+ }
+ #endif
+ 
+ void ReadestSyncActivity::renderReview() {
+-  const ReviewLayout ui = makeReviewLayout(renderer, mappedInput);
++  const auto groups = review.visibleGroups();
++  const ReviewLayout ui = makeReviewLayout(renderer, mappedInput, groups.indexOf(ReviewGroup::Position) < groups.count);
+   const int line = renderer.getLineHeight(UI_10_FONT_ID);
+   renderer.clearScreen();
+   TouchHeaderBackButton::draw(renderer, ui.header, tr(STR_READEST_REVIEW_TITLE), false);
+@@ -1618,29 +1654,35 @@ void ReadestSyncActivity::renderReview() {
+              static_cast<int>(review.size()));
+   centered(Rect{ui.area.x, ui.header.y + ui.header.height + 5, ui.area.width, line + 8}, total);
+   const size_t pageStart = (reviewFocus / ui.pageRows) * ui.pageRows;
+-  for (size_t n = 0; n < ui.pageRows && pageStart + n < REVIEW_GROUPS; ++n) {
++  for (size_t n = 0; n < ui.pageRows && pageStart + n < groups.count; ++n) {
+     const size_t index = pageStart + n;
+-    const auto group = static_cast<ReviewGroup>(index);
++    const auto group = groups.groups[index];
+     const auto item = review.summary(group);
+-    const Rect row = ui.row(n);
++    const Rect row = ui.row(n, group == ReviewGroup::Position);
+     const bool active = !reviewApplyFocused && index == reviewFocus;
+     if (active) renderer.drawRect(row.x, row.y, row.width, row.height);
+     else renderer.drawLine(row.x + 5, row.y + row.height - 1, row.x + row.width - 5, row.y + row.height - 1);
+     constexpr int tick = 15;
+     const int boxX = row.x + 9, boxY = row.y + (row.height - tick) / 2;
+     renderer.drawRect(boxX, boxY, tick, tick);
+-    if (item.count && item.checked == item.count) {
++    if (item.checked == item.count) {
+       renderer.drawLine(boxX + 3, boxY + 8, boxX + 6, boxY + 11, 2, true);
+       renderer.drawLine(boxX + 6, boxY + 11, boxX + 12, boxY + 4, 2, true);
+     }
+     const int x = boxX + tick + 10;
+     const int width = row.width - (x - row.x) - 7;
+-    std::string label, detail;
++    std::string label, detail, detail2;
+     switch (group) {
+       case ReviewGroup::Pull:
+-        label = formatCount(tr(STR_READEST_REVIEW_PULL_GROUP), static_cast<int>(item.count - item.links));
+-        detail = tr(STR_READEST_REVIEW_PULL_DETAIL);
+-        if (item.links) detail += " · " + formatCount(tr(STR_READEST_REVIEW_LINK_DETAIL), static_cast<int>(item.links));
++        if (item.count == item.links) {
++          label = formatCount(tr(STR_READEST_REVIEW_LINK_GROUP), static_cast<int>(item.links));
++          detail = tr(STR_READEST_REVIEW_LINK_ONLY_DETAIL);
++        } else {
++          label = formatCount(tr(STR_READEST_REVIEW_PULL_GROUP), static_cast<int>(item.count - item.links));
++          detail = tr(STR_READEST_REVIEW_PULL_DETAIL);
++          if (item.links)
++            detail += " · " + formatCount(tr(STR_READEST_REVIEW_LINK_DETAIL), static_cast<int>(item.links));
++        }
+         break;
+       case ReviewGroup::Push:
+         label = formatCount(tr(STR_READEST_REVIEW_PUSH_GROUP), static_cast<int>(item.count));
+@@ -1651,29 +1693,29 @@ void ReadestSyncActivity::renderReview() {
+         detail = formatCounts(tr(STR_READEST_REVIEW_DELETE_DETAIL), static_cast<int>(item.deleteDevice),
+                               static_cast<int>(item.deleteReadest));
+         break;
+-      case ReviewGroup::Position:
++      case ReviewGroup::Position: {
+         label = tr(STR_READEST_REVIEW_POSITION_GROUP);
+-        if (item.position) {
+-          detail = item.position->kind == Change::PositionToDevice ? tr(STR_READEST_REVIEW_PULL_DETAIL)
+-                                                                  : tr(STR_READEST_REVIEW_PUSH_DETAIL);
+-          detail += " · ";
+-          detail += item.position->excerpt;
+-        } else {
+-          detail = tr(STR_READEST_REVIEW_NO_POSITION);
+-        }
++        auto lines = reviewPositionLines();
++        detail = std::move(lines[0]);
++        detail2 = std::move(lines[1]);
+         break;
++      }
+       case ReviewGroup::Count: break;
+     }
+     const auto heading = renderer.truncatedText(UI_10_FONT_ID, label.c_str(), width, EpdFontFamily::BOLD);
+     const auto clip = renderer.truncatedText(UI_10_FONT_ID, detail.c_str(), width);
+     renderer.drawText(UI_10_FONT_ID, x, row.y + 4, heading.c_str(), true, EpdFontFamily::BOLD);
+     renderer.drawText(UI_10_FONT_ID, x, row.y + 5 + line, clip.c_str());
++    if (!detail2.empty()) {
++      const auto change = renderer.truncatedText(UI_10_FONT_ID, detail2.c_str(), width);
++      renderer.drawText(UI_10_FONT_ID, x, row.y + 5 + line * 2, change.c_str());
++    }
+   }
+ 
+-  const size_t totalPages = (REVIEW_GROUPS + ui.pageRows - 1) / ui.pageRows;
++  const size_t totalPages = (groups.count + ui.pageRows - 1) / ui.pageRows;
+   if (totalPages > 1 || review.deferred()) {
+     if (pageStart > 0) centered(ui.previous, "<");
+-    if (pageStart + ui.pageRows < REVIEW_GROUPS) centered(ui.next, ">");
++    if (pageStart + ui.pageRows < groups.count) centered(ui.next, ">");
+     const auto pages = review.deferred()
+                          ? formatCount(tr(STR_READEST_REVIEW_MORE_FORMAT), static_cast<int>(review.deferred()))
+                          : formatCounts(tr(STR_READEST_REVIEW_PAGE_FORMAT), static_cast<int>(pageStart / ui.pageRows + 1),
+@@ -1692,7 +1734,8 @@ void ReadestSyncActivity::renderReview() {
+ }
+ 
+ void ReadestSyncActivity::loopReview() {
+-  const ReviewLayout ui = makeReviewLayout(renderer, mappedInput);
++  const auto groups = review.visibleGroups();
++  const ReviewLayout ui = makeReviewLayout(renderer, mappedInput, groups.indexOf(ReviewGroup::Position) < groups.count);
+   using B = MappedInputManager::Button;
+   const auto tapped = [&](const Rect& rect) { return mappedInput.wasTapInRect(rect.x, rect.y, rect.width, rect.height); };
+   if (mappedInput.wasReleased(B::Back) || tapped(ui.cancel) || TouchHeaderBackButton::wasTapped(mappedInput, ui.header)) {
+@@ -1709,7 +1752,7 @@ void ReadestSyncActivity::loopReview() {
+     const auto swipe = mappedInput.wasSwipe();
+     const size_t pageStart = (reviewFocus / ui.pageRows) * ui.pageRows;
+     if ((mappedInput.wasReleased(B::PageForward) || tapped(ui.next) || swipe == MappedInputManager::SwipeDir::Up) &&
+-        pageStart + ui.pageRows < REVIEW_GROUPS) {
++        pageStart + ui.pageRows < groups.count) {
+       reviewFocus = pageStart + ui.pageRows;
+       reviewApplyFocused = false;
+       update = true;
+@@ -1726,18 +1769,18 @@ void ReadestSyncActivity::loopReview() {
+       reviewApplyFocused = true;
+       update = true;
+     } else if (mappedInput.wasReleased(B::Down)) {
+-      if (reviewFocus + 1 < REVIEW_GROUPS) ++reviewFocus;
++      if (reviewFocus + 1 < groups.count) ++reviewFocus;
+       else reviewApplyFocused = true;
+       update = true;
+     } else if (mappedInput.wasReleased(B::Confirm)) {
+-      review.toggleGroup(static_cast<ReviewGroup>(reviewFocus));
++      review.toggleGroup(groups.groups[reviewFocus]);
+       update = true;
+     } else {
+-      for (size_t n = 0; n < ui.pageRows && pageStart + n < REVIEW_GROUPS; ++n) {
+-        if (!tapped(ui.row(n))) continue;
++      for (size_t n = 0; n < ui.pageRows && pageStart + n < groups.count; ++n) {
++        if (!tapped(ui.row(n, groups.groups[pageStart + n] == ReviewGroup::Position))) continue;
+         reviewFocus = pageStart + n;
+         reviewApplyFocused = false;
+-        review.toggleGroup(static_cast<ReviewGroup>(reviewFocus));
++        review.toggleGroup(groups.groups[reviewFocus]);
+         update = true;
+         break;
+       }
+diff --git a/src/activities/reader/ReadestSyncActivity.h b/src/activities/reader/ReadestSyncActivity.h
+index bb2a8ca..d8668f9 100644
+--- a/src/activities/reader/ReadestSyncActivity.h
++++ b/src/activities/reader/ReadestSyncActivity.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include <Epub.h>
+ 
++#include <array>
+ #include <cstdint>
+ #include <memory>
+ #include <string>
+@@ -130,7 +131,12 @@ class ReadestSyncActivity final : public Activity {
+     std::string readestXPath;
+     std::string nativeLocation;
+     std::string witness;
+-    std::string excerpt;
++    static constexpr int UnknownPercent = -1;
++    static constexpr int NoSavedPosition = -2;
++    int devicePercent = UnknownPercent;
++    int readestPercent = UnknownPercent;
++    int destinationPercent = UnknownPercent;
++    bool estimatedDestination = false;
+     float percent = 0;
+     int64_t timestamp = 0;
+     bool preserveTimestamp = false;
+@@ -148,6 +154,7 @@ class ReadestSyncActivity final : public Activity {
+   bool applyHighlights(const ReadestBook& book, HighlightCounts& counts);
+   void applyReview();
+   void renderReview();
++  std::array<std::string, 2> reviewPositionLines() const;
+   void loopReview();
+   std::string applyPosition(const ReadestBook& book, const PositionPlan& plan);
+   // Readest highlight located in the device copy, with the device's wording.
+diff --git a/src/readest/ReadestClient.cpp b/src/readest/ReadestClient.cpp
+index 40482ba..8bcffcd 100644
+--- a/src/readest/ReadestClient.cpp
++++ b/src/readest/ReadestClient.cpp
+@@ -492,7 +492,7 @@ ReadestClient::Error ReadestClient::downloadBook(const ReadestBook& book, const
+ ReadestClient::Error ReadestClient::pullProgress(const ReadestBook& book, ReadestProgress& out) {
+ #ifdef SIMULATOR
+   if (ReadestSyncReviewSmokeTest::enabled()) {
+-    out = {};
++    out = {.found = true, .updatedAtMs = 4102444800000LL, .sameFile = true, .fraction = 0.63f};
+     return OK;
+   }
+ #endif
+diff --git a/src/readest/ReadestSyncReview.h b/src/readest/ReadestSyncReview.h
+index 325db25..a8823b1 100644
+--- a/src/readest/ReadestSyncReview.h
++++ b/src/readest/ReadestSyncReview.h
+@@ -3,6 +3,7 @@
+ #include <Memory.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -86,6 +87,24 @@ class SyncReview {
+     return n;
+   }
+   static constexpr size_t GroupCount = static_cast<size_t>(ReviewGroup::Count);
++  struct VisibleGroups {
++    std::array<ReviewGroup, GroupCount> groups{};
++    size_t count = 0;
++    size_t indexOf(ReviewGroup group) const {
++      return static_cast<size_t>(std::find(groups.begin(), groups.begin() + count, group) - groups.begin());
++    }
++  };
++  VisibleGroups visibleGroups() const {
++    std::array<bool, GroupCount> present{};
++    for (size_t i = 0; i < size_; ++i) {
++      const auto group = static_cast<size_t>(groupFor(rows[i].kind));
++      if (group < present.size()) present[group] = true;
++    }
++    VisibleGroups result;
++    for (size_t group = 0; group < present.size(); ++group)
++      if (present[group]) result.groups[result.count++] = static_cast<ReviewGroup>(group);
++    return result;
++  }
+   struct GroupSummary {
+     size_t count = 0;
+     size_t checked = 0;
+diff --git a/src/simulator/ReadestSyncReviewSmokeTest.cpp b/src/simulator/ReadestSyncReviewSmokeTest.cpp
+index ae99278..10c9690 100644
+--- a/src/simulator/ReadestSyncReviewSmokeTest.cpp
++++ b/src/simulator/ReadestSyncReviewSmokeTest.cpp
+@@ -11,6 +11,7 @@
+ #include "KOReaderDocumentId.h"
+ #include "activities/ActivityManager.h"
+ #include "activities/reader/EpubReaderActivity.h"
++#include "activities/reader/EpubReaderUtils.h"
+ #include "activities/reader/ReadestSyncActivity.h"
+ #include "readest/ReadestBookMap.h"
+ #include "readest/ReadestStore.h"
+@@ -118,6 +119,10 @@ void ReadestSyncReviewSmokeTest::tick() {
+   if (stage == 4) {
+     require(sync->state == ReadestSyncActivity::DONE, "Apply did not complete.");
+     inspectBook(0);
++    EpubReaderUtils::Progress progress;
++    require(EpubReaderUtils::loadProgress(*sync->epub, progress) &&
++                progress.updatedAtMs != sync->reviewPosition.timestamp,
++            "The unchecked position was applied.");
+     std::vector<ReadestLinks::Link> links;
+     int version = 0;
+     require(ReadestLinks::load(sync->localHash, links, version) && links.empty(),
+@@ -140,12 +145,31 @@ void ReadestSyncReviewSmokeTest::tick() {
+     sync->loop();
+     mappedInputManager.simulatorClearInputFrame();
+   };
+-  const auto group = readest::ReviewGroup::Delete;
++  using readest::ReviewGroup;
++  const auto groups = sync->review.visibleGroups();
++  require(groups.count == 2 && groups.groups[0] == ReviewGroup::Delete && groups.groups[1] == ReviewGroup::Position &&
++          sync->simulatorReviewControl(static_cast<int>(ReviewGroup::Pull)).width == 0 &&
++          sync->simulatorReviewControl(static_cast<int>(ReviewGroup::Push)).width == 0,
++          "An empty group had a visible or tappable row.");
++  require(sync->reviewPosition.kind == ReadestSyncActivity::PositionPlan::Kind::Download &&
++          sync->reviewPosition.devicePercent >= 0 && sync->reviewPosition.readestPercent == 63 &&
++          sync->reviewPosition.destinationPercent == 63,
++          "Expected saved positions on both devices and a newer Readest destination.");
++  const auto lines = sync->reviewPositionLines();
++  const std::string current = std::to_string(sync->reviewPosition.devicePercent) + "%";
++  require(lines[0] == "This device: " + current + "  |  Readest: 63%" &&
++          lines[1] == "Readest to this device: " + current + " to about 63%",
++          "Position details did not identify both devices, direction, and old/new percentages.");
++  const auto group = ReviewGroup::Delete;
+   require(sync->review.summary(group).count == 2, "Expected one group containing both deletions.");
+   tap(static_cast<int>(group));
+   require(sync->review.selectedDeletions() == 0, "Unchecking the group did not deselect both deletions.");
+   tap(static_cast<int>(group));
+   require(sync->review.selectedDeletions() == 2, "Rechecking the group did not select both deletions.");
++  tap(static_cast<int>(ReviewGroup::Position));
++  require(sync->review.summary(ReviewGroup::Position).checked == 0 &&
++          sync->review.visibleGroups().count == 2,
++          "Position selection should toggle without hiding its non-empty row.");
+   inspectBook(2);  // Toggling checkboxes is not a write.
+   if (stage == 1) {
+     setenv(Stage, "2", 1);
+diff --git a/test/readest_highlight_safety/ExtractSync.py b/test/readest_highlight_safety/ExtractSync.py
+index 9d9087a..104955d 100644
+--- a/test/readest_highlight_safety/ExtractSync.py
++++ b/test/readest_highlight_safety/ExtractSync.py
+@@ -4,4 +4,6 @@ import sys
+ source = Path(sys.argv[1]).read_text()
+ start = source.index("namespace {\nusing readest::Change;")
+ end = source.index("std::string ReadestSyncActivity::syncPosition(", start)
+-Path(sys.argv[2]).write_text(source[start:end])
++labels = source.index("std::array<std::string, 2> ReadestSyncActivity::reviewPositionLines()")
++labels_end = source.index("#ifdef SIMULATOR", labels)
++Path(sys.argv[2]).write_text(source[start:end] + source[labels:labels_end])
+diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
+index a53a06b..f10029c 100644
+--- a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
++++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <cassert>
+ #include <cstdint>
++#include <cstdio>
+ #include <iostream>
+ #include <string>
+ #include <vector>
+@@ -12,7 +13,10 @@ constexpr const char* HIGHLIGHT_COLOR = "#9e9e9e";
+ constexpr size_t CLIPPING_NOTE_MAX = 512;
+ enum StringId { STR_READEST_PULLING, STR_READEST_READ_CLIPPINGS_FAILED, STR_READEST_RECHECKING,
+                 STR_READEST_REVIEW_CHANGED, STR_READEST_SAVE_FAILED, STR_READEST_REVIEW_APPLYING,
+-                STR_READEST_REVIEW_PARTIAL };
++                STR_READEST_REVIEW_PARTIAL, STR_READEST_REVIEW_POSITION_NOT_SAVED,
++                STR_READEST_REVIEW_POSITION_UNKNOWN, STR_READEST_REVIEW_POSITION_ABOUT,
++                STR_READEST_REVIEW_POSITION_CURRENT, STR_READEST_REVIEW_POSITION_DOWNLOAD,
++                STR_READEST_REVIEW_POSITION_UPLOAD };
+ constexpr size_t PUSH_BATCH = 10, PUSH_BATCH_BYTES = 48 * 1024;
+ // The local-apply fixture does not send JSON. Any attempt to POST is counted
+ // separately, so a deleted or skipped row cannot reach the wrong side unnoticed.
+@@ -28,7 +32,22 @@ struct JsonArray {
+ struct JsonDocument { void clear() {} template <typename T> T to() { return {}; } };
+ void serializeJson(const JsonDocument&, std::string&) {}
+ size_t measureJson(const JsonDocument&) { return 0; }
+-const char* tr(StringId) { return "status"; }
++const char* tr(StringId id) {
++  switch (id) {
++    case STR_READEST_REVIEW_POSITION_NOT_SAVED: return "Not saved";
++    case STR_READEST_REVIEW_POSITION_UNKNOWN: return "Unknown";
++    case STR_READEST_REVIEW_POSITION_ABOUT: return "about %d%%";
++    case STR_READEST_REVIEW_POSITION_CURRENT: return "This device: %s  |  Readest: %s";
++    case STR_READEST_REVIEW_POSITION_DOWNLOAD: return "Readest to this device: %s to %s";
++    case STR_READEST_REVIEW_POSITION_UPLOAD: return "This device to Readest: %s to %s";
++    default: return "status";
++  }
++}
++std::string formatCount(const char* fmt, int n) {
++  char text[64];
++  snprintf(text, sizeof(text), fmt, n);
++  return text;
++}
+ 
+ struct MD5Builder {
+   std::string buf;
+@@ -128,6 +147,17 @@ class ReadestSyncActivity {
+   std::string epubPath = "/test.epub";
+   readest::SyncReview review;
+   std::string highlightWitness;
++  struct PositionPlan {
++    enum class Kind { None, Upload, Download };
++    static constexpr int UnknownPercent = -1;
++    static constexpr int NoSavedPosition = -2;
++    Kind kind = Kind::None;
++    int devicePercent = UnknownPercent;
++    int readestPercent = UnknownPercent;
++    int destinationPercent = UnknownPercent;
++    bool estimatedDestination = false;
++  } reviewPosition;
++  std::array<std::string, 2> reviewPositionLines() const;
+   ReadestSyncActivity() { assert(review.init()); }
+   void setStatus(const char*) {}
+   void fail(const std::string&) { failed = true; }
+@@ -291,6 +321,33 @@ int main() {
+   grouped.toggleGroup(ReviewGroup::Delete);
+   assert(grouped.selected() == 0);
+ 
++  const auto allGroups = grouped.visibleGroups();
++  assert(allGroups.count == 4 && allGroups.groups[0] == ReviewGroup::Pull && allGroups.groups[3] == ReviewGroup::Position);
++  assert(grouped.selected() == 0);  // Unchecking is not the same as an empty group.
++  readest::SyncReview sparse;
++  assert(sparse.init() && sparse.visibleGroups().count == 0);
++  assert(sparse.add(Change::DeleteOnReadest, sparse.Missing, 10, 0, "remove"));
++  assert(sparse.add(Change::PositionToDevice, sparse.Missing, sparse.Missing, 0, {}));
++  assert(sparse.visibleGroups().count == 2 &&
++         sparse.visibleGroups().indexOf(ReviewGroup::Delete) == 0 &&
++         sparse.visibleGroups().indexOf(ReviewGroup::Position) == 1 &&
++         sparse.visibleGroups().indexOf(ReviewGroup::Push) == sparse.visibleGroups().count);
++
++  ReadestSyncActivity labels;
++  using Position = ReadestSyncActivity::PositionPlan;
++  labels.reviewPosition = {Position::Kind::Download, 22, 63, 61};
++  assert((labels.reviewPositionLines() == std::array<std::string, 2>{
++      "This device: 22%  |  Readest: 63%", "Readest to this device: 22% to 61%"}));
++  labels.reviewPosition = {Position::Kind::Upload, 22, 63, 22};
++  assert(labels.reviewPositionLines()[1] == "This device to Readest: 63% to 22%");
++  labels.reviewPosition = {Position::Kind::Download, 20, 20, 20, true};
++  assert(labels.reviewPositionLines()[1] == "Readest to this device: 20% to about 20%");
++  labels.reviewPosition = {Position::Kind::Download, 0, Position::UnknownPercent, 32};
++  assert(labels.reviewPositionLines()[0] == "This device: 0%  |  Readest: Unknown");
++  labels.reviewPosition = {Position::Kind::Upload, 5, Position::NoSavedPosition, 5};
++  assert(labels.reviewPositionLines()[0] == "This device: 5%  |  Readest: Not saved");
++  assert(labels.reviewPositionLines()[1] == "This device to Readest: Not saved to 5%");
++
+   readest::SyncReview bounded;
+   assert(bounded.init());
+   for (size_t i = 0; i < bounded.Limit; ++i)
