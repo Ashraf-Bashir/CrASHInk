@@ -2318,10 +2318,10 @@ index 0000000000000000000000000000000000000000..1b2492aaf6d559808edf788f60f7e6d2
 +};
 diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..6679252293a84905347e4f6bc9e829e7b44c6a59
+index 0000000000000000000000000000000000000000..7494436bd0a28bc10cf71ce10efdba097fd8cfe7
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.cpp
-@@ -0,0 +1,2033 @@
+@@ -0,0 +1,2056 @@
 +#include "ReadestSyncActivity.h"
 +
 +#include <ArduinoJson.h>
@@ -3889,7 +3889,10 @@ index 0000000000000000000000000000000000000000..6679252293a84905347e4f6bc9e829e7
 +  WiFi.persistent(false);
 +  if (!WiFi.mode(WIFI_STA)) return false;
 +  wifiActivated = true;
-+  const auto tryNetwork = [this](const WifiCredential& credential) {
++  // Bound saved-network discovery separately from the transfer timeout.
++  const auto joinStart = millis();
++  const auto tryNetwork = [this, joinStart](const WifiCredential& credential) {
++    if (millis() - joinStart >= 16000UL) return false;
 +    LOG_INF("RDS", "Auto-sync: joining %s", credential.ssid.c_str());
 +    if (credential.password.empty()) {
 +      WiFi.begin(credential.ssid.c_str());
@@ -3897,7 +3900,7 @@ index 0000000000000000000000000000000000000000..6679252293a84905347e4f6bc9e829e7
 +      WiFi.begin(credential.ssid.c_str(), credential.password.c_str());
 +    }
 +    const unsigned long startedAt = millis();
-+    while (readest::remainingMs() && millis() - startedAt < AUTO_SYNC_WIFI_TIMEOUT_MS) {
++    while (millis() - joinStart < 16000UL && millis() - startedAt < AUTO_SYNC_WIFI_TIMEOUT_MS) {
 +      if (hasActiveStationWifiConnection()) return true;
 +      abortIfPowerPressed();
 +      delay(100);
@@ -3915,7 +3918,7 @@ index 0000000000000000000000000000000000000000..6679252293a84905347e4f6bc9e829e7
 +  if (WIFI_STORE.getCredentialCount() == 0) return false;
 +
 +  // The usual network is not in reach: try the other saved networks that are.
-+  if (!readest::remainingMs()) return false;
++  if (millis() - joinStart >= 16000UL) return false;
 +  const int found = WiFi.scanNetworks();
 +  for (int i = 0; i < found; ++i) {
 +    const std::string ssid = WiFi.SSID(i).c_str();
@@ -3934,25 +3937,44 @@ index 0000000000000000000000000000000000000000..6679252293a84905347e4f6bc9e829e7
 +// then continue to wherever the trigger was heading.
 +bool ReadestSyncActivity::runConnected(GfxRenderer& renderer, MappedInputManager& input,
 +                                       const std::string& path, bool downloading) {
-+  if (!hasActiveStationWifiConnection() || ESP.getFreeHeap() < 85000 || ESP.getMaxAllocHeap() < 32000) return false;
++  const bool connected = hasActiveStationWifiConnection();
++  if (downloading && !connected) return false;
++  const auto enoughMemory = [] { return ESP.getFreeHeap() >= 85000 && ESP.getMaxAllocHeap() >= 32000; };
++  if (!enoughMemory()) return false;
 +  auto sync = makeUniqueNoThrow<ReadestSyncActivity>(renderer, input, SleepSyncTag{}, 0U);
 +  if (!sync) return false;
-+  sync->borrowedNetwork = downloading;
++  // This inline activity never owns the power button or the reboot path.
++  sync->borrowedNetwork = true;
 +  sync->epubPath = path;
 +  sync->state = WORKING;
++  readest::record(path, readest::Status::Running, 0, !downloading);
++  if (!connected && !sync->connectQuietly()) {
++    readest::record(path, readest::Status::NoWifi);
++    if (sync->wifiActivated) wifiOff();
++    return true;
++  }
++  // Wi-Fi can fragment the heap. Fall back only BEFORE any remote writes.
++  if (!enoughMemory()) {
++    if (sync->wifiActivated) wifiOff();
++    return false;
++  }
++  if (!downloading) {
++    WiFi.setSleep(false);
++    if (std::time(nullptr) < 1600000000) halClock.syncSystemTimeFromNTP();
++  }
 +  readest::startBudget();
-+  readest::record(path, readest::Status::Running);
 +  if (readest::remainingMs()) sync->runSync();
 +  sync->publishStatus();
 +  readest::endBudget();
 +  CLIPPINGS.unload();
++  if (sync->wifiActivated) wifiOff();
 +  return true;
 +}
 +
 +void ReadestSyncActivity::runSleepSync() {
 +  epubPath = APP_STATE.openEpubPath;
-+  readest::record(epubPath, readest::Status::Running);
-+  readest::startBudget();
++  const bool sleeping = (autoSyncWhen & 0xFF) == static_cast<uint32_t>(ReadestAutoSync::Sleep);
++  readest::record(epubPath, readest::Status::Running, 0, sleeping);
 +  // The power press that started a sleep may still be down: only a press after a release cancels.
 +  gpio.update();
 +  delay(10);
@@ -3964,11 +3986,12 @@ index 0000000000000000000000000000000000000000..6679252293a84905347e4f6bc9e829e7
 +    abortIfPowerPressed();
 +    WiFi.setSleep(false);
 +    sdFontSystem.releaseForNetwork(renderer);
-+    // Real wall-clock time for note and position timestamps.
-+    if (!halClock.syncSystemTimeFromNTP()) {
++    // A valid RTC avoids a second Wi-Fi round trip.
++    if (std::time(nullptr) < 1600000000 && !halClock.syncSystemTimeFromNTP()) {
 +      LOG_DBG("RDS", "NTP sync unavailable; Readest will stamp records itself");
 +    }
 +    abortIfPowerPressed();
++    readest::startBudget();
 +    state = WORKING;
 +    runSync();
 +    if (!sleepMode || positionPreviewPending) return;  // Child preview owns the decision, including silent boots.
@@ -4733,10 +4756,10 @@ index 0000000000000000000000000000000000000000..44b8c0c72511a2b24824c2705532acc5
 +};
 diff --git a/src/activities/settings/ReadestSettingsActivity.cpp b/src/activities/settings/ReadestSettingsActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..93f3cb1e3eb1142f85a85236f28908c9ee7944f5
+index 0000000000000000000000000000000000000000..626b6cc34f40cbc63b0799d6c89cb7b6ebfc5370
 --- /dev/null
 +++ b/src/activities/settings/ReadestSettingsActivity.cpp
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,434 @@
 +#include "ReadestSettingsActivity.h"
 +
 +#include <GfxRenderer.h>
@@ -5019,7 +5042,9 @@ index 0000000000000000000000000000000000000000..93f3cb1e3eb1142f85a85236f28908c9
 +  if (page == Page::History || page == Page::Pending || page == Page::Recent) {
 +    for (const auto& row : journal.history) {
 +      if (page == Page::Pending && (journal.latest(row.path) != &row || row.status == readest::Status::Synced)) continue;
-+      auto detail = dateLabel(row.timestamp) + "  " + statusLabel(row.status);
++      auto detail = dateLabel(row.timestamp) + "  ";
++      if (row.sleep) detail += std::string(tr(STR_SLEEP)) + "  ";
++      detail += statusLabel(row.status);
 +      if (row.pending) detail += " (" + std::to_string(row.pending) + ")";
 +      add(row.path, detail);
 +    }
@@ -5331,10 +5356,10 @@ index efe31be18e3c5e576378830ade7493a7f63ef739..b795460d2eb9aacb62430594d0a7baef
    renderer.drawRect(boxX, boxY, touchStatusIconSize, touchStatusIconSize, !darkMode);
 diff --git a/src/readest/ReadestAutomation.cpp b/src/readest/ReadestAutomation.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..43911d9c2b5786c0b1cf0d5a2c6892a7be17b4f0
+index 0000000000000000000000000000000000000000..c23bd2a514edab8a8fb990c801c595b20233b006
 --- /dev/null
 +++ b/src/readest/ReadestAutomation.cpp
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,138 @@
 +#include "ReadestAutomation.h"
 +#include <Arduino.h>
 +#include <Logging.h>
@@ -5393,7 +5418,7 @@ index 0000000000000000000000000000000000000000..43911d9c2b5786c0b1cf0d5a2c6892a7
 +bool eligible(const std::string& path, Event event) {
 +  if (path.empty() || !FsHelpers::hasEpubExtension(path)) return false;
 +  const auto skip = [&](Status why) {
-+    if (event == Event::Sleep) record(path, why);
++    if (event == Event::Sleep) record(path, why, 0, true);
 +    return false;
 +  };
 +  const bool account = READEST_STORE.hasCredentials();
@@ -5409,7 +5434,7 @@ index 0000000000000000000000000000000000000000..43911d9c2b5786c0b1cf0d5a2c6892a7
 +  }
 +  uint16_t battery = 0;
 +  if (opt.battery && powerManager.readBatteryPercentage(battery) && battery < opt.battery) {
-+    record(path, Status::LowBattery);
++    record(path, Status::LowBattery, 0, event == Event::Sleep);
 +    return false;
 +  }
 +  return true;
@@ -5425,7 +5450,7 @@ index 0000000000000000000000000000000000000000..43911d9c2b5786c0b1cf0d5a2c6892a7
 +    if (result.history.size() == 32) break;
 +    const auto status = row["s"] | 0U;
 +    if (status > static_cast<unsigned>(Status::NoContent)) continue;
-+    result.history.push_back({row["p"] | "", static_cast<Status>(status), row["t"] | 0U, row["n"] | 0U});
++    result.history.push_back({row["p"] | "", static_cast<Status>(status), row["t"] | 0U, row["n"] | 0U, row["sleep"] | false});
 +  }
 +  return result;
 +}
@@ -5440,14 +5465,16 @@ index 0000000000000000000000000000000000000000..43911d9c2b5786c0b1cf0d5a2c6892a7
 +  if (entry->status == Status::Running) return "[~] ";
 +  return "[!] ";
 +}
-+void record(const std::string& path, Status status, uint32_t pending) {
++void record(const std::string& path, Status status, uint32_t pending, bool sleep) {
 +  if (path.empty()) return;
 +  auto log = Journal::load();
 +  const auto now = std::time(nullptr);
 +  const uint32_t stamp = now > 1600000000 ? static_cast<uint32_t>(now) : 0;
-+  if (!log.history.empty() && log.history.front().path == path && log.history.front().status == Status::Running)
++  if (!log.history.empty() && log.history.front().path == path && log.history.front().status == Status::Running) {
++    sleep |= log.history.front().sleep;
 +    log.history.erase(log.history.begin());
-+  log.history.insert(log.history.begin(), {path, status, stamp, pending});
++  }
++  log.history.insert(log.history.begin(), {path, status, stamp, pending, sleep});
 +  JsonDocument doc;
 +  doc["generation"] = READEST_STORE.generation;
 +  doc["last"] = status == Status::Synced && stamp ? stamp : log.lastSuccess;
@@ -5459,6 +5486,7 @@ index 0000000000000000000000000000000000000000..43911d9c2b5786c0b1cf0d5a2c6892a7
 +    row["s"] = static_cast<uint8_t>(event.status);
 +    row["t"] = event.timestamp;
 +    row["n"] = event.pending;
++    if (event.sleep) row["sleep"] = true;
 +  }
 +  if (!PersistableStoreBase::writeDocToFile(journalPath, doc))
 +    LOG_ERR("RDS", "Failed to write Readest history");
@@ -5472,10 +5500,10 @@ index 0000000000000000000000000000000000000000..43911d9c2b5786c0b1cf0d5a2c6892a7
 +}  // namespace readest
 diff --git a/src/readest/ReadestAutomation.h b/src/readest/ReadestAutomation.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..e6020ab774ff380c401bc65d06f3d8baf7ef1fd7
+index 0000000000000000000000000000000000000000..66c283ec02c39b51ab6aa80f02fe9349f2b2c038
 --- /dev/null
 +++ b/src/readest/ReadestAutomation.h
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,83 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -5532,6 +5560,7 @@ index 0000000000000000000000000000000000000000..e6020ab774ff380c401bc65d06f3d8ba
 +  std::string path;
 +  Status status = Status::Unknown;
 +  uint32_t timestamp = 0, pending = 0;
++  bool sleep = false;
 +};
 +struct Journal {
 +  std::vector<LogEntry> history;
@@ -5548,7 +5577,7 @@ index 0000000000000000000000000000000000000000..e6020ab774ff380c401bc65d06f3d8ba
 +  const LogEntry* latest(const std::string& path) const;
 +  const char* badge(const std::string& path) const;
 +};
-+void record(const std::string& path, Status status, uint32_t pending = 0);
++void record(const std::string& path, Status status, uint32_t pending = 0, bool sleep = false);
 +bool initialized(const std::string& path);
 +bool markInitialized(const std::string& hash);
 +void resetMatches();
@@ -8023,7 +8052,7 @@ index 0000000000000000000000000000000000000000..df5c91080842144103b4897cc452ab88
 +    source[source.index("void ReadestSyncActivity::applyAutomatic()"):source.index("void ReadestSyncActivity::finishPositionSync(")])
 diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..592678c45a1df03328846ee0cbf239174d3d1b35
+index 0000000000000000000000000000000000000000..5968bd3242ead53cc7533f9293f746f369794e4c
 --- /dev/null
 +++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 @@ -0,0 +1,463 @@
@@ -8044,7 +8073,7 @@ index 0000000000000000000000000000000000000000..592678c45a1df03328846ee0cbf23917
 +namespace ReaderUtils { void applyOrientation(int, int) {} }
 +namespace readest {
 +void endBudget() {}
-+void record(const std::string& path, Status status, uint32_t) {
++void record(const std::string& path, Status status, uint32_t, bool) {
 +  assert(path == "/test.epub" && status == Status::Review);
 +}
 +}
