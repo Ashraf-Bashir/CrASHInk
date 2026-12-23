@@ -50,7 +50,7 @@ index 0000000000000000000000000000000000000000..4a2c4838641c7cabcf82769378b51fec
 +Unsupported CFI extensions or unverified cross-edition matches retain a position
 +preview rather than silently making an uncertain jump.
 diff --git a/lib/KOReaderSync/ChapterXPathResolver.cpp b/lib/KOReaderSync/ChapterXPathResolver.cpp
-index 8b3e6ad6e19ab75acabc683d739bd43e7b45416a..dc76a6110b9866b4992f15d1bc81971064598494 100644
+index 8b3e6ad6e19ab75acabc683d739bd43e7b45416a..b094195d67c139d7acd39f33af41fa1df12c6472 100644
 --- a/lib/KOReaderSync/ChapterXPathResolver.cpp
 +++ b/lib/KOReaderSync/ChapterXPathResolver.cpp
 @@ -1,19 +1,26 @@
@@ -80,7 +80,7 @@ index 8b3e6ad6e19ab75acabc683d739bd43e7b45416a..dc76a6110b9866b4992f15d1bc819710
  namespace {
  std::string stripPrefix(const XML_Char* name) {
    if (!name) {
-@@ -718,3 +725,1414 @@ std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::share
+@@ -718,3 +725,1438 @@ std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::share
    }
    return xpath;
  }
@@ -539,6 +539,19 @@ index 8b3e6ad6e19ab75acabc683d739bd43e7b45416a..dc76a6110b9866b4992f15d1bc819710
 +    }
 +  }
 +
++  XPathStrictCache* capture = nullptr;
++  void accept(uint32_t cp) {
++    if (capture && position < capture->capacity) capture->data[position] = cp;
++    while (matched > 0 && cp != needle[matched]) matched = failure[matched - 1];
++    if (cp == needle[matched]) matched++;
++    if (matched == needle.size()) {
++      if (matches.size() < MAX_MATCHES)
++        matches.push_back({position + 1 - static_cast<uint32_t>(matched), position});
++      matched = failure[matched - 1];
++    }
++    position++;
++  }
++
 +  const std::vector<Match>& getMatches() const { return matches; }
 +  // Match positions in the whole spine item, for relative-position estimates.
 +  uint32_t totalPositions() const { return position; }
@@ -569,23 +582,13 @@ index 8b3e6ad6e19ab75acabc683d739bd43e7b45416a..dc76a6110b9866b4992f15d1bc819710
 +
 +  void onCharacterData(const XML_Char* data, const int len) override {
 +    if (!insideBody || nonVisibleDepth > 0 || textHidden() || len <= 0 || stopped || needle.empty()) return;
-+    const size_t n = needle.size();
 +    const unsigned char* ptr = reinterpret_cast<const unsigned char*>(data);
 +    const unsigned char* end = ptr + len;
 +    uint32_t folded[3];
 +    while (ptr < end) {
 +      const size_t count = foldChar(utf8NextCodepoint(&ptr), mode, folded);
 +      for (size_t f = 0; f < count; ++f) {
-+        const uint32_t cp = folded[f];
-+        while (matched > 0 && cp != needle[matched]) matched = failure[matched - 1];
-+        if (cp == needle[matched]) matched++;
-+        if (matched == n) {
-+          if (matches.size() < MAX_MATCHES) {
-+            matches.push_back({position + 1 - static_cast<uint32_t>(n), position});
-+          }
-+          matched = failure[matched - 1];
-+        }
-+        position++;
++        accept(folded[f]);
 +      }
 +    }
 +  }
@@ -731,14 +734,26 @@ index 8b3e6ad6e19ab75acabc683d739bd43e7b45416a..dc76a6110b9866b4992f15d1bc819710
 +// Runs pass 1 in `mode` and picks the occurrence nearest `positionHint`.
 +bool locateTextWithMode(const std::shared_ptr<Epub>& epub, const std::string& href, const std::string& text,
 +                        const float positionHint, const MatchMode mode, XPathTextLocation& out, bool* unique = nullptr,
-+                        bool* scanned = nullptr) {
++                        bool* scanned = nullptr, XPathStrictCache* cache = nullptr, int spine = -1) {
 +  if (scanned) *scanned = false;
 +  const std::vector<uint32_t> needle = matchCodepoints(text, mode);
 +  if (needle.empty()) return false;
 +
 +  TextMatchScanner scanner(needle, mode);
-+  if (!scanner.ok() || !epub->readItemContentsToStream(href, scanner, 1024) || !scanner.finish()) {
-+    return false;
++  if (cache && cache->book == epub.get() && cache->spine == spine && cache->length) {
++    for (size_t i = 0; i < cache->length; ++i) scanner.accept(cache->data[i]);
++  } else {
++    if (cache && cache->data) {
++      cache->length = 0;
++      scanner.capture = cache;
++    }
++    if (!scanner.ok() || !epub->readItemContentsToStream(href, scanner, 1024) || !scanner.finish()) return false;
++    // Never use a partial chapter, including after an I/O failure.
++    if (scanner.capture && scanner.totalPositions() <= cache->capacity) {
++      cache->length = scanner.totalPositions();
++      cache->book = epub.get();
++      cache->spine = spine;
++    }
 +  }
 +  if (scanned) *scanned = true;
 +  const auto& matches = scanner.getMatches();
@@ -991,6 +1006,15 @@ index 8b3e6ad6e19ab75acabc683d739bd43e7b45416a..dc76a6110b9866b4992f15d1bc819710
 +  return !href.empty() && locateTextFuzzy(epub, href, text, positionHint, out);
 +}
 +}  // namespace
++
++bool ChapterXPathResolver::locateStrict(const std::shared_ptr<Epub>& epub, int spineIndex, const std::string& text,
++                                        float hint, XPathTextLocation& out, XPathStrictCache& cache) {
++  out = {};
++  if (!epub || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) return false;
++  const auto href = epub->getSpineItem(spineIndex).href;
++  return !href.empty() && locateTextWithMode(epub, href, text, hint, MatchMode::Strict, out, nullptr, nullptr,
++                                              &cache, spineIndex);
++}
 +
 +bool ChapterXPathResolver::locateText(const std::shared_ptr<Epub>& epub, const int spineIndex, const std::string& text,
 +                                      const float positionHint, XPathTextLocation& out) {
@@ -1496,10 +1520,10 @@ index 8b3e6ad6e19ab75acabc683d739bd43e7b45416a..dc76a6110b9866b4992f15d1bc819710
 +  return std::move(stream->cfi);
 +}
 diff --git a/lib/KOReaderSync/ChapterXPathResolver.h b/lib/KOReaderSync/ChapterXPathResolver.h
-index fa2705319092aace703b04ffa9e34cf803dc0cc9..9a60151e88a51900412a00af29158f6dc60863cf 100644
+index fa2705319092aace703b04ffa9e34cf803dc0cc9..0a0c2c684c29731be57b3fc27b8961b8e8e31234 100644
 --- a/lib/KOReaderSync/ChapterXPathResolver.h
 +++ b/lib/KOReaderSync/ChapterXPathResolver.h
-@@ -6,6 +6,29 @@
+@@ -6,8 +6,42 @@
  #include <memory>
  #include <string>
  
@@ -1526,10 +1550,23 @@ index fa2705319092aace703b04ffa9e34cf803dc0cc9..9a60151e88a51900412a00af29158f6d
 +  bool valid() const { return first < end && end != UINT32_MAX; }
 +};
 +
++// Caller owns the optional storage and scopes it to one open chapter.
++struct XPathStrictCache {
++  uint32_t* data = nullptr;
++  size_t capacity = 0;
++  size_t length = 0;
++  const Epub* book = nullptr;
++  int spine = -1;
++};
++
  class ChapterXPathResolver {
   public:
++  static bool locateStrict(const std::shared_ptr<Epub>& epub, int spineIndex, const std::string& text,
++                           float positionHint, XPathTextLocation& out, XPathStrictCache& cache);
    /**
-@@ -16,6 +39,10 @@ class ChapterXPathResolver {
+    * Resolve the Nth paragraph in a spine item to its real XHTML ancestry path.
+    *
+@@ -16,6 +50,10 @@ class ChapterXPathResolver {
     *
     * An empty string means parsing failed or the paragraph index was not found.
     */
@@ -1540,7 +1577,7 @@ index fa2705319092aace703b04ffa9e34cf803dc0cc9..9a60151e88a51900412a00af29158f6d
    static std::string findXPathForParagraph(const std::shared_ptr<Epub>& epub, int spineIndex, uint16_t paragraphIndex);
  
    /**
-@@ -46,4 +73,58 @@ class ChapterXPathResolver {
+@@ -46,4 +84,58 @@ class ChapterXPathResolver {
    // text nodes. With no following text, return empty (or the split-book fallback).
    static std::string findXPathForVisibleTextOffset(const std::shared_ptr<Epub>& epub, int spineIndex,
                                                     uint32_t visibleTextOffset, uint8_t minimumPathDepth = 0);
@@ -7117,10 +7154,10 @@ index 4f81b4e97092e2257ca1b9fc4da3b98a42070959..9d63bcbfe210f6838391a5f43c63d943
    EpubReaderActivity reader;
    Clipping clip;
 diff --git a/test/koreader_xpath_resolver/KOReaderXPathResolverTest.cpp b/test/koreader_xpath_resolver/KOReaderXPathResolverTest.cpp
-index ba9d9e236cbcaf45221fe2b8adde401cecc464e1..fa55728d60218d0bf9f1e296c5435e614d5dbb89 100644
+index ba9d9e236cbcaf45221fe2b8adde401cecc464e1..3b71f93415ecd2180b5f1e0ac03c37a55edd8867 100644
 --- a/test/koreader_xpath_resolver/KOReaderXPathResolverTest.cpp
 +++ b/test/koreader_xpath_resolver/KOReaderXPathResolverTest.cpp
-@@ -430,3 +430,30 @@ TEST(KOReaderXPathResolver, OnlyNormalizesTheTwoFirstSiblingBodySteps) {
+@@ -430,3 +430,50 @@ TEST(KOReaderXPathResolver, OnlyNormalizesTheTwoFirstSiblingBodySteps) {
    normalizeEpubBodies(xpath);
    EXPECT_EQ(xpath, "/body/DocFragment[2]/body/div[1]/p[1]/text()[1].4");
  }
@@ -7150,6 +7187,26 @@ index ba9d9e236cbcaf45221fe2b8adde401cecc464e1..fa55728d60218d0bf9f1e296c5435e61
 +  ASSERT_TRUE(ChapterXPathResolver::extractText(epub, 0, located, quote, &source));
 +  EXPECT_EQ(quote, "same phrase");
 +  EXPECT_FALSE(source.valid());
++}
++
++TEST(HighlightGeometry, ReusesOnlyCompleteStrictChapterPositions) {
++  auto book = epubWith("<html><body><p>First café</p><p>Last café</p></body></html>");
++  uint32_t buffer[64];
++  XPathStrictCache cache{buffer, 64};
++  XPathTextLocation quote, row;
++  ASSERT_TRUE(ChapterXPathResolver::locateStrict(book, 0, "café", .9f, quote, cache));
++  ASSERT_TRUE(quote.ambiguous);
++  ASSERT_TRUE(ChapterXPathResolver::locateStrict(book, 0, "Last café", .9f, row, cache));
++  EXPECT_EQ(row.end, quote.end);
++  EXPECT_EQ(row.total, quote.total);
++  EXPECT_FALSE(ChapterXPathResolver::locateStrict(book, 0, "absent", .5f, row, cache));
++  EXPECT_EQ(book->streamReads, 1u);
++  cache = {buffer, 2};
++  ASSERT_TRUE(ChapterXPathResolver::locateStrict(book, 0, "Last", .5f, row, cache));
++  EXPECT_EQ(cache.length, 0u);
++  book->failRead = true;
++  EXPECT_FALSE(ChapterXPathResolver::locateStrict(book, 0, "First", .5f, row, cache));
++  EXPECT_EQ(cache.length, 0u);
 +}
 diff --git a/test/koreader_xpath_resolver/stubs/Epub.h b/test/koreader_xpath_resolver/stubs/Epub.h
 index c659c5a1fa1ef17734d036c4d7f6cebcd3c6a06e..79eeb55034415eb04ade1b88e59b1dbbc53c9471 100644

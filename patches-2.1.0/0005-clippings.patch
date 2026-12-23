@@ -5420,7 +5420,7 @@ index 0000000000000000000000000000000000000000..40b657bddfd4cbef043b2d1c82de720b
 +};
 diff --git a/src/activities/reader/HighlightDragPaging.h b/src/activities/reader/HighlightDragPaging.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..bf48318b98495d02677f897369ca410cbfb57571
+index 0000000000000000000000000000000000000000..3316d4f1e9ce1ca039dbabadf445119020fcd504
 --- /dev/null
 +++ b/src/activities/reader/HighlightDragPaging.h
 @@ -0,0 +1,48 @@
@@ -5429,7 +5429,7 @@ index 0000000000000000000000000000000000000000..bf48318b98495d02677f897369ca410c
 +
 +// Keep the target below the final line, even with tight reader margins.
 +namespace HighlightForwardPaging {
-+constexpr uint32_t holdMs = 600;
++constexpr uint32_t holdMs = 250;
 +inline bool inMargin(int y, int textBottom, int screenHeight) {
 +  return y >= screenHeight - 24 && y >= textBottom;
 +}
@@ -6256,10 +6256,10 @@ index 0000000000000000000000000000000000000000..4868527f0379abe151c85e3b0ae64569
 +}
 diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f8c639f85
+index 0000000000000000000000000000000000000000..0879beb97aba55434e07ea032f99ae40021bcf46
 --- /dev/null
 +++ b/src/activities/reader/OnPageHighlightActivity.cpp
-@@ -0,0 +1,1110 @@
+@@ -0,0 +1,1138 @@
 +#include "clippings/HighlightMerge.h"
 +#include "clippings/HighlightWriteTask.h"
 +#include "OnPageHighlightActivity.h"
@@ -6280,6 +6280,7 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +#include "HighlightWordSlices.h"
 +#include "PageWordGeometry.h"
 +#include "ReaderUtils.h"
++#include "ReaderRefreshScope.h"
 +#include "WorkflowyShareActivity.h"
 +#include "workflowy/WorkflowyIcon.h"
 +#include "clippings/SelectionRibbon.h"
@@ -6419,8 +6420,16 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +  if (clip) spine = clip->spineIndex;
 +  // Temporary quote/page strings are bounded by CLIPPING_TEXT_MAX (60 KiB),
 +  // released before the first render; no second framebuffer is retained.
++#if FREEINK_DEVICE_X4PRO
++  // Keep one bounded strict stream only while editing this spine. The same
++  // positions serve the quote, page, individual rows and adjacent pages.
++  constexpr size_t capacity = 65536;
++  chapterStorage = makePsramByteBufferNoThrow(capacity * sizeof(uint32_t));
++  chapter = {reinterpret_cast<uint32_t*>(chapterStorage.get()), chapterStorage ? capacity : 0};
++#endif
 +  ready = clip && clip->tableSelection == UINT16_MAX && CLIPPINGS.readClippingText(index, text) &&
-+          ChapterXPathResolver::locateText(book, spine, text, hint, original);
++          (locateStrict(text, hint, original) ||
++           ChapterXPathResolver::locateText(book, spine, text, hint, original));
 +  if (ready && original.loose) {
 +    // Imported punctuation may differ. Convert only an identical loose key to
 +    // the chapter's own strict wording; never edit fuzzy character positions.
@@ -6449,6 +6458,10 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +  requestUpdate();
 +}
 +
++bool OnPageHighlightActivity::locateStrict(const std::string& text, float position, XPathTextLocation& result) {
++  return ChapterXPathResolver::locateStrict(book, spine, text, position, result, chapter);
++}
++
 +bool OnPageHighlightActivity::visitLine(const PageTextLine& line, bool measure, std::string& text) {
 +  if (!line.block || line.isTableText) return true;
 +  const auto& block = *line.block;
@@ -6466,7 +6479,7 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +    if (!ChapterXPathResolver::strictTextLength(text)) return true;
 +    XPathTextLocation located;
 +    const float rowHint = wordCount && originalChapterLength ? static_cast<float>(original.total) / originalChapterLength : hint;
-+    if (!ChapterXPathResolver::locateText(book, spine, text, rowHint, located) || located.loose ||
++    if (!locateStrict(text, rowHint, located) || located.loose ||
 +        located.end - located.start + 1 != ChapterXPathResolver::strictTextLength(text) ||
 +        (wordCount && located.start < original.total)) return false;
 +    original.total = located.start;
@@ -6515,13 +6528,14 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +          [](std::string_view glyph) { return ChapterXPathResolver::strictTextLength(std::string(glyph)); },
 +          [&](size_t first, size_t end, uint32_t start, uint32_t last) {
 +            auto& word = words[wordCount++];
-+            const int from = advance(first), to = advance(end);
-+            const int fullWidth = advance(token.size());
++            const bool whole = first == 0 && end == token.size();
++            const int fullWidth = whole ? 0 : advance(token.size());
++            const int from = whole ? 0 : advance(first), to = whole ? 0 : end == token.size() ? fullWidth : advance(end);
 +            const int pieceLeft = rtl ? fullWidth - to : from;
 +            const int pieceRight = rtl ? fullWidth - from : to;
-+            const int x = first == 0 && end == token.size() ? geometry.xOffset
++            const int x = whole ? geometry.xOffset
 +                              : std::max(geometry.xOffset, rawX + pieceLeft);
-+            const int right = first == 0 && end == token.size() ? geometry.xOffset + geometry.width
++            const int right = whole ? geometry.xOffset + geometry.width
 +                              : std::min(geometry.xOffset + geometry.width, rawX + pieceRight);
 +            word.rect = Rect{left + line.xPos + x, top + line.yPos, std::max(0, right - x),
 +                             ribbonHeight};
@@ -6560,7 +6574,7 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +  if (!page || !page->forEachTextLine(visitor, &context) || !wordCount) return false;
 +  XPathTextLocation pageLocation;
 +  const uint32_t pageLength = ChapterXPathResolver::strictTextLength(text);
-+  mapLines = !ChapterXPathResolver::locateText(book, spine, text, hint, pageLocation) || pageLocation.loose ||
++  mapLines = !locateStrict(text, hint, pageLocation) || pageLocation.loose ||
 +             pageLocation.end - pageLocation.start + 1 != pageLength;
 +  // Activity-lifetime page geometry: <=1024 words (up to ~36 KiB), too large for
 +  // the task stack. Fallible and allocated once, never while dragging/rendering.
@@ -6834,6 +6848,18 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +#endif
 +}
 +
++#if FREEINK_DEVICE_X4PRO
++void OnPageHighlightActivity::returnPreview(ClippingColor color) {
++  HighlightPageAction response{false, static_cast<uint16_t>(index), 0, 0, pageOffset, false, true,
++                               static_cast<uint8_t>(color)};
++  if (rangeChanged())
++    response.draftRange = HighlightPageAction::DraftRange{
++        range.start, range.end, original.total, original.loose, original.ambiguous, draftSourceStart, draftSourceEnd};
++  setResult(response);
++  finish();
++}
++#endif
++
 +void OnPageHighlightActivity::closePopup(const bool share, const std::optional<ClippingColor> color) {
 +  if (!rangeChanged()) {
 +    if (pageOffset)
@@ -6845,6 +6871,14 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +  {
 +    RenderLock lock(*this);
 +#if FREEINK_DEVICE_X4PRO
++    // A plain dismissal keeps the current shade. Hand the adjusted range
++    // to the reader now, just like a color tap. Sharing needs durable text.
++    if (!share && !highlightWrite::busy()) {
++      if (const auto* clip = CLIPPINGS.clippingAt(index)) {
++        returnPreview(color.value_or(clip->color));
++        return;
++      }
++    }
 +    shareAfterSave = share;
 +#endif
 +    saveRange(color);
@@ -7018,13 +7052,7 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +      RenderLock lock(*this);
 +      // Hand the complete edit back before touching storage, so this popup
 +      // closes and the reader displays the shade on the first frame back.
-+      HighlightPageAction response{false, static_cast<uint16_t>(index), 0, 0, pageOffset, false, true,
-+                                   static_cast<uint8_t>(action)};
-+      if (rangeChanged())
-+        response.draftRange = HighlightPageAction::DraftRange{
-+            range.start, range.end, original.total, original.loose, original.ambiguous, draftSourceStart, draftSourceEnd};
-+      setResult(response);
-+      finish();
++      returnPreview(static_cast<ClippingColor>(action));
 +#else
 +      if (rangeChanged()) {
 +        closePopup(false, static_cast<ClippingColor>(action));
@@ -7362,7 +7390,7 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +  dragFrameReady = dragging.load();
 +  // Opening quote controls and releasing a handle must not run a flashing
 +  // page waveform. The framebuffer is rebuilt above whenever needed.
-+  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
++  ReaderUtils::displayTextSelection(renderer);
 +#if defined(SIMULATOR) && FREEINK_DEVICE_X4PRO
 +  if (!simulatorPresented) {
 +    simulatorFirstFrameHandles = ready && firstHandle.width && lastHandle.width;
@@ -7372,12 +7400,13 @@ index 0000000000000000000000000000000000000000..be00b6181140d774baa2ae03bdfaa00f
 +}
 diff --git a/src/activities/reader/OnPageHighlightActivity.h b/src/activities/reader/OnPageHighlightActivity.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..a8cebf082daaffde7aeee09353bf28d67b8ab6f4
+index 0000000000000000000000000000000000000000..12a9bf820e4a390fa747f0c765a78a11d9d78886
 --- /dev/null
 +++ b/src/activities/reader/OnPageHighlightActivity.h
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,129 @@
 +#pragma once
 +#include <Epub.h>
++#include <Memory.h>
 +#include <Epub/Page.h>
 +
 +#include <array>
@@ -7443,6 +7472,11 @@ index 0000000000000000000000000000000000000000..a8cebf082daaffde7aeee09353bf28d6
 +  std::atomic<int> firstTextY{0}, lastTextBottom{0};
 +  bool turnPage(int direction);
 +  uint16_t spine = 0;
++#if FREEINK_DEVICE_X4PRO
++  HeapByteBuffer chapterStorage;
++#endif
++  XPathStrictCache chapter{};
++  bool locateStrict(const std::string& text, float position, XPathTextLocation& result);
 +  XPathTextLocation original{};
 +  OnPageHighlightRange range{}, saved{};
 +  Rect firstHandle{}, lastHandle{};
@@ -7492,6 +7526,7 @@ index 0000000000000000000000000000000000000000..a8cebf082daaffde7aeee09353bf28d6
 +    bool seekEndpoint = false;
 +  };
 +  BoundaryStep boundaryStep(HighlightToolbar::Action action) const;
++  void returnPreview(ClippingColor color);
 +  bool shareAfterSave = false;
 +  bool moveBoundaryAcrossPages(HighlightToolbar::Action action, BoundaryStep step);
 +  bool buildWords(bool allowOffRange = false);
@@ -15993,7 +16028,7 @@ index 0000000000000000000000000000000000000000..7afe547a95956bb225489cbcbc6aa7ef
 +}
 diff --git a/test/highlight_word_edit/OnPagePagingTest.cpp b/test/highlight_word_edit/OnPagePagingTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..15edc647c6322ed88e24a91c69ebef81fb5a0df8
+index 0000000000000000000000000000000000000000..8044015996d361f3e280d90a1a974081faf5665d
 --- /dev/null
 +++ b/test/highlight_word_edit/OnPagePagingTest.cpp
 @@ -0,0 +1,85 @@
@@ -16040,12 +16075,12 @@ index 0000000000000000000000000000000000000000..15edc647c6322ed88e24a91c69ebef81
 + HighlightDragPaging dwell;dwell.begin(100,200);
 + assert(dwell.track(100,200,60,700,800,0)==0);
 + assert(dwell.track(100,780,60,700,800,10)==0);
-+ assert(dwell.track(100,780,60,700,800,609)==0);
-+ assert(dwell.track(100,780,60,700,800,610)==1);
++ assert(dwell.track(100,780,60,700,800,259)==0);
++ assert(dwell.track(100,780,60,700,800,260)==1);
 + dwell.turned(100,780);
 + assert(dwell.track(100,780,60,700,800,1000)==0); // no skipped pages while stationary
 + assert(dwell.track(101,780,60,700,800,1001)==0);
-+ assert(dwell.track(101,780,60,700,800,1601)==1);
++ assert(dwell.track(101,780,60,700,800,1251)==1);
 + dwell.begin(100,200);
 + assert(dwell.track(100,20,60,700,800,40)==0);
 + assert(dwell.track(100,20,60,700,800,240)==-1);
