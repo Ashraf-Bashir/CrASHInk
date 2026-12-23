@@ -1,0 +1,271 @@
+diff --git a/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h b/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
+index e5d5d853895dfc1dc7f1ede0320a15496e5c51e0..5e25a7fb7cce84602835b1e89f43a877f4ea149d 100644
+--- a/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
++++ b/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
+@@ -30,6 +30,8 @@ struct GrayscaleCapabilities {
+   bool stagingWhileBusy = false;
+ 
+   bool regionalDirect = false;
++  // The text overlay combines its two masks into one gray shade.
++  bool singleToneTextOverlay = false;
+ 
+   constexpr bool supported() const { return encoding != GrayscaleEncoding::Unsupported; }
+ };
+diff --git a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
+index 18a647c22c71d88397ec306986c6567ec867fb6b..b918097d5aa1a5ca2a992817ff7d94f81fdfdc9c 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
++++ b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
+@@ -1210,15 +1210,12 @@ void Ssd1677Driver::seedPreviousFrame(EpdBus& bus, const uint8_t* buf) {
+ 
+ void Ssd1677Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback, bool turnOff) {
+   if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready()) {
+-    if (fallback != RefreshMode::Fast || _needsInitialFull) {
+-      // Stock runs a clean refresh asked for inside the reader as the clean
+-      // text pass, which needs the shown page; otherwise it is an OTP clean.
+-      if (_stockTextPages && !_needsInitialFull && _textAa.onPanel()) {
+-        _textPolicy.requestClean();
+-      } else {
+-        display(bus, fb, nullptr, fallback, false);
+-        _textPolicy.gcDone();
+-      }
++    if (!_needsInitialFull && fallback == RefreshMode::Half && BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro) {
++      // Drive every white pixel in the final AA waveform on automatic cleanup.
++      // Keep the separately requested Full and mandatory recovery refreshes.
++      _textAa.invalidate();
++    } else if (fallback != RefreshMode::Fast || _needsInitialFull) {
++      display(bus, fb, nullptr, fallback, false);
+     }
+     _absoluteInput = false;
+     _textAa.begin(fb);
+@@ -1379,10 +1376,9 @@ void Ssd1677Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, co
+     bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
+     bus.data(0xCC);
+     bus.cmd(CMD_MASTER_ACTIVATION);
+-    // Like stock, update the charge history while the waveform runs. Both
+-    // planes are already in controller RAM; a failed refresh discards it.
+-    _textAa.finish(doses[0], doses[1], doses[2], doses[3]);
+-    if (_stockTextPages && !window) _textPolicy.shown(page);
++    // The mask uploads are complete. Update CPU-only charge history while
++    // the panel is driving; discard that history if the refresh times out.
++    _textAa.finish(textDose(_textLut, 0), textDose(_textLut, 2), textDose(_textLut, 1), textDose(_textLut, 3));
+     bus.waitRefreshComplete("SSD1677 one-pass text AA");
+     if (bus.isBusy()) { _textAa.invalidate(); _needsInitialFull = true; return; }
+     _isScreenOn = true;
+diff --git a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h
+index dfeccbc866948b3e8be53a4068d7c20bc7333c7d..4ae1fbb476e7652ac481cb329df79341e007b19e 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h
++++ b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.h
+@@ -135,7 +135,7 @@ class Ssd1677Driver : public PanelDriver {
+ 
+   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override {
+     if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready())
+-      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
++      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false, false, true};
+     if (mode == GrayscaleMode::Absolute && _cfg.absoluteGrayscale)
+       return {GrayscaleEncoding::AbsolutePlanes, GrayscaleBase::Combined, true, false, false};
+     if (mode != GrayscaleMode::Overlay || !_cfg.overlayGrayscale) return {};
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
+index 2ddabdb3862e1f8357fa4c5cfa651b7143bdcdc9..4ebfdc93e4bb9c832fd03e2653fdafe783252294 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
+@@ -708,15 +708,12 @@ void Uc8179Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode
+     restoreBwConfiguration(bus);
+     _directGrayPass = false;
+     _directGrayPlanes = 0;
+-    if (fallback != RefreshMode::Fast || _needFullClear) {
+-      // Stock runs a full refresh asked for inside the reader as the clean
+-      // text pass, which needs the shown page; otherwise it is an OTP GC.
+-      if (!_needFullClear && _textAa.onPanel()) {
+-        _textPolicy.requestClean();
+-      } else {
+-        display(bus, fb, nullptr, fallback, false);
+-        _textPolicy.gcDone();
+-      }
++    if (!_needFullClear && fallback == RefreshMode::Half && BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro) {
++      // Drive every white pixel in the final AA waveform on automatic cleanup.
++      // Keep the separately requested Full and mandatory recovery refreshes.
++      _textAa.invalidate();
++    } else if (fallback != RefreshMode::Fast || _needFullClear) {
++      display(bus, fb, nullptr, fallback, false);
+     }
+     _absoluteInput = false;
+     _textAa.begin(fb);
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
+index 3b159396624b24810c18e9e250a0df1d3cb724e5..84975824c86081e84c65b6ad8a5b2a6b247ec3c6 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
+@@ -102,7 +102,7 @@ class Uc8179Driver : public PanelDriver {
+   void preconditionGrayscale(EpdBus& bus, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
+   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override {
+     if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready())
+-      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
++      return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false, false, true};
+     if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
+       return {GrayscaleEncoding::AbsolutePlanes,
+               mode == GrayscaleMode::Direct ? GrayscaleBase::Combined : GrayscaleBase::Separate,
+@@ -188,6 +188,7 @@ class Uc8179Driver : public PanelDriver {
+   bool _absoluteGrayPlanes = false;
+   bool _absoluteInput = false;
+   GrayscaleWindow _grayWindow{};
++  bool _directGrayOnPanel = false;
+   bool _directGrayPass = false;
+   bool _directGrayConfigured = false;
+   uint8_t _directGrayPlanes = 0;
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
+index 6d7244a2430d9f38b347a941ab17f6b3710c163f..225a36b3933ac253aec721a5ffb3f60fd131d6cb 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
+@@ -654,7 +654,7 @@ void Uc8279X4Driver::deepSleep(EpdBus& bus) {
+ // plane1/MSB -> DTM2 (0x13).
+ GrayscaleCapabilities Uc8279X4Driver::grayscaleCapabilities(GrayscaleMode mode) const {
+   if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready())
+-    return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
++    return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false, false, true};
+   // Firmware 26110201 adds an explicit ZHX quality packet for Pro 0x67.
+   if (BoardConfig::ACTIVE.displayControllerVariant == 0x67 && !selectImagePacket()) return {};
+   if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
+@@ -667,15 +667,12 @@ GrayscaleCapabilities Uc8279X4Driver::grayscaleCapabilities(GrayscaleMode mode)
+ void Uc8279X4Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback,
+                                     bool turnOff) {
+   if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready()) {
+-    if (fallback != RefreshMode::Fast || _needFullClear) {
+-      // Stock runs a full refresh asked for inside the reader as the clean
+-      // text pass, which needs the shown page; otherwise it is an OTP GC.
+-      if (!_needFullClear && _textAa.onPanel()) {
+-        _textPolicy.requestClean();
+-      } else {
+-        display(bus, fb, nullptr, fallback, false);
+-        _textPolicy.gcDone();
+-      }
++    if (!_needFullClear && fallback == RefreshMode::Half && BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro) {
++      // Drive every white pixel in the final AA waveform on automatic cleanup.
++      // Keep the separately requested Full and mandatory recovery refreshes.
++      _textAa.invalidate();
++    } else if (fallback != RefreshMode::Fast || _needFullClear) {
++      display(bus, fb, nullptr, fallback, false);
+     }
+     _absoluteInput = false;
+     _textAa.begin(fb);
+@@ -961,7 +958,7 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
+ 
+   // The next Fast paint after an overlay uses the stock transition (display()).
+   _redriveAfterGray = !_directGrayPass;
+-  if (_directGrayPass) _needFullClear = true;
++  if (_directGrayPass) { _directGrayOnPanel = true; _needFullClear = true; }
+   _grayImagePass = false;
+   _absoluteInput = false;
+   _directGrayPass = false;
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8279cA4Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Uc8279cA4Driver.cpp
+index 0423a620fa81598ba1cb259acdaa398a8ab2ef82..d29c75d0f3a0b4df5d883614d1977391b5decb81 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8279cA4Driver.cpp
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8279cA4Driver.cpp
+@@ -416,6 +416,7 @@ void Uc8279cA4Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, const Grays
+   memcpy(_grayBase, fb, static_cast<size_t>(_widthBytes) * _height);
+   _basePending = true;
+   _cleanupPage = fallback != RefreshMode::Fast;
++  _rebaseGrayPage = fallback == RefreshMode::Full;
+ }
+ 
+ void Uc8279cA4Driver::writeGrayscalePlaneStrip(EpdBus& bus, const GrayPlane plane, const uint8_t* rows,
+@@ -671,11 +672,11 @@ void Uc8279cA4Driver::displayGray(EpdBus& bus, const uint8_t* fb, const bool tur
+     // pixels leave the gray mask and stay black in the base.
+     if (!twoGrays)
+       for (size_t i = 0; i < n; ++i) _grayMsb[i] &= static_cast<uint8_t>(~_grayLsb[i]);
+-    if (!_gray3HistoryValid) {
+-      // Coming from a B/W screen: show the base with a normal B/W refresh,
+-      // which fully drives out the previous screen, and start the Gray3
+-      // history from it. Stock's history-less Gray3 drive clears too weakly
+-      // and leaves the previous screen ghosting.
++    if (!_gray3HistoryValid || (_basePending && _rebaseGrayPage)) {
++      // FULL requests (e.g. a dense Green page) must start from a known
++      // monochrome frame, not invert the old Gray3 history first. Keep
++      // the same gray masks so the final frame still has smoothed text.
++      // Also establish this base when entering Gray3 from a B/W screen.
+       // displayBw(), not display(): the hook is still wanted for the Gray3 refresh below.
+       if (_basePending) displayBw(bus, _grayBase, RefreshMode::Half);
+       _cleanupPage = false;
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8279cA4Driver.h b/libs/display/FreeInkDisplay/src/driver/Uc8279cA4Driver.h
+index 501206aa3821b91e34c851d483e8dac0ae8db55c..d90ba7caa196314a31da2beddb97dbe880dd3029 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8279cA4Driver.h
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8279cA4Driver.h
+@@ -127,6 +127,7 @@ class Uc8279cA4Driver : public PanelDriver {
+   // never announce the overlay.
+   bool _overlayPass = true;
+   bool _basePending = false;   // a stashed base has not reached the panel yet
++  bool _rebaseGrayPage = false;  // FULL clears using B/W before overlaying text AA
+   bool _cleanupPage = false;   // the stashed base asked for a cleanup (non-FAST) refresh
+   // Gray3 frame currently on the panel, as white / gray masks (bit 1 = that
+   // level); black is neither. Invalid after any other refresh.
+diff --git a/libs/display/FreeInkDisplay/test/host/test_pro.cpp b/libs/display/FreeInkDisplay/test/host/test_pro.cpp
+index bf8020505bb8d5b06073d804b31f2ee47316918a..1ee844945590bc8f62620af67bde75461899aa7f 100644
+--- a/libs/display/FreeInkDisplay/test/host/test_pro.cpp
++++ b/libs/display/FreeInkDisplay/test/host/test_pro.cpp
+@@ -542,11 +542,11 @@ static void testDirectSleep() {
+     assert(activations() == 1);
+     display.cleanupGrayscaleBuffers(bw.data());
+     display._bus.clear();
+-    display.displayBuffer(next, false);
++    display.displayBuffer(fallback, false);
+     assert(activations() == 1);
+     const bool partial = std::any_of(display._bus.writes.begin(), display._bus.writes.end(),
+                                      [](const auto& w) { return w.command == 0x91; });
+-    assert(partial == (next == FreeInkDisplay::FAST_REFRESH));
++    assert(partial == (fallback == FreeInkDisplay::FAST_REFRESH));
+   }
+   display._bus.clear();
+   assert(display.displayGrayscaleBase(GrayscaleMode::Direct));
+@@ -1131,13 +1131,16 @@ static void testOnePassText() {
+   const auto imageEncoding = d.grayscaleCapabilities(GrayscaleMode::Absolute).encoding;
+   d.setReaderRefresh(true);
+   const auto caps = d.grayscaleCapabilities();
+-  assert(caps.base == GrayscaleBase::Combined && caps.stripUploads && !caps.asyncBase);
++  assert(caps.base == GrayscaleBase::Combined && caps.stripUploads && !caps.asyncBase && caps.singleToneTextOverlay);
++  assert(!d.grayscaleCapabilities(GrayscaleMode::Absolute).singleToneTextOverlay);
+   assert(d.grayscaleCapabilities(GrayscaleMode::Absolute).encoding == imageEncoding);
+   const bool x4Pro = BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro;
+   for (bool off : {false, true}) {
+     base[1] = off ? 0x0f : 0xf0; // the next page must replace, not overlay, the previous text
+     bus.clear();
+-    d.beginGrayscale(bus, base.data(), GrayscaleMode::Overlay, RefreshMode::Fast, off);
++    // An X4 Pro periodic cleanup still stages one final antialiased frame.
++    const bool cleanup = off && BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro;
++    d.beginGrayscale(bus, base.data(), GrayscaleMode::Overlay, cleanup ? RefreshMode::Half : RefreshMode::Fast, off);
+     for (unsigned y = 0; y < 480; y += 80) {
+       d.writeGrayscalePlaneStrip(bus, GrayPlane::Lsb, lsb.data() + y * 100, y, 80);
+       d.writeGrayscalePlaneStrip(bus, GrayPlane::Msb, msb.data() + y * 100, y, 80);
+@@ -1156,6 +1159,7 @@ static void testOnePassText() {
+       assert(d._textAa.high()[0] == 0x1f);  // after the refresh: the shown page's white mask
+     }
+     assert(d._textAa.high()[1] == base[1]);
++    if (cleanup) assert(d._textAa.low()[2] == 0xff && d._textAa.high()[2] == 0xff);  // drive even clean white
+     assert((d._textAa.low()[1] & static_cast<uint8_t>(~base[1])) == 0);
+     assert((d._textAa.low()[0] & 0xe0) == (held ? 0x00 : 0x60)); // black + both gray masks
+     unsigned activations = 0;
+diff --git a/libs/display/FreeInkDisplay/test/host/test_uc8279c_a4.cpp b/libs/display/FreeInkDisplay/test/host/test_uc8279c_a4.cpp
+index 399ca54a7d39096265bd21dd28f6add5e02e92b2..86cf9ec67820fb90980ef860a4048d36d940850f 100644
+--- a/libs/display/FreeInkDisplay/test/host/test_uc8279c_a4.cpp
++++ b/libs/display/FreeInkDisplay/test/host/test_uc8279c_a4.cpp
+@@ -315,6 +315,23 @@ int main(int argc, char** argv) {
+     gray3Page(page.data(), RefreshMode::Half);
+     assert(bus.refreshes == before + 3 && "cleanup page must show the inverted page, then the page twice");
+   }
++  {
++    // FULL while already in Gray3 repaints the actual B/W frame, not its
++    // inverted Gray3 form, and still sends an AA overlay afterward.
++    const auto before = bus.refreshes;
++    gray3Page(page.data(), RefreshMode::Full);
++    assert(bus.refreshes == before + 2 && "FULL must show a clean B/W base and then the grayscale overlay");
++    for (size_t i = 0; i < bytes; ++i) {
++      const auto physical = (551 - i / 96) * 96 + i % 96;
++      assert(bus.oldAtPrevRefresh[physical] == page[i] &&
++             bus.newAtPrevRefresh[physical] == page[i] && "FULL must clean with the non-inverted final base");
++    }
++    assert(bus.newAtRefresh[physical0] != bus.newAtPrevRefresh[physical0] &&
++           "the target grayscale overlay must still reach the panel");
++    const auto after = bus.refreshes;
++    gray3Page(page.data(), RefreshMode::Fast);
++    assert(bus.refreshes == after + 1 && "the next FAST frame must not repeat the clean rebase");
++  }
+   {
+     // A stashed base whose gray pass never runs still reaches the panel.
+     driver.beginGrayscale(bus, page.data(), GrayscaleMode::Overlay, RefreshMode::Fast, false);

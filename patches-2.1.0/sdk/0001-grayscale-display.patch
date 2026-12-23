@@ -1,0 +1,446 @@
+diff --git a/libs/display/FreeInkDisplay/include/FreeInkDisplay.h b/libs/display/FreeInkDisplay/include/FreeInkDisplay.h
+index 08ca35ece5026716e27dc4a399cbe20c5d24dc83..85543d15757f9c43ebace71d33848f18cbd50ff0 100644
+--- a/libs/display/FreeInkDisplay/include/FreeInkDisplay.h
++++ b/libs/display/FreeInkDisplay/include/FreeInkDisplay.h
+@@ -286,6 +286,7 @@ class FreeInkDisplay {
+   // Returns false without repainting when the driver cannot preserve the visible frame.
+   bool canUpdateGrayscaleWindow() const;
+   bool displayGrayscaleWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
++  bool displayDirectGrayRegion(freeink::GrayscaleWindow window, bool turnOffScreen = false);
+   void displayGrayBuffer(bool turnOffScreen = false, const unsigned char* lut = nullptr, bool factoryMode = false);
+   void displayGrayCalibration(uint16_t customX, uint16_t customY, uint16_t customW, uint16_t customH);
+ 
+diff --git a/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h b/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
+index ceef58d4d4f4372c2f536e9fe89b9e2e0c7b9f36..e5d5d853895dfc1dc7f1ede0320a15496e5c51e0 100644
+--- a/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
++++ b/libs/display/FreeInkDisplay/include/GrayscaleCapabilities.h
+@@ -12,6 +12,11 @@ enum class GrayscaleMode : uint8_t { Overlay, Absolute, Direct };
+ enum class GrayscaleEncoding : uint8_t { Unsupported, OverlayMasks, AbsolutePlanes };
+ enum class GrayscaleBase : uint8_t { Separate, Combined };
+ 
++// Physical framebuffer coordinates, with exclusive width and height.
++struct GrayscaleWindow {
++  uint16_t x = 0, y = 0, width = 0, height = 0;
++};
++
+ struct GrayscaleCapabilities {
+   // Overlay masks: black/white=00 (distinguished by the B/W base), dark=11,
+   // light=01, in (LSB, MSB) order. Absolute planes: black=00, dark=10,
+@@ -24,6 +29,8 @@ struct GrayscaleCapabilities {
+   // Plane staging touches no SPI and is safe during a pending B/W waveform.
+   bool stagingWhileBusy = false;
+ 
++  bool regionalDirect = false;
++
+   constexpr bool supported() const { return encoding != GrayscaleEncoding::Unsupported; }
+ };
+ 
+diff --git a/libs/display/FreeInkDisplay/src/FreeInkDisplay.cpp b/libs/display/FreeInkDisplay/src/FreeInkDisplay.cpp
+index eee03c784190e04a774b7af89d4a1ac2935464b8..4e8ff0b5869fa4b8d71d332ac314d7eb99577f86 100644
+--- a/libs/display/FreeInkDisplay/src/FreeInkDisplay.cpp
++++ b/libs/display/FreeInkDisplay/src/FreeInkDisplay.cpp
+@@ -946,6 +946,23 @@ bool FreeInkDisplay::displayGrayscaleWindow(uint16_t x, uint16_t y, uint16_t w,
+   return true;
+ }
+ 
++bool FreeInkDisplay::displayDirectGrayRegion(freeink::GrayscaleWindow window, bool turnOffScreen) {
++  if (_inverted || _grayscaleMode != GrayscaleMode::Direct || _grayPassFailed ||
++      _grayRows[0] != getDisplayHeight() || _grayRows[1] != getDisplayHeight() ||
++      !window.width || !window.height || window.x + window.width > getDisplayWidth() ||
++      window.y + window.height > getDisplayHeight() || !grayscaleCapabilities(GrayscaleMode::Direct).regionalDirect) {
++    return false;
++  }
++  DisplayPmLock pmLock;
++  syncPendingAsync();
++  _shadowValid = false;
++  _redRamSynced = false;
++  const bool rendered = _driver->displayDirectGrayRegion(_bus, frameBuffer, turnOffScreen, window);
++  if (rendered) _inversionDirty = false;
++  cancelGrayscalePass();
++  return rendered;
++}
++
+ void FreeInkDisplay::displayGrayBuffer(bool turnOffScreen, const unsigned char* lut, bool factoryMode) {
+ #if defined(SSD1677_PROBE_DEBUG) && SSD1677_PROBE_DEBUG
+   Serial.printf("[EPD] displayGrayBuffer\n");
+diff --git a/libs/display/FreeInkDisplay/src/driver/PanelDriver.h b/libs/display/FreeInkDisplay/src/driver/PanelDriver.h
+index 0e9ecf8d2071dc131172b0a97d612f1dfb7a5a21..b0b95c567b1b1295b7bc0d06fdb25fcb8a3d355d 100644
+--- a/libs/display/FreeInkDisplay/src/driver/PanelDriver.h
++++ b/libs/display/FreeInkDisplay/src/driver/PanelDriver.h
+@@ -209,6 +209,7 @@ class PanelDriver {
+     (void)numRows;
+   }
+   virtual void prepareGrayscaleTarget(const uint8_t* bw) { (void)bw; }
++  virtual bool displayDirectGrayRegion(EpdBus&, const uint8_t*, bool, GrayscaleWindow) { return false; }
+   virtual void displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut, bool factoryMode) {
+     (void)lut;
+     (void)factoryMode;
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
+index be09701d52ec23dcd94fce77281f52fc58839c95..2ddabdb3862e1f8357fa4c5cfa651b7143bdcdc9 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
+@@ -462,6 +462,9 @@ bool Uc8179Driver::startBw(EpdBus& bus, const uint8_t* fb, RefreshMode mode, boo
+   if (mode == RefreshMode::Fast && _textAaRestoreOwed && !_readerRefresh) mode = RefreshMode::Half;
+   restoreTextAaBaseline(bus, mode == RefreshMode::Fast);
+   _textAa.invalidate();
++  const bool paintDestination = _directGrayOnPanel;
++  const bool followsDirectGray = paintDestination;
++  _directGrayOnPanel = false;
+   restoreBwConfiguration(bus);
+   _absoluteInput = false;
+   _directGrayPass = false;
+@@ -478,19 +481,41 @@ bool Uc8179Driver::startBw(EpdBus& bus, const uint8_t* fb, RefreshMode mode, boo
+     memcpy(_grayBase, fb, _bufferSize);
+     _grayBaseValid = true;
+   }
+-  // As on stock firmware 26120902, the old plane (DTM1) always matches what
+-  // the panel shows: the previous frame for a Fast partial (synced in
+-  // displayFinish), white for a Half or Full. In KW mode the (old, new) pair
+-  // selects the waveform per pixel, so an old plane that claims a transition
+-  // the pixel does not make drives it again in the same direction. On the
+-  // UC8279 sibling that left black pixels lighter in the grays of the next
+-  // four-gray image. Post-AA Fast paints are intercepted by display() and use
+-  // stock's non-flashing XTF_PRE_BW_MID transition instead.
+-  const bool fast = (mode == RefreshMode::Fast) && !_needFullClear && _oldPlaneValid;
++  // Full and Half use the clearing OTP GC waveform; only an explicit Fast
++  // request may use the differential DU partial (PTIN/PTOUT). Half additionally
++  // forces every pixel into a transition cell by loading DTM1 with the target's
++  // complement. This matters for AA cleanup: a white target paired with a white
++  // OLD plane selects WW and can look clean while leaving old text charge parked
++  // underneath; gray exposes that latent charge later.
++  //
++  // GHOSTING FIX: the OLD plane (0x10) MUST hold the PREVIOUS displayed frame for
++  // a partial, not a flat 0xFF. In KW mode the (old,new) pair selects the per-
++  // pixel LUT; with old=0xFF only WW/WK fire (white-stays and white->black), so
++  // KW (black->white) NEVER runs and last page's text is never erased = heavy
++  // ghosting. Feeding the previous frame lets KW clear it. (0x10 is synced to the
++  // just-displayed frame in displayFinish; a full refresh reseeds it to white.)
++  // Half is the explicit strong scrub. Post-AA Fast paints are intercepted by
++  // display() and use stock's non-flashing XTF_PRE_BW_MID transition instead.
++  const bool scrub = (mode == RefreshMode::Half);
++  // Direct grayscale leaves the controller without a valid differential
++  // baseline. Seed the single Fast refresh with the complement of its target.
++  const bool fast = mode == RefreshMode::Fast && (followsDirectGray || (!_needFullClear && _oldPlaneValid));
+ 
+   // NEW plane (0x13) = new frame.
+   streamPlane(bus, CMD_DTM2, fb);
+-  if (!fast) bus.fillPlane(CMD_DTM1, 0xFF, _tresH, _wb);
++  if (!fast) {
++    if (scrub) {
++      // Charge scrub: target white is driven through BW and target black through
++      // WB. No WW/BB pixel is allowed to idle with charge from an older AA page.
++      streamPlane(bus, CMD_DTM1, fb, /*invert=*/true);
++    } else {
++      // Full/forced-first flash retains the known absolute-from-white behavior.
++      bus.fillPlane(CMD_DTM1, 0xFF, _tresH, _wb);
++    }
++  } else if (followsDirectGray) {
++    streamPlane(bus, CMD_DTM1, fb, /*invert=*/true);
++  }
++  // (Ordinary Fast: OLD still holds the previous frame from displayFinish.)
+   // A completed ordinary refresh supersedes any pending post-AA transition.
+   _redriveAfterGray = false;
+ 
+@@ -887,6 +912,15 @@ void Uc8179Driver::finishTextPage(EpdBus& bus) {
+   }
+ }
+ 
++bool Uc8179Driver::displayDirectGrayRegion(EpdBus& bus, const uint8_t* fb, bool turnOff,
++                                            GrayscaleWindow window) {
++  if (!_directGrayPass || _directGrayPlanes != 3) return false;
++  _grayWindow = window;
++  displayGray(bus, fb, turnOff, nullptr, true);
++  _grayWindow = {};
++  return true;
++}
++
+ void Uc8179Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut,
+                                bool factoryMode) {
+   if (_textAa.active()) {
+@@ -907,8 +941,25 @@ void Uc8179Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, con
+       bus.waitBusy(" 8179_direct_PON");
+       _isScreenOn = true;
+     }
++    if (_grayWindow.width) {
++      // This driver reverses the physical framebuffer rows on upload.
++      const uint16_t x = _grayWindow.x;
++      const uint16_t y = _h - _grayWindow.y - _grayWindow.height;
++      const uint16_t x0 = x & ~7u;
++      const uint16_t x1 = (x + _grayWindow.width - 1) | 7u;
++      const uint16_t y1 = y + _grayWindow.height - 1;
++      // PT_SCAN=1 scans rows outside the photo too. Keep the four-gray
++      // waveform inside the image window on X4 Pro, not on surrounding text.
++      const uint8_t gateScan = BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro ? 0x00 : 0x01;
++      const uint8_t bounds[] = {uint8_t(x0 >> 8), uint8_t(x0), uint8_t(x1 >> 8), uint8_t(x1),
++                                uint8_t(y >> 8), uint8_t(y), uint8_t(y1 >> 8), uint8_t(y1), gateScan};
++      bus.cmd(CMD_PARTIAL_IN);
++      bus.cmdData(CMD_PARTIAL_WINDOW, bounds, sizeof(bounds));
++    }
+     bus.cmd(CMD_DISPLAY_REFRESH);
+     bus.waitBusy(" 8179_DIRECT_GRAY_DRF");
++    if (_grayWindow.width) bus.cmd(CMD_PARTIAL_OUT);
++    _directGrayOnPanel = true;
+     _directGrayPass = false;
+     _directGrayPlanes = 0;
+     _absoluteInput = false;
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
+index 501e94d0f61d65c58671f0f7645254d6469effdd..3b159396624b24810c18e9e250a0df1d3cb724e5 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
+@@ -105,15 +105,19 @@ class Uc8179Driver : public PanelDriver {
+       return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
+     if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
+       return {GrayscaleEncoding::AbsolutePlanes,
+-              mode == GrayscaleMode::Direct ? GrayscaleBase::Combined : GrayscaleBase::Separate, false, false, false};
+-    if (mode != GrayscaleMode::Overlay) return {};
+-    return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Separate, false, false, false};
++              mode == GrayscaleMode::Direct ? GrayscaleBase::Combined : GrayscaleBase::Separate,
++              false, false, false, mode == GrayscaleMode::Direct};
++    if (mode != GrayscaleMode::Overlay)
++      return {};
++    return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Separate, false,
++            false, false};
+   }
+   void beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback, bool turnOff) override;
+   void copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) override;
+   void copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) override;
+   void writeGrayscalePlaneStrip(EpdBus& bus, GrayPlane plane, const uint8_t* rows,
+                                 uint16_t yStart, uint16_t numRows) override;
++  bool displayDirectGrayRegion(EpdBus& bus, const uint8_t* fb, bool turnOff, GrayscaleWindow window) override;
+   void displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut, bool factoryMode) override;
+   void cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) override;
+ 
+@@ -183,6 +187,7 @@ class Uc8179Driver : public PanelDriver {
+   bool _grayBaseValid = false;
+   bool _absoluteGrayPlanes = false;
+   bool _absoluteInput = false;
++  GrayscaleWindow _grayWindow{};
+   bool _directGrayPass = false;
+   bool _directGrayConfigured = false;
+   uint8_t _directGrayPlanes = 0;
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
+index 27f68cdcf8bb3f54716b38c654c3e6791101dd01..6d7244a2430d9f38b347a941ab17f6b3710c163f 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.cpp
+@@ -427,6 +427,9 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
+   // clean (Half) refresh, which clears the page's ghost from the new screen.
+   if (mode == RefreshMode::Fast && _textAa.onPanel() && !_readerRefresh) mode = RefreshMode::Half;
+   _textAa.invalidate();
++  const bool paintDestination = _directGrayOnPanel;
++  const bool followsDirectGray = paintDestination;
++  _directGrayOnPanel = false;
+   _grayImagePass = false;
+   _absoluteInput = false;
+   _directGrayPass = false;
+@@ -440,18 +443,40 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
+     memcpy(_grayBase, fb, _bufferSize);
+     _grayBaseValid = true;
+   }
+-  // As on stock firmware 20261211, the old plane (DTM1) always matches what
+-  // the panel shows: the previous frame for a Fast partial, white for a Half or
+-  // Full. Telling the controller a pixel changes when it does not drives it
+-  // again in the same direction. On hardware, an old plane that was the
+-  // inverse of the target left black pixels with extra black drive every time,
+-  // and they came out lighter in the grays of the next four-gray image.
+-  const bool fast = (mode == RefreshMode::Fast) && !_needFullClear && _oldPlaneValid;
++  // Same differential model as the UC8179 sibling: only an EXPLICIT Fast request
++  // uses the PTIN/PTOUT DU partial (OLD plane = previous displayed frame). Full
++  // AND Half both run the clearing OTP GC waveform — but they seed the OLD plane
++  // DIFFERENTLY (this is the load-bearing distinction, copied from UC8179):
++  //   * Half = charge SCRUB: OLD = complement of the target, so EVERY pixel
++  //     (including white background) is forced through a transition cell and no
++  //     WW/BB pixel idles with stale AA charge. A white-seed GC only redraws
++  //     black-target pixels and leaves background ghost parked in WW — that was
++  //     the residual ghosting seen after fix9's white-seed Half.
++  //   * Full = absolute-from-white seed (the known clean full flash).
++  // Half is CrossPoint's periodic ghost-cleanup (every getRefreshFrequency()
++  // pages) AND the manual force-refresh; it MUST scrub, exactly like UC8179.
++  const bool scrub = (mode == RefreshMode::Half);
++  // Direct grayscale leaves the controller without a valid differential
++  // baseline. Seed the single Fast refresh with the complement of its target.
++  const bool fast = mode == RefreshMode::Fast && (followsDirectGray || (!_needFullClear && _oldPlaneValid));
+ 
+   streamPlane(bus, CMD_DTM2, fb);
+-  // Seed the old plane white across the whole 600-gate scan. After a gray
+-  // overlay a Fast keeps DTM1 as displayGray left it: the page's B/W base.
+-  if (!fast) bus.fillPlane(CMD_DTM1, 0xFF, _tresH, _wb);
++  if (!fast) {
++    if (scrub) {
++      // Half scrub: OLD = ~target -> every pixel transitions, purging idle charge.
++      streamPlane(bus, CMD_DTM1, fb, /*invert=*/true);
++    } else {
++      // Full flash: seed the OLD plane white across the whole 600-gate scan for
++      // the absolute GC-from-white waveform.
++      bus.fillPlane(CMD_DTM1, 0xFF, _tresH, _wb);
++    }
++  } else if (followsDirectGray || _redriveAfterGray) {
++    // Re-drive every pixel once after grayscale so the B/W transition scrubs
++    // residual edge charge before restoring the ordinary differential baseline.
++    streamPlane(bus, CMD_DTM1, fb, /*invert=*/true);
++  }
++  // Consumed: the white-seed (!fast) or the re-drive above already scrubbed any
++  // post-AA gray residue for this frame.
+   _redriveAfterGray = false;
+ 
+   startBwRefresh(bus, fast);
+@@ -634,7 +659,7 @@ GrayscaleCapabilities Uc8279X4Driver::grayscaleCapabilities(GrayscaleMode mode)
+   if (BoardConfig::ACTIVE.displayControllerVariant == 0x67 && !selectImagePacket()) return {};
+   if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
+     return {GrayscaleEncoding::AbsolutePlanes,
+-            mode == GrayscaleMode::Direct ? GrayscaleBase::Combined : GrayscaleBase::Separate, false, false, false};
++            mode == GrayscaleMode::Direct ? GrayscaleBase::Combined : GrayscaleBase::Separate, false, false, false, mode == GrayscaleMode::Direct};
+   if (mode != GrayscaleMode::Overlay) return {};
+   return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Separate, false, false, false};
+ }
+@@ -815,6 +840,15 @@ void Uc8279X4Driver::finishTextPage(EpdBus& bus) {
+   }
+ }
+ 
++bool Uc8279X4Driver::displayDirectGrayRegion(EpdBus& bus, const uint8_t* fb, bool turnOff,
++                                            GrayscaleWindow window) {
++  if (!_directGrayPass) return false;
++  _grayWindow = window;
++  displayGray(bus, fb, turnOff, nullptr, true);
++  _grayWindow = {};
++  return true;
++}
++
+ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut,
+                                  bool factoryMode) {
+   if (_textAa.active()) {
+@@ -875,6 +909,21 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
+   bus.data(psr);
+   bus.data(psr1());
+ 
++  if (_grayWindow.width) {
++    const uint16_t x = FREEINK_UC8279X4_XMIRROR ? _w - _grayWindow.x - _grayWindow.width : _grayWindow.x;
++    const uint16_t y = _cfg.gateOffset +
++                       (FREEINK_UC8279X4_ROWREV ? _h - _grayWindow.y - _grayWindow.height : _grayWindow.y);
++    const uint16_t x0 = x & ~7u;
++    const uint16_t x1 = (x + _grayWindow.width - 1) | 7u;
++    const uint16_t y1 = y + _grayWindow.height - 1;
++    // PT_SCAN=1 scans rows outside the photo too. Keep the four-gray
++    // waveform inside the image window on X4 Pro, not on surrounding text.
++    const uint8_t gateScan = BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro ? 0x00 : 0x01;
++    const uint8_t bounds[] = {uint8_t(x0 >> 8), uint8_t(x0), uint8_t(x1 >> 8), uint8_t(x1),
++                              uint8_t(y >> 8), uint8_t(y), uint8_t(y1 >> 8), uint8_t(y1), gateScan};
++    bus.cmd(CMD_PARTIAL_IN);
++    bus.cmdData(CMD_PARTIAL_WINDOW, bounds, sizeof(bounds));
++  }
+   bus.cmd(CMD_DISPLAY_REFRESH);
+   bus.waitBusy((_directGrayPass ? " 8279x4_DIRECT_GRAY_DRF" : " 8279x4_gray"));
+   if (imagePacket) {
+@@ -885,6 +934,7 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
+     bus.cmd(CMD_GATE_SCAN);
+     bus.data(_cfg.gateScan);
+   }
++  if (_grayWindow.width) bus.cmd(CMD_PARTIAL_OUT);
+   // Vendor production behavior: the UC8279 AA path leaves analog power enabled
+   // between page refreshes (the UC8179 sibling does the same — its gray_aa sends
+   // no POF). Honor only an explicit turnOff.
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.h b/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.h
+index 7d29122a9e3b06aeb006dea950fed6210e97b3c8..69dca7c0ca0e4d503ed7faef53fa3af8bf50edac 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.h
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8279X4Driver.h
+@@ -116,6 +116,7 @@ class Uc8279X4Driver : public PanelDriver {
+   void copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) override;
+   void writeGrayscalePlaneStrip(EpdBus& bus, GrayPlane plane, const uint8_t* rows,
+                                 uint16_t yStart, uint16_t numRows) override;
++  bool displayDirectGrayRegion(EpdBus& bus, const uint8_t* fb, bool turnOff, GrayscaleWindow window) override;
+   void displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut, bool factoryMode) override;
+   void cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) override;
+   // Base frame for a grayscale overlay: a Half or Full fallback, or a state
+@@ -182,6 +183,8 @@ class Uc8279X4Driver : public PanelDriver {
+   bool _grayBaseValid = false;
+   bool _absoluteGrayPlanes = false;
+   bool _absoluteInput = false;
++  GrayscaleWindow _grayWindow{};
++  bool _directGrayOnPanel = false;
+   bool _directGrayPass = false;
+   // True once a grayscale (AA) refresh has run. Gates the non-flashing base
+   // transition + precondition (both need a valid previous page in DTM1).
+diff --git a/libs/display/FreeInkDisplay/test/host/test_pro.cpp b/libs/display/FreeInkDisplay/test/host/test_pro.cpp
+index d6798242f9d09aba5deb9c603422064db60b3c39..bf8020505bb8d5b06073d804b31f2ee47316918a 100644
+--- a/libs/display/FreeInkDisplay/test/host/test_pro.cpp
++++ b/libs/display/FreeInkDisplay/test/host/test_pro.cpp
+@@ -525,7 +525,7 @@ static void testDirectSleep() {
+     display.displayGrayBuffer(false);
+     display.cleanupGrayscaleBuffers(bw.data());
+     display._bus.clear();
+-    assert(display.displayGrayscaleBase(GrayscaleMode::Direct, fallback));
++    assert(display.displayGrayscaleBase(GrayscaleMode::Direct));
+     assert(activations() == 0);
+     display.copyGrayscaleBuffers(lsb.data(), msb.data());
+     assert(activations() == 0);
+@@ -541,8 +541,12 @@ static void testDirectSleep() {
+     display.displayGrayBuffer(false);
+     assert(activations() == 1);
+     display.cleanupGrayscaleBuffers(bw.data());
+-    display.displayBuffer(FreeInkDisplay::FAST_REFRESH, false);
+-    assert(activations() > 1);
++    display._bus.clear();
++    display.displayBuffer(next, false);
++    assert(activations() == 1);
++    const bool partial = std::any_of(display._bus.writes.begin(), display._bus.writes.end(),
++                                     [](const auto& w) { return w.command == 0x91; });
++    assert(partial == (next == FreeInkDisplay::FAST_REFRESH));
+   }
+   display._bus.clear();
+   assert(display.displayGrayscaleBase(GrayscaleMode::Direct));
+@@ -553,6 +557,47 @@ static void testDirectSleep() {
+   free(driver._grayBase);
+ }
+ 
++template<class Driver>
++static void testRegionalDirectGray() {
++  Driver driver;
++  FreeInkDisplay display(1, 2, 3, 4, 5, 6);
++  display._driver = &driver;
++  display.begin();
++  auto bw = frame(7), lsb = frame(17), msb = frame(29);
++  std::memcpy(display.getFrameBuffer(), bw.data(), bw.size());
++  display.displayBuffer(FreeInkDisplay::FAST_REFRESH, false);
++  assert(display.grayscaleCapabilities(GrayscaleMode::Direct).regionalDirect);
++  constexpr bool flippedRows = std::is_same<Driver, Uc8179Driver>::value;
++  for (uint16_t y : {20, 105}) {
++    const uint16_t gate = flippedRows ? 480 - y - 12 : 120 + y;
++    const uint16_t end = gate + 11;
++    const Bytes expected = {0, 8, 0, 39, uint8_t(gate >> 8), uint8_t(gate),
++                            uint8_t(end >> 8), uint8_t(end), 0};  // PT_SCAN: only gates inside the photo.
++    display._bus.clear();
++    assert(display.displayGrayscaleBase(GrayscaleMode::Direct));
++    assert(!display.displayDirectGrayRegion({11, y, 24, 12}));
++    display.copyGrayscaleBuffers(lsb.data(), msb.data());
++    assert(!display.displayDirectGrayRegion({790, y, 24, 12}));
++    assert(display.displayDirectGrayRegion({11, y, 24, 12}));
++    std::vector<uint8_t> sequence;
++    for (const auto& write : display._bus.writes) {
++      if (write.command == 0x90) assert(write.bytes == expected);
++      if (write.command == 0x91 || write.command == 0x90 || write.command == 0x12 || write.command == 0x92)
++        sequence.push_back(write.command);
++    }
++    assert((sequence == std::vector<uint8_t>{0x91, 0x90, 0x12, 0x92}));
++  }
++  // An ordinary whole-photo grayscale refresh has no partial-window state.
++  display._bus.clear();
++  assert(display.displayGrayscaleBase(GrayscaleMode::Direct));
++  display.copyGrayscaleBuffers(lsb.data(), msb.data());
++  display.displayGrayBuffer(false);
++  assert(std::none_of(display._bus.writes.begin(), display._bus.writes.end(),
++                      [](const auto& w) { return w.command == 0x90 || w.command == 0x91 || w.command == 0x92; }));
++  display.deepSleep();
++  free(driver._grayBase);
++}
++
+ static void testUc8279X4WaveformSelection() {
+   Uc8279X4Driver driver;
+   EpdBus bus;
+@@ -2086,6 +2131,8 @@ int main(int argc, char** argv) {
+   testUc8279X4WaveformSelection();
+   testDirectSleep<Uc8179Driver>();
+   testDirectSleep<Uc8279X4Driver>();
++  testRegionalDirectGray<Uc8179Driver>();
++  testRegionalDirectGray<Uc8279X4Driver>();
+   testUltraChipAbsolute<Uc8179Driver>(true, 0, false);
+   for (uint8_t variant : {0x02, 0x68, 0x69}) {
+     BoardConfig::ACTIVE.displayControllerVariant = variant;
