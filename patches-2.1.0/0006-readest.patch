@@ -2318,10 +2318,10 @@ index 0000000000000000000000000000000000000000..1b2492aaf6d559808edf788f60f7e6d2
 +};
 diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e955467ae
+index 0000000000000000000000000000000000000000..6679252293a84905347e4f6bc9e829e7b44c6a59
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.cpp
-@@ -0,0 +1,1984 @@
+@@ -0,0 +1,2033 @@
 +#include "ReadestSyncActivity.h"
 +
 +#include <ArduinoJson.h>
@@ -2590,6 +2590,7 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +
 +void ReadestSyncActivity::onWifiSelectionComplete(const bool success) {
 +  if (!success) {
++    readest::record(epubPath, readest::Status::NoWifi);
 +    LOG_DBG("RDS", "WiFi connection failed, returning to reader");
 +    returnToReader();
 +    return;
@@ -2687,6 +2688,9 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +  }
 +  if (sleepMode && !borrowedNetwork && (autoSyncWhen & 0xFF) == static_cast<uint32_t>(ReadestAutoSync::Open)) {
 +    // The person opening this book can resolve an ambiguous download match.
++    readest::record(epubPath, readest::Status::Choose);
++    wifiActivated = true;
++    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
 +    readest::endBudget();
 +    sleepMode = false;
 +  }
@@ -2774,54 +2778,49 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +  removeWithCache("/.crashink/.readest/readest_sync_copy.epub");
 +}
 +
++bool ReadestSyncActivity::openingBook() const {
++  return !borrowedNetwork && (autoSyncWhen & 0xFF) == static_cast<uint32_t>(ReadestAutoSync::Open);
++}
++
++bool ReadestSyncActivity::planChanges(const ReadestBook& book) {
++  review.clear();
++  reviewPosition = {};
++  conflictingColors = false;
++  unfittedChanges = 0;
++  const auto& options = READEST_STORE.options;
++  if (options.hasAnnotations() && !CLIPPINGS.loadForBook(epubPath, epub->getTitle(), epub->getAuthor(), "epub",
++                                                         ClippingStore::LoadMode::Review)) {
++    fail(tr(STR_READEST_READ_CLIPPINGS_FAILED));
++    return false;
++  }
++  if (options.position != readest::Mode::Off) {
++    setStatus(tr(STR_READEST_SYNCING_POSITION));
++    syncPosition(book, &reviewPosition);
++    if (reviewPosition.kind != PositionPlan::Kind::None) {
++      review.add(reviewPosition.kind == PositionPlan::Kind::Download ? readest::Change::PositionToDevice
++                                                                    : readest::Change::PositionToReadest,
++                 readest::SyncReview::Missing, readest::SyncReview::Missing, 0, {});
++    }
++  }
++  if (options.hasAnnotations() && !planHighlights(book)) return false;
++  return true;
++}
++
 +void ReadestSyncActivity::syncWithBook(const ReadestBook& book) {
 +  openReadestCopy(book);
-+  const auto& options = READEST_STORE.options;
-+  const bool annotations = !sleepMode || options.hasAnnotations();
-+  if (annotations && !CLIPPINGS.loadForBook(epubPath, epub->getTitle(), epub->getAuthor(), "epub", ClippingStore::LoadMode::Review)) {
-+    fail(tr(STR_READEST_READ_CLIPPINGS_FAILED));
-+    return;
-+  }
 +  if (!review.init()) {
 +    fail(tr(STR_READEST_ERR_MEMORY));
 +    return;
 +  }
 +  reviewBook = book;
-+  // Position gets a reserved place in the bounded review if it has changed.
-+  setStatus(tr(STR_READEST_SYNCING_POSITION));
-+  const std::string position = sleepMode && options.position == readest::Mode::Off
-+                                   ? std::string{} : syncPosition(book, &reviewPosition);
-+  if (reviewPosition.kind != PositionPlan::Kind::None) {
-+    review.add(reviewPosition.kind == PositionPlan::Kind::Download ? readest::Change::PositionToDevice
-+                                                                  : readest::Change::PositionToReadest,
-+               readest::SyncReview::Missing, readest::SyncReview::Missing, 0, {});
-+  }
-+  if (annotations && !planHighlights(book)) return;
-+  if (sleepMode) {
-+    applyAutomatic();
-+    return;
-+  }
-+  pendingCount = review.size() + review.deferred() + unfittedChanges;
-+  if (pendingCount) readest::record(epubPath, readest::Status::Review, pendingCount);
-+  if (review.size() == 0) {
-+    syncSummary = unfittedChanges ? formatCount(tr(STR_READEST_REVIEW_UNAVAILABLE_FORMAT), unfittedChanges)
-+                                  : tr(STR_READEST_REVIEW_NO_CHANGES);
-+    finishPositionSync(position);
-+    return;
-+  }
-+  {
-+    RenderLock lock(*this);
-+    state = REVIEWING;
-+    reviewFocus = 0;
-+    reviewApplyFocused = false;
-+  }
-+  requestUpdate(true);
++  if (!planChanges(book)) return;
++  applyAutomatic();
 +}
 +
 +void ReadestSyncActivity::publishStatus() {
 +  using readest::Status;
 +  if (state != DONE) {
-+    readest::record(epubPath, needsBookChoice ? Status::Choose : Status::Retry, pendingCount);
++    readest::record(epubPath, needsBookChoice ? Status::Choose : !readest::remainingMs() ? Status::TimedOut : Status::Retry, pendingCount);
 +    return;
 +  }
 +  if ((sleepMode && readestCopyMissing) || !ReadestBookMap::remember(localHash, reviewBook) ||
@@ -2840,6 +2839,8 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +  // create a duplicate while its old linked text is awaiting review.
 +  const bool unresolvedRemoval = review.summary(ReviewGroup::Delete).deleteReadest != 0;
 +  const auto& options = READEST_STORE.options;
++  // Filter after checking for paired edits, even if deletes are disabled.
++  review.retain([&](const auto& row) { return options.mode(row.kind) != Mode::Off; });
 +  for (size_t i = 0; i < review.size(); ++i) {
 +    const auto kind = review.at(i).kind;
 +    const auto mode = options.mode(kind);
@@ -2848,17 +2849,52 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +    const bool conflict = position ? reviewPosition.estimatedDestination || readestCopyMissing :
 +        (conflictingColors && (kind == Change::RecolorOnDevice || kind == Change::RecolorOnReadest)) ||
 +        ((unresolvedRemoval || unfittedChanges) && kind == Change::AddToReadest) || readestCopyMissing;
-+    if (!options.mayApply(kind, conflict)) {
++    if (!options.mayApply(kind, conflict || review.at(i).uncertain)) {
 +      review.toggle(i);
 +      if (mode != Mode::Off) ++pendingCount;
 +    }
 +  }
-+  if (!remainingMs()) { state = FAILED; return; }
-+  if (!review.selected()) {
-+    state = positionSyncFailed ? FAILED : DONE;
++  if (!remainingMs()) { fail(tr(STR_READEST_SYNC_FAILED)); return; }
++  const bool interactive = !sleepMode || openingBook();
++  const bool prompt = interactive && review.selected() < review.size();
++  if (review.selected()) {
++    reviewAfterApply = prompt;
++    applyingAutomatically = true;
++    applyReview();
++    applyingAutomatically = false;
++    if (!reviewAfterApply || state == FAILED || positionPreviewPending) return;
++    reviewAfterApply = false;
++    // Automatic writes invalidate the snapshot, including local clipping ordinals.
++    // Rebuild once and never apply a fresh change without another decision.
++    if (!planChanges(reviewBook)) return;
++    review.retain([&](const auto& row) { return options.mode(row.kind) != Mode::Off; });
++  } else if (!prompt) {
++    syncSummary = pendingCount ? formatCount(tr(STR_READEST_REVIEW_UNAVAILABLE_FORMAT), pendingCount)
++                               : tr(STR_READEST_REVIEW_NO_CHANGES);
++    finishPositionSync({});
 +    return;
 +  }
-+  applyReview();
++  pendingCount = review.size() + review.deferred() + unfittedChanges;
++  if (!review.size()) { finishPositionSync({}); return; }
++  if (sleepMode) {
++    endBudget();
++    wifiActivated = true;
++    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
++  }
++  // Submit approves the visible items. Destructive changes require explicit opt-in.
++  for (size_t i = 0; i < review.size(); ++i) {
++    const auto& row = review.at(i);
++    if (row.checked == (groupFor(row.kind) == ReviewGroup::Delete)) review.toggle(i);
++  }
++  record(epubPath, Status::Review, pendingCount);
++  {
++    RenderLock lock(*this);
++    sleepMode = false;
++    state = REVIEWING;
++    reviewFocus = 0;
++    reviewApplyFocused = false;
++  }
++  requestUpdate(true);
 +}
 +
 +void ReadestSyncActivity::finishPositionSync(std::string position) {
@@ -2934,6 +2970,7 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +}
 +
 +bool ReadestSyncActivity::locatePushedClipping(size_t ordinal, std::string& text, XPathTextRange& range) {
++  uncertainUpload = false;
 +  const Clipping* clip = CLIPPINGS.clippingAt(ordinal);
 +  if (!clip || !CLIPPINGS.readClippingText(ordinal, text)) return false;
 +  const float intra = clip->pageCount > 1 ? (static_cast<float>(clip->startPage) + 0.5f) / clip->pageCount : 0.5f;
@@ -2941,8 +2978,9 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +  int spine = -1;
 +  XPathTextLocation location;
 +  if (!ChapterXPathResolver::findTextInBook(readestEpub, text, hint, -1, spine, location) ||
-+      (sleepMode && (location.loose || location.ambiguous)) ||
++      (applyingAutomatically && (location.loose || location.ambiguous)) ||
 +      !ChapterXPathResolver::rangeForLocation(readestEpub, spine, location, range)) return false;
++  uncertainUpload = location.loose || location.ambiguous;
 +  if (readestEpub == epub && readestCopyMissing) {
 +    ProgressMapper::currentXPathToSource(epub, spine, range.start);
 +    ProgressMapper::currentXPathToSource(epub, spine, range.end);
@@ -3218,8 +3256,10 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +      ++unfittedChanges;
 +      continue;
 +    }
-+    if (review.add(Change::AddToReadest, i, NO_ORDINAL, static_cast<uint8_t>(CLIPPINGS.clippingAt(i)->color), localText))
++    if (review.add(Change::AddToReadest, i, NO_ORDINAL, static_cast<uint8_t>(CLIPPINGS.clippingAt(i)->color), localText)) {
++      if (uncertainUpload) review.flagLastUncertain();
 +      uploadIds.push_back(id);
++    }
 +  }
 +  return true;
 +}
@@ -3813,7 +3853,7 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +  if (sleepMode && !readest::remainingMs()) { state = FAILED; return; }
 +  const bool hadPositionFailure = positionSyncFailed;
 +  if (review.selected() > (selectedPosition ? 1U : 0U) && !applyHighlights(reviewBook, counts)) return;
-+  if (!sleepMode) pendingCount = review.size() - review.selected() + review.deferred() + unfittedChanges;
++  if (!applyingAutomatically) pendingCount = review.size() - review.selected() + review.deferred() + unfittedChanges;
 +  syncSummary = formatCounts(tr(STR_READEST_SYNC_COUNTS_FORMAT), counts.pulled, counts.pushed);
 +  const int removed = counts.removedHere + counts.removedThere;
 +  if (removed) syncSummary += "\n" + formatCount(tr(STR_READEST_REMOVED_FORMAT), removed);
@@ -3830,13 +3870,17 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +    syncPosition(reviewBook, &current);
 +    if (current.witness != expectedPosition || current.kind != reviewPosition.kind) {
 +      positionSyncFailed = true;
++      reviewAfterApply = false;
 +      finishPositionSync(tr(STR_READEST_REVIEW_POSITION_CHANGED));
 +      return;
 +    }
 +  }
 +  if (!sleepMode) removeLegacyReadestCopies();
 +  positionSyncFailed = hadPositionFailure;
-+  finishPositionSync(selectedPosition ? applyPosition(reviewBook, reviewPosition) : std::string{});
++  const auto message = selectedPosition ? applyPosition(reviewBook, reviewPosition) : std::string{};
++  if (reviewAfterApply && !positionSyncFailed) return;
++  reviewAfterApply = false;
++  finishPositionSync(message);
 +}
 +
 +void ReadestSyncActivity::returnToReader() { activityManager.goToReader(epubPath, false, false, true); }
@@ -3906,8 +3950,9 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +}
 +
 +void ReadestSyncActivity::runSleepSync() {
-+  readest::startBudget();
 +  epubPath = APP_STATE.openEpubPath;
++  readest::record(epubPath, readest::Status::Running);
++  readest::startBudget();
 +  // The power press that started a sleep may still be down: only a press after a release cancels.
 +  gpio.update();
 +  delay(10);
@@ -3930,9 +3975,12 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +    LOG_INF("RDS", "Auto-sync %s", state == DONE ? "done" : "did not complete");
 +  } else {
 +    LOG_INF("RDS", "Auto-sync skipped: no Wi-Fi or account");
++    using readest::Status;
++    readest::record(epubPath, !READEST_STORE.hasCredentials() ? Status::NoAccount :
++        !Storage.exists(epubPath.c_str()) ? Status::Unavailable :
++        !readest::remainingMs() ? Status::TimedOut : Status::NoWifi);
 +  }
-+
-+  publishStatus();
++  if (state != WIFI_SELECTION) publishStatus();
 +  readest::endBudget();
 +  CLIPPINGS.unload();
 +  readestEpub.reset();
@@ -3954,6 +4002,7 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +
 +void ReadestSyncActivity::abortIfPowerPressed() {
 +  if (borrowedNetwork || !sleepMode || !powerPressedToSkip()) return;
++  readest::record(epubPath, readest::Status::Cancelled);
 +  LOG_INF("RDS", "Auto-sync skipped by power press");
 +  // Let go of the button first so the next boot does not read it as a new press.
 +  for (int i = 0; i < 75 && gpio.isPressed(HalGPIO::BTN_POWER); ++i) {
@@ -4146,12 +4195,12 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +                  ui.next.x - ui.previous.x - ui.previous.width, ui.previous.height}, pages.c_str());
 +  }
 +  renderer.drawRect(ui.cancel.x, ui.cancel.y, ui.cancel.width, ui.cancel.height);
-+  centered(ui.cancel, tr(STR_CANCEL));
++  centered(ui.cancel, tr(STR_LATER));
 +  if (reviewApplyFocused && review.selected())
 +    renderer.fillRect(ui.apply.x, ui.apply.y, ui.apply.width, ui.apply.height);
 +  else
 +    renderer.drawRect(ui.apply.x, ui.apply.y, ui.apply.width, ui.apply.height);
-+  centered(ui.apply, tr(STR_READEST_REVIEW_APPLY), !reviewApplyFocused || review.selected() == 0);
++  centered(ui.apply, tr(STR_RDS_SUBMIT), !reviewApplyFocused || review.selected() == 0);
 +  renderer.displayBuffer(screenTransitionRefresh.modeFor(static_cast<uint8_t>(state)));
 +}
 +
@@ -4308,10 +4357,10 @@ index 0000000000000000000000000000000000000000..7c577d556b6b110c7800d6e89454646e
 +}
 diff --git a/src/activities/reader/ReadestSyncActivity.h b/src/activities/reader/ReadestSyncActivity.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..dc2f63838e695da9062e82ec81f2ff23ff24bd47
+index 0000000000000000000000000000000000000000..1e633d94f89d3b3810280eee1f534e59e02fb723
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.h
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,192 @@
 +#pragma once
 +#include <Epub.h>
 +
@@ -4409,6 +4458,11 @@ index 0000000000000000000000000000000000000000..dc2f63838e695da9062e82ec81f2ff23
 +  uint32_t pendingCount = 0;
 +  void publishStatus();
 +  void applyAutomatic();
++  bool planChanges(const ReadestBook& book);
++  bool applyingAutomatically = false;
++  bool uncertainUpload = false;
++  bool reviewAfterApply = false;
++  bool openingBook() const;
 +
 +  State state = WIFI_SELECTION;
 +  ScreenTransitionRefresh screenTransitionRefresh;
@@ -4679,10 +4733,10 @@ index 0000000000000000000000000000000000000000..44b8c0c72511a2b24824c2705532acc5
 +};
 diff --git a/src/activities/settings/ReadestSettingsActivity.cpp b/src/activities/settings/ReadestSettingsActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..fe47571871501984f22aa6dfbb360b41b47882e4
+index 0000000000000000000000000000000000000000..93f3cb1e3eb1142f85a85236f28908c9ee7944f5
 --- /dev/null
 +++ b/src/activities/settings/ReadestSettingsActivity.cpp
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,432 @@
 +#include "ReadestSettingsActivity.h"
 +
 +#include <GfxRenderer.h>
@@ -4915,6 +4969,18 @@ index 0000000000000000000000000000000000000000..fe47571871501984f22aa6dfbb360b41
 +}
 +const char* statusLabel(readest::Status status) {
 +  switch (status) {
++    case readest::Status::MasterOff: return tr(STR_RDS_MASTEROFF);
++    case readest::Status::SleepOff: return tr(STR_RDS_SLEEPOFF);
++    case readest::Status::NoAccount: return tr(STR_RDS_NOACCOUNT);
++    case readest::Status::Unavailable: return tr(STR_RDS_UNAVAILABLE);
++    case readest::Status::LowBattery: return tr(STR_RDS_LOWBATTERY);
++    case readest::Status::NoWifi: return tr(STR_RDS_NOWIFI);
++    case readest::Status::Cancelled: return tr(STR_RDS_CANCELLED);
++    case readest::Status::NotSaved: return tr(STR_RDS_NOTSAVED);
++    case readest::Status::StartFailed: return tr(STR_RDS_STARTFAILED);
++    case readest::Status::TimedOut: return tr(STR_RDS_TIMEDOUT);
++    case readest::Status::NoContent: return tr(STR_RDS_NOCONTENT);
++    case readest::Status::Running: return tr(STR_READEST_SYNCING_BOOK);
 +    case readest::Status::Synced: return tr(STR_RDS_DONE);
 +    case readest::Status::Review: return tr(STR_RDS_REVIEW);
 +    case readest::Status::Choose: return tr(STR_RDS_CHOOSE);
@@ -5265,12 +5331,13 @@ index efe31be18e3c5e576378830ade7493a7f63ef739..b795460d2eb9aacb62430594d0a7baef
    renderer.drawRect(boxX, boxY, touchStatusIconSize, touchStatusIconSize, !darkMode);
 diff --git a/src/readest/ReadestAutomation.cpp b/src/readest/ReadestAutomation.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b7f870f4ea01d7f514d5a4f6ef160f029eb0c28
+index 0000000000000000000000000000000000000000..43911d9c2b5786c0b1cf0d5a2c6892a7be17b4f0
 --- /dev/null
 +++ b/src/readest/ReadestAutomation.cpp
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,135 @@
 +#include "ReadestAutomation.h"
 +#include <Arduino.h>
++#include <Logging.h>
 +#include <ArduinoJson.h>
 +#include <HalPowerManager.h>
 +#include <HalStorage.h>
@@ -5324,15 +5391,25 @@ index 0000000000000000000000000000000000000000..4b7f870f4ea01d7f514d5a4f6ef160f0
 +}
 +
 +bool eligible(const std::string& path, Event event) {
-+  if (path.empty() || !SETTINGS.readestAutoSync || !FsHelpers::hasEpubExtension(path) ||
-+      !READEST_STORE.hasCredentials() || !Storage.exists(path.c_str()) ||
-+      RecentBookProgress::hasResetEpubProgress(path)) return false;
++  if (path.empty() || !FsHelpers::hasEpubExtension(path)) return false;
++  const auto skip = [&](Status why) {
++    if (event == Event::Sleep) record(path, why);
++    return false;
++  };
++  const bool account = READEST_STORE.hasCredentials();
++  if (!SETTINGS.readestAutoSync) return account && skip(Status::MasterOff);
++  if (!account) return skip(Status::NoAccount);
++  if (!Storage.exists(path.c_str()) || RecentBookProgress::hasResetEpubProgress(path)) return skip(Status::Unavailable);
 +  const auto& opt = READEST_STORE.options;
-+  if (!opt.wants(event, false) || (!opt.hasAnnotations() && opt.position == Mode::Off)) return false;
-+  if (!opt.wants(event, true) && initialized(path)) return false;
++  if (!opt.hasAnnotations() && opt.position == Mode::Off) return skip(Status::NoContent);
++  // Only this EPUB can trigger an extra review. Other books never force a network boot.
++  if (!opt.wants(event, true) && !(event == Event::Open && Journal::load().needsReview(path))) {
++    if (!opt.wants(event, false)) return skip(Status::SleepOff);
++    if (initialized(path)) return false;
++  }
 +  uint16_t battery = 0;
 +  if (opt.battery && powerManager.readBatteryPercentage(battery) && battery < opt.battery) {
-+    record(path, Status::Retry);
++    record(path, Status::LowBattery);
 +    return false;
 +  }
 +  return true;
@@ -5347,7 +5424,7 @@ index 0000000000000000000000000000000000000000..4b7f870f4ea01d7f514d5a4f6ef160f0
 +  for (JsonObjectConst row : doc["events"].as<JsonArrayConst>()) {
 +    if (result.history.size() == 32) break;
 +    const auto status = row["s"] | 0U;
-+    if (status > static_cast<unsigned>(Status::Choose)) continue;
++    if (status > static_cast<unsigned>(Status::NoContent)) continue;
 +    result.history.push_back({row["p"] | "", static_cast<Status>(status), row["t"] | 0U, row["n"] | 0U});
 +  }
 +  return result;
@@ -5383,7 +5460,8 @@ index 0000000000000000000000000000000000000000..4b7f870f4ea01d7f514d5a4f6ef160f0
 +    row["t"] = event.timestamp;
 +    row["n"] = event.pending;
 +  }
-+  PersistableStoreBase::writeDocToFile(journalPath, doc);
++  if (!PersistableStoreBase::writeDocToFile(journalPath, doc))
++    LOG_ERR("RDS", "Failed to write Readest history");
 +}
 +void resetMatches() {
 +  ReadestCopies::clearAll();
@@ -5394,10 +5472,10 @@ index 0000000000000000000000000000000000000000..4b7f870f4ea01d7f514d5a4f6ef160f0
 +}  // namespace readest
 diff --git a/src/readest/ReadestAutomation.h b/src/readest/ReadestAutomation.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..060646637cbded3477b767cdc00c532b9a0f70f6
+index 0000000000000000000000000000000000000000..e6020ab774ff380c401bc65d06f3d8baf7ef1fd7
 --- /dev/null
 +++ b/src/readest/ReadestAutomation.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,82 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -5410,7 +5488,8 @@ index 0000000000000000000000000000000000000000..060646637cbded3477b767cdc00c532b
 +enum class Mode : uint8_t { Automatic, Review, Off };
 +enum class Direction : uint8_t { Both, Pull, Push };
 +enum class Event : uint8_t { Sleep, Close, Open, Wake, Download };
-+enum class Status : uint8_t { Unknown, Running, Synced, Review, Retry, Choose };
++enum class Status : uint8_t { Unknown, Running, Synced, Review, Retry, Choose,
++    MasterOff, SleepOff, NoAccount, Unavailable, LowBattery, NoWifi, Cancelled, NotSaved, StartFailed, TimedOut, NoContent };
 +
 +struct Options {
 +  Initial initial = Initial::DownloadOrOpen;
@@ -5456,6 +5535,14 @@ index 0000000000000000000000000000000000000000..060646637cbded3477b767cdc00c532b
 +};
 +struct Journal {
 +  std::vector<LogEntry> history;
++  bool needsReview(const std::string& path) const {
++    for (const auto& entry : history) {
++      if (entry.path != path) continue;
++      if (entry.status == Status::Synced) return false;
++      if (entry.status == Status::Review || entry.status == Status::Choose || entry.pending) return true;
++    }
++    return false;
++  }
 +  uint32_t lastSuccess = 0;
 +  static Journal load();
 +  const LogEntry* latest(const std::string& path) const;
@@ -6883,10 +6970,10 @@ index 0000000000000000000000000000000000000000..4434cba33c45ac7df2853007499cf14b
 +#define READEST_STORE ReadestStore::getInstance()
 diff --git a/src/readest/ReadestSyncReview.h b/src/readest/ReadestSyncReview.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..a8823b1553f925d35ac1210be6f991cf5ea0f3d5
+index 0000000000000000000000000000000000000000..1f4ce7fe7d3750a2a29844e8d27226fd35bc3ee6
 --- /dev/null
 +++ b/src/readest/ReadestSyncReview.h
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,158 @@
 +#pragma once
 +
 +#include <Memory.h>
@@ -6937,6 +7024,7 @@ index 0000000000000000000000000000000000000000..a8823b1553f925d35ac1210be6f991cf
 +    uint16_t remote = Missing;
 +    uint8_t color = 0;
 +    bool checked = true;
++    bool uncertain = false;
 +    char excerpt[92]{};
 +  };
 +
@@ -6952,6 +7040,7 @@ index 0000000000000000000000000000000000000000..a8823b1553f925d35ac1210be6f991cf
 +    row.remote = static_cast<uint16_t>(remote);
 +    row.color = color;
 +    row.checked = true;
++    row.uncertain = false;
 +    size_t n = std::min(excerpt.size(), sizeof(row.excerpt) - 1);
 +    // Don't split a UTF-8 character at the fixed preview boundary.
 +    while (n && n < excerpt.size() && (static_cast<uint8_t>(excerpt[n]) & 0xC0) == 0x80) --n;
@@ -6961,6 +7050,18 @@ index 0000000000000000000000000000000000000000..a8823b1553f925d35ac1210be6f991cf
 +    }
 +    row.excerpt[n] = '\0';
 +    return true;
++  }
++  void flagLastUncertain() { if (size_) rows[size_ - 1].uncertain = true; }
++  void clear() { size_ = deferred_ = 0; }
++  template <typename Predicate>
++  void retain(Predicate keep) {
++    size_t n = 0;
++    for (size_t i = 0; i < size_; ++i) {
++      if (!keep(rows[i])) continue;
++      if (i != n) rows[n] = rows[i];
++      ++n;
++    }
++    size_ = n;
 +  }
 +  size_t size() const { return size_; }
 +  size_t deferred() const { return deferred_; }
@@ -7906,10 +8007,10 @@ index 0000000000000000000000000000000000000000..fab7ac76b72aecda34cb705aee2c02a4
 +add_test(NAME readest_highlight_safety COMMAND readest_highlight_safety_test)
 diff --git a/test/readest_highlight_safety/ExtractSync.py b/test/readest_highlight_safety/ExtractSync.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..104955d4c8154366156318d61cad6d08e1223580
+index 0000000000000000000000000000000000000000..df5c91080842144103b4897cc452ab88bf89e406
 --- /dev/null
 +++ b/test/readest_highlight_safety/ExtractSync.py
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,10 @@
 +from pathlib import Path
 +import sys
 +
@@ -7918,13 +8019,14 @@ index 0000000000000000000000000000000000000000..104955d4c8154366156318d61cad6d08
 +end = source.index("std::string ReadestSyncActivity::syncPosition(", start)
 +labels = source.index("std::array<std::string, 2> ReadestSyncActivity::reviewPositionLines()")
 +labels_end = source.index("#ifdef SIMULATOR", labels)
-+Path(sys.argv[2]).write_text(source[start:end] + source[labels:labels_end])
++Path(sys.argv[2]).write_text(source[start:end] + source[labels:labels_end] +
++    source[source.index("void ReadestSyncActivity::applyAutomatic()"):source.index("void ReadestSyncActivity::finishPositionSync(")])
 diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b3ba2c9ca30ee2de6c72d96ec63453f2dfd625c
+index 0000000000000000000000000000000000000000..592678c45a1df03328846ee0cbf239174d3d1b35
 --- /dev/null
 +++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,463 @@
 +#include "ReadestClient.h"
 +#include "ReadestAutomation.h"
 +#include "ReadestHighlightColor.h"
@@ -7937,11 +8039,20 @@ index 0000000000000000000000000000000000000000..5b3ba2c9ca30ee2de6c72d96ec63453f
 +#include <string>
 +#include <vector>
 +
-+struct { unsigned generation = 0; } READEST_STORE;
++struct { unsigned generation = 0; readest::Options options; } READEST_STORE;
++struct { int orientation = 0; } SETTINGS;
++namespace ReaderUtils { void applyOrientation(int, int) {} }
++namespace readest {
++void endBudget() {}
++void record(const std::string& path, Status status, uint32_t) {
++  assert(path == "/test.epub" && status == Status::Review);
++}
++}
++struct RenderLock { template <class T> explicit RenderLock(T&) {} };
 +constexpr const char* HIGHLIGHT_COLOR = "#9e9e9e";
 +constexpr size_t CLIPPING_NOTE_MAX = 512;
 +namespace readest { uint32_t remainingMs() { return UINT32_MAX; } }
-+enum StringId { STR_READEST_SYNC_FAILED, STR_READEST_PULLING, STR_READEST_READ_CLIPPINGS_FAILED, STR_READEST_RECHECKING,
++enum StringId { STR_READEST_REVIEW_UNAVAILABLE_FORMAT, STR_READEST_REVIEW_NO_CHANGES, STR_READEST_SYNC_FAILED, STR_READEST_PULLING, STR_READEST_READ_CLIPPINGS_FAILED, STR_READEST_RECHECKING,
 +                STR_READEST_REVIEW_CHANGED, STR_READEST_SAVE_FAILED, STR_READEST_REVIEW_APPLYING,
 +                STR_READEST_REVIEW_PARTIAL, STR_READEST_REVIEW_POSITION_NOT_SAVED,
 +                STR_READEST_REVIEW_POSITION_UNKNOWN, STR_READEST_REVIEW_POSITION_ABOUT,
@@ -8073,6 +8184,7 @@ index 0000000000000000000000000000000000000000..5b3ba2c9ca30ee2de6c72d96ec63453f
 +  std::string localHash = "book";
 +  bool failed = false;
 +  bool conflictingColors = false;
++  bool uncertainUpload = false;
 +  int unfittedChanges = 0;
 +  std::shared_ptr<Book> epub = std::make_shared<Book>();
 +  std::string epubPath = "/test.epub";
@@ -8091,6 +8203,26 @@ index 0000000000000000000000000000000000000000..5b3ba2c9ca30ee2de6c72d96ec63453f
 +  std::array<std::string, 2> reviewPositionLines() const;
 +  ReadestSyncActivity() { assert(review.init()); }
 +  void setStatus(const char*) {}
++  void applyAutomatic();
++  enum { WORKING, FAILED, DONE, REVIEWING } state = WORKING;
++  bool sleepMode = false, opening = false, readestCopyMissing = false, positionPreviewPending = false;
++  bool applyingAutomatically = false, reviewAfterApply = false, wifiActivated = false, reviewApplyFocused = false;
++  int renderer = 0, reviewFocus = 0, applied = 0;
++  size_t pendingCount = 0;
++  std::string syncSummary;
++  ReadestBook reviewBook;
++  bool openingBook() const { return opening; }
++  void finishPositionSync(std::string) { state = DONE; }
++  void requestUpdate(bool) {}
++  void applyReview() {
++    assert(applyingAutomatically && !review.selectedDeletions());
++    applied += review.selected();
++    if (!reviewAfterApply) state = DONE;
++  }
++  bool planChanges(const ReadestBook&) {
++    review.retain([](const auto& row) { return !row.checked; });
++    return true;
++  }
 +  void fail(const std::string&) { failed = true; }
 +  bool locatePulledText(const ReadestNote& note, PulledText& pulled) {
 +    if (note.text == "not found") return false;
@@ -8124,6 +8256,46 @@ index 0000000000000000000000000000000000000000..5b3ba2c9ca30ee2de6c72d96ec63453f
 +int main() {
 +  {
 +    using namespace readest;
++    for (int mode = 0; mode < 3; ++mode) {
++      ReadestSyncActivity sync;
++      sync.sleepMode = mode != 0;
++      sync.opening = mode == 1;
++      sync.review.add(Change::AddToReadest, 0, 0, 0, "safe upload");
++      sync.review.add(Change::DeleteOnReadest, 1, 0, 0, "destructive");
++      sync.review.add(Change::AddToDevice, 2, 0, 0, "safe import");
++      sync.applyAutomatic();
++      assert(sync.applied == 1 && sync.pendingCount == 2);
++      if (mode == 2) assert(sync.state == sync.DONE && sync.sleepMode);
++      else assert(sync.state == sync.REVIEWING && !sync.sleepMode && sync.review.size() == 2 &&
++                  sync.review.selected() == 1 && !sync.review.selectedDeletions());
++    }
++    ReadestSyncActivity manual;
++    manual.review.add(Change::AddToReadest, 0, 0, 0, "safe upload");
++    manual.applyAutomatic();
++    assert(manual.state == manual.DONE && manual.applied == 1 && !manual.pendingCount);
++    ReadestSyncActivity pending;
++    pending.sleepMode = pending.opening = true;
++    pending.review.add(Change::AddToReadest, 0, 0, 0, "ambiguous");
++    pending.review.flagLastUncertain();
++    pending.applyAutomatic();
++    assert(!pending.applied && pending.state == pending.REVIEWING && pending.review.selected() == 1);
++    Journal log;
++    log.history = {{"/A.epub", Status::Review, 0, 1}, {"/B.epub", Status::Synced}};
++    assert(log.needsReview("/A.epub") && !log.needsReview("/B.epub") && !log.needsReview("/C.epub"));
++    log.history.insert(log.history.begin(), {"/A.epub", Status::NoWifi});
++    assert(log.needsReview("/A.epub"));
++    log.history.insert(log.history.begin(), {"/A.epub", Status::Synced});
++    assert(!log.needsReview("/A.epub"));
++    SyncReview plan;
++    assert(plan.init());
++    plan.add(Change::AddToReadest, 0, 0, 0, "safe");
++    plan.add(Change::AddToDevice, 0, 0, 0, "disabled");
++    plan.add(Change::AddToReadest, 1, 0, 0, "ambiguous");
++    plan.flagLastUncertain();
++    plan.retain([](const auto& row) { return row.kind == Change::AddToReadest; });
++    assert(plan.size() == 2 && !plan.at(0).uncertain && plan.at(1).uncertain);
++    plan.clear();
++    assert(plan.size() == 0 && plan.selected() == 0);
 +    Options o;
 +    assert(o.wants(Event::Download, false) && !o.wants(Event::Download, true));
 +    assert(o.wants(Event::Open, false) && !o.wants(Event::Open, true));
