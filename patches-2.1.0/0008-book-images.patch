@@ -1,0 +1,1865 @@
+diff --git a/docs/book-image-viewer.md b/docs/book-image-viewer.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ca038480431709fcc362774b1438850597ef67c
+--- /dev/null
++++ b/docs/book-image-viewer.md
+@@ -0,0 +1,21 @@
++# Book image viewer
++
++Hold an EPUB image to open it. Pinch around a point to zoom (fit to 8x fit),
++drag in any direction to pan, and press X in the top-right corner or Back to
++return to the same book page. Image gestures reserve the screen edges so a pan
++does not accidentally change the frontlight. Normal sleep remains enabled.
++
++The existing PNG/JPEG/GIF codecs stream a single static image into a temporary
++2-bit cache. The longest side is limited to 1536 pixels, preserving aspect ratio.
++A PSRAM-only payload is at most 576 KiB and is reused for every viewport redraw;
++there are no RGB image buffers or per-gesture allocations. Reader image-cache
++payloads are released before preparation. Cache-only decoding does not alter the
++live framebuffer. Closing signals cancellation; partial caches and pixel storage
++are released. Unsupported sources or insufficient memory leave X/Back available.
++
++Native tests cover focal-point zoom, both-axis bounds, landscape geometry,
++whole-image cache preparation beyond screen edges, unchanged framebuffer,
++cancellation cleanup and closed file handles. On-device verification is still
++needed for touch cadence and grayscale quality: hold a small inline image and a
++large diagram, pinch, drag to each edge, close, reopen repeatedly, and check RAM
++returns to its baseline and the reader remains on the original page.
+diff --git a/lib/Epub/Epub/Page.cpp b/lib/Epub/Epub/Page.cpp
+index 27ff2ccf3fcfa5cc8c6b5f77f5347a2716254c06..bf5b50a6378c363a507a10faf6f5a9a526a509fa 100644
+--- a/lib/Epub/Epub/Page.cpp
++++ b/lib/Epub/Epub/Page.cpp
+@@ -1130,6 +1130,17 @@ std::unique_ptr<Page> Page::deserialize(FsFile& file) {
+   return page;
+ }
+ 
++bool Page::prepareDecodedImageCaches(GfxRenderer& renderer, bool grayscale,
++                                    bool (*cancelled)(void*), void* context) const {
++  for (const auto& element : elements) {
++    if (cancelled && cancelled(context)) return false;
++    if (element->getTag() == TAG_PageImage &&
++        !static_cast<const PageImage&>(*element).getImageBlock().prepareDecodedCache(renderer, grayscale, cancelled, context))
++      return false;
++  }
++  return true;
++}
++
+ void Page::prepareImageCaches(const bool grayscale) const {
+   for (const auto& element : elements) {
+     if (element->getTag() == TAG_PageImage) {
+diff --git a/lib/Epub/Epub/Page.h b/lib/Epub/Epub/Page.h
+index 470ee9bd3332ec049b4a015ac222e3026cc622c5..c98b3121740ba0a7d80c5d86d35814fd600872e7 100644
+--- a/lib/Epub/Epub/Page.h
++++ b/lib/Epub/Epub/Page.h
+@@ -289,6 +289,8 @@ class Page {
+   }
+ 
+   void prepareImageCaches(bool grayscale) const;
++  bool prepareDecodedImageCaches(GfxRenderer& renderer, bool grayscale,
++                                 bool (*cancelled)(void*), void* context) const;
+ 
+   bool hasImagesNeedingDecode(const bool grayscale) const {
+     return std::any_of(elements.begin(), elements.end(), [grayscale](const std::unique_ptr<PageElement>& element) {
+@@ -297,6 +299,34 @@ class Page {
+     });
+   }
+ 
++  // Visit individual image rectangles without collecting/merging them. The
++  // space between separate inline images can contain readable page text.
++  template <typename Callback>
++  bool forEachImageRect(Callback&& visit) const {
++    bool found = false;
++    for (const auto& element : elements) {
++      if (element->getTag() != TAG_PageImage) continue;
++      const auto& image = static_cast<const PageImage&>(*element);
++      const auto& block = image.getImageBlock();
++      if (block.getWidth() <= 0 || block.getHeight() <= 0) continue;
++      visit(image.xPos, image.yPos, block.getWidth(), block.getHeight());
++      found = true;
++    }
++    return found;
++  }
++
++  // Total area of all images on the page, in pixels (overlaps counted twice; good enough for a size test).
++  int32_t imageArea() const {
++    int32_t area = 0;
++    for (const auto& el : elements) {
++      if (el->getTag() == TAG_PageImage) {
++        const auto& block = static_cast<const PageImage&>(*el).getImageBlock();
++        area += static_cast<int32_t>(block.getWidth()) * block.getHeight();
++      }
++    }
++    return area;
++  }
++
+   // Get bounding box of all images on the page (union of image rects)
+   // Returns false if no images. Coordinates are relative to page origin.
+   bool getImageBoundingBox(int16_t& outX, int16_t& outY, int16_t& outW, int16_t& outH) const {
+diff --git a/lib/Epub/Epub/blocks/ImageBlock.cpp b/lib/Epub/Epub/blocks/ImageBlock.cpp
+index 63eb111e27a50b8e1a8c990a56bc171a8a5340e6..cb4c40b1e418e8e9ac5cf3c4d9211a315caf3018 100644
+--- a/lib/Epub/Epub/blocks/ImageBlock.cpp
++++ b/lib/Epub/Epub/blocks/ImageBlock.cpp
+@@ -277,7 +277,7 @@ bool renderCachedPixels(GfxRenderer& renderer, const uint8_t* pixels, const uint
+ 
+   const int bytesPerRow = (cachedWidth + 3) / 4;
+   DirectPixelWriter pw;
+-  pw.init(renderer, imageGrayscale, !imageGrayscale);
++  pw.init(renderer, imageGrayscale, !imageGrayscale, renderer.getImageContrast());
+   for (int row = clip.y0; row < clip.y1; ++row) {
+     const uint8_t* rowBuffer = pixels + static_cast<size_t>(row) * bytesPerRow;
+     pw.beginRow(y + row);
+@@ -370,7 +370,7 @@ bool renderFromCache(GfxRenderer& renderer, const std::string& cachePath, int x,
+   }
+ 
+   DirectPixelWriter pw;
+-  pw.init(renderer, imageGrayscale, !imageGrayscale);
++  pw.init(renderer, imageGrayscale, !imageGrayscale, renderer.getImageContrast());
+ 
+   const size_t dataOffset = 4U + static_cast<size_t>(clip.y0) * static_cast<size_t>(bytesPerRowInt);
+   if (!cacheFile.seek(dataOffset)) {
+@@ -455,6 +455,41 @@ void ImageBlock::prepareCache(const bool grayscale) const {
+   }
+ }
+ 
++bool ImageBlock::prepareDecodedCache(GfxRenderer& renderer, bool grayscale, bool (*cancelled)(void*), void* context) const {
++  if ((cancelled && cancelled(context)) || width <= 0 || height <= 0) return false;
++  grayscale = grayscale && !renderer.isDisplayInverted();
++  if (hasValidCache(grayscale)) return true;
++  if (!MemoryBudget::hasHeapForEpubInlineImage("IMG", imagePath.c_str())) return false;
++  prepareCache(grayscale);
++  if (hasValidCache(grayscale)) return true;
++  HeapByteBuffer source;
++  size_t sourceSize = 0;
++  if (!sourcePath.empty() && !Storage.exists(imagePath.c_str())) {
++    if (loadFn && ImageDecoderFactory::supportsMemorySource(imagePath))
++      source = loadFn(extractContext, sourcePath.c_str(), sourceSize);
++    if (!source && (!extractFn || !extractFn(extractContext, sourcePath.c_str(), imagePath.c_str()))) return false;
++  }
++  if (cancelled && cancelled(context)) return false;
++  RenderConfig config{};
++  config.x = config.y = 0;
++  config.maxWidth = width; config.maxHeight = height;
++  config.cacheOnly = true; // Decoder writes SD pixels, never the visible framebuffer.
++  config.cancelled = cancelled; config.cancelContext = context;
++  config.useGrayscale = grayscale; config.finalMonochrome = !grayscale;
++  config.useExactDimensions = true; config.imageContrast = renderer.getImageContrast();
++  config.sourceData = source.get(); config.sourceSize = sourceSize;
++  config.cachePath = getCachePath(imagePath, grayscale);
++  invalidateRetainedPxcPath(config.cachePath);
++  auto* decoder = ImageDecoderFactory::getDecoder(imagePath);
++  // An optional prefetch failure is not a permanent render failure. The page
++  // can retry normally when displayed; partial decoder caches are discarded.
++  if (!decoder || !decoder->decodeToFramebuffer(imagePath, renderer, config)) {
++    Storage.remove(config.cachePath.c_str());
++    return false;
++  }
++  return hasValidCache(grayscale);
++}
++
+ bool ImageBlock::needsDecode(const bool grayscale) const {
+   return !imageFailedThisSession(imagePath, grayscale) && !hasValidCache(grayscale);
+ }
+@@ -479,10 +514,8 @@ void ImageBlock::releaseSessionPixelCache() {
+ }
+ 
+ void ImageBlock::renderPlaceholder(GfxRenderer& renderer, const int x, const int y, const bool foregroundBlack) const {
+-  renderer.fillRect(x, y, width, height, foregroundBlack);
+-  if (width > 2 && height > 2) {
+-    renderer.fillRect(x + 1, y + 1, width - 2, height - 2, !foregroundBlack);
+-  }
++  // Reserve only the image's background while decoding; no temporary outline.
++  if (width > 0 && height > 0) renderer.fillRect(x, y, width, height, !foregroundBlack);
+ }
+ 
+ bool ImageBlock::render(GfxRenderer& renderer, const int x, const int y, const bool foregroundBlack,
+@@ -522,11 +555,12 @@ bool ImageBlock::render(GfxRenderer& renderer, const int x, const int y, const b
+     return true;
+   }
+ 
++  const bool preservePolarity = !renderer.invertImages() && !renderer.transparentImageBackground();
+   // Inverted pages have no grayscale overlay; use the monochrome cache.
+   const bool grayscale = imageGrayscale && !renderer.isDisplayInverted();
+   std::string cachePath = getCachePath(imagePath, grayscale);
+   if (renderFromCache(renderer, cachePath, x, y, width, height, grayscale)) {
+-    renderer.preserveImagePolarity(x, y, width, height);
++    if (preservePolarity) renderer.preserveImagePolarity(x, y, width, height);
+     return true;  // Successfully rendered from cache
+   }
+ 
+@@ -578,6 +612,7 @@ bool ImageBlock::render(GfxRenderer& renderer, const int x, const int y, const b
+   config.maxHeight = height;
+   config.useGrayscale = grayscale;
+   config.finalMonochrome = !grayscale;
++  config.imageContrast = renderer.getImageContrast();
+   config.useDithering = true;
+   config.performanceMode = false;
+   config.useExactDimensions = true;  // Use pre-calculated dimensions to avoid rounding mismatches
+@@ -604,7 +639,7 @@ bool ImageBlock::render(GfxRenderer& renderer, const int x, const int y, const b
+     return true;
+   }
+ 
+-  renderer.preserveImagePolarity(x, y, width, height);
++  if (preservePolarity) renderer.preserveImagePolarity(x, y, width, height);
+   return true;
+ }
+ 
+diff --git a/lib/Epub/Epub/blocks/ImageBlock.h b/lib/Epub/Epub/blocks/ImageBlock.h
+index ba2545c5cd89eaf1a3106b201b16060dc6878fab..7a9c5735747397239d87872badb8e31b427090c9 100644
+--- a/lib/Epub/Epub/blocks/ImageBlock.h
++++ b/lib/Epub/Epub/blocks/ImageBlock.h
+@@ -13,10 +13,12 @@ class ImageBlock final : public Block {
+   ~ImageBlock() override = default;
+ 
+   const std::string& getImagePath() const { return imagePath; }
++  const std::string& getSourcePath() const { return sourcePath; }
+   int16_t getWidth() const { return width; }
+   int16_t getHeight() const { return height; }
+ 
+   void prepareCache(bool grayscale) const;
++  bool prepareDecodedCache(GfxRenderer& renderer, bool grayscale, bool (*cancelled)(void*), void* context) const;
+   bool hasValidCache(bool grayscale) const;
+   bool needsDecode(bool grayscale) const;
+   void renderPlaceholder(GfxRenderer& renderer, int x, int y, bool foregroundBlack) const;
+diff --git a/lib/Epub/Epub/converters/DirectPixelWriter.h b/lib/Epub/Epub/converters/DirectPixelWriter.h
+index f5cd8c30a35a3cbcf2e763846b0eaea516a262a5..37bfe93551edfddf111c4ff5a94096d7517e7020 100644
+--- a/lib/Epub/Epub/converters/DirectPixelWriter.h
++++ b/lib/Epub/Epub/converters/DirectPixelWriter.h
+@@ -2,7 +2,7 @@
+ 
+ #include <BitmapHelpers.h>
+ #include <GfxRenderer.h>
+-#include <HalDisplay.h>
++#include <ImageContrast.h>
+ #include <stdint.h>
+ 
+ #include "DitherUtils.h"
+@@ -22,6 +22,8 @@ struct DirectPixelWriter {
+   bool finalMonochrome;
+   bool absoluteGray;
+   int logicalRow;
++  bool transparentBackground;
++  uint8_t contrast;
+   uint16_t displayWidthBytes;  // Runtime framebuffer stride (X4: 100, X3: 99)
+   // Active write target: for tiled grayscale, fb is the band scratch, originY is
+   // the band's top physical row, and clipRows is the band height. Off-band
+@@ -40,7 +42,7 @@ struct DirectPixelWriter {
+   // Row-precomputed: the Y-dependent portion of the physical coords
+   int rowPhyXBase, rowPhyYBase;
+ 
+-  void init(GfxRenderer& renderer, const bool imageGrayscale = true, const bool monoPixels = false) {
++  void init(GfxRenderer& renderer, const bool imageGrayscale = true, const bool monoPixels = false, uint8_t imageContrast = NORMAL_IMAGE_CONTRAST) {
+     fb = renderer.getWriteTarget();
+     originY = renderer.getWriteOriginY();
+     clipRows = renderer.getWriteRows();
+@@ -49,7 +51,9 @@ struct DirectPixelWriter {
+     // Night Mode suppresses grayscale overlays, so its BW image must retain
+     // midtones through dithering instead of leaving an unfinished silhouette.
+     grayscale = imageGrayscale && !renderer.isDisplayInverted();
+-    finalMonochrome = monoPixels;
++    finalMonochrome = monoPixels || renderer.monochromeImages();
++    transparentBackground = renderer.transparentImageBackground();
++    contrast = imageContrast;
+     displayWidthBytes = renderer.getDisplayWidthBytes();
+ 
+     const int phyW = renderer.getDisplayWidth();
+@@ -116,6 +120,11 @@ struct DirectPixelWriter {
+   // Must be called after beginRow() for the current row.
+   // No bounds checking — caller guarantees coordinates are valid.
+   inline void writePixel(int logicalX, uint8_t pixelValue) const {
++    if (transparentBackground && pixelValue == 3) return;
++    const int phyX = rowPhyXBase + logicalX * phyXStepX;
++    const int phyY = rowPhyYBase + logicalX * phyYStepX;
++    pixelValue = applyImageContrast(pixelValue, contrast, phyX, phyY);
++    if (finalMonochrome) pixelValue = applyImageMonochrome(pixelValue);
+     // Determine whether to draw based on render mode
+     bool draw;
+     bool state;
+@@ -147,9 +156,6 @@ struct DirectPixelWriter {
+ 
+     if (!draw) return;
+ 
+-    const int phyX = rowPhyXBase + logicalX * phyXStepX;
+-    const int phyY = rowPhyYBase + logicalX * phyYStepX;
+-
+     // Band-local row. The unsigned compare drops both off-band pixels (strip
+     // mode) and any out-of-frame row (full-frame mode) in one branch.
+     const int sy = phyY - originY;
+diff --git a/lib/Epub/Epub/converters/GifToFramebufferConverter.cpp b/lib/Epub/Epub/converters/GifToFramebufferConverter.cpp
+index 3545a539ae0c412b475f9b666f4a5dad8b44da4b..bc4550c7b405cb28677940fea433b37b7f9e936d 100644
+--- a/lib/Epub/Epub/converters/GifToFramebufferConverter.cpp
++++ b/lib/Epub/Epub/converters/GifToFramebufferConverter.cpp
+@@ -70,7 +70,8 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
+   for (int dstY = firstDstY; dstY < endDstY; ++dstY) {
+     ctx.lastDstY = dstY;
+     const int outY = ctx.config->y + dstY;
+-    if (outY < 0 || outY >= ctx.screenHeight) continue;
++    if (ctx.config->isCancelled()) { ctx.success = false; return; }
++    if (!ctx.config->cacheOnly && (outY < 0 || outY >= ctx.screenHeight)) continue;
+ 
+     pw.beginRow(outY);
+ 
+@@ -93,12 +94,12 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
+ 
+     for (int dstX = 0; dstX < ctx.dstWidth; ++dstX) {
+       const int outX = outXBase + dstX;
+-      if (outX >= 0 && outX < ctx.screenWidth) {
++      if (ctx.config->cacheOnly || (outX >= 0 && outX < ctx.screenWidth)) {
+         const uint8_t gray = grayRow[srcX];
+         const uint8_t ditheredGray = ctx.config->finalMonochrome ? quantizeGrayToMono(gray, dstX, dstY, useDithering)
+                                      : useDithering              ? applyBayerDither4Level(gray, outX, outY)
+                                                                  : gray / 85;
+-        pw.writePixel(outX, ditheredGray);
++        if (!ctx.config->cacheOnly) pw.writePixel(outX, ditheredGray);
+         if (caching) cw.writePixel(outX, ditheredGray);
+       }
+ 
+diff --git a/lib/Epub/Epub/converters/ImageToFramebufferDecoder.h b/lib/Epub/Epub/converters/ImageToFramebufferDecoder.h
+index 833234bb9d35bf09bd94b7ffde7cf87896ebcd19..54b2ced29ff9d3bbb8852ef921e523f05b8729a6 100644
+--- a/lib/Epub/Epub/converters/ImageToFramebufferDecoder.h
++++ b/lib/Epub/Epub/converters/ImageToFramebufferDecoder.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include <HalStorage.h>
++#include <ImageContrast.h>
+ 
+ #include <cstdint>
+ #include <memory>
+@@ -15,6 +16,11 @@ struct ImageDimensions {
+ struct RenderConfig {
+   int x, y;
+   int maxWidth, maxHeight;
++  // Viewer preparation writes all cache pixels without touching the live page.
++  bool cacheOnly = false;
++  bool (*cancelled)(void*) = nullptr;
++  void* cancelContext = nullptr;
++  bool isCancelled() const { return cancelled && cancelled(cancelContext); }
+   bool useGrayscale = true;
+   bool useDithering = true;
+   // For inline EPUB B&W/Night, quantize resized luminance straight to black/white.
+@@ -24,6 +30,7 @@ struct RenderConfig {
+   const uint8_t* sourceData = nullptr;  // borrowed only for this decode
+   size_t sourceSize = 0;
+   std::string cachePath;  // If non-empty, decoder will write pixel cache to this path
++  uint8_t imageContrast = NORMAL_IMAGE_CONTRAST;
+ };
+ 
+ class ImageToFramebufferDecoder {
+diff --git a/lib/Epub/Epub/converters/JpegToFramebufferConverter.cpp b/lib/Epub/Epub/converters/JpegToFramebufferConverter.cpp
+index 6e051d006e6d8f2d054183dc63126502a118b6ae..04d5f4160b2d458a272bbcef40eda468f4ef766d 100644
+--- a/lib/Epub/Epub/converters/JpegToFramebufferConverter.cpp
++++ b/lib/Epub/Epub/converters/JpegToFramebufferConverter.cpp
+@@ -222,7 +222,10 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+   int dstXStart = (int)((int64_t)blockX * fineScaleFPX >> FP_SHIFT);
+   int dstXEnd = (srcXEnd >= ctx->scaledSrcWidth) ? ctx->dstWidth : (int)((int64_t)srcXEnd * fineScaleFPX >> FP_SHIFT);
+ 
++  if (ctx->config->isCancelled()) return 0;
++
+   // Pre-clamp destination ranges to screen bounds (eliminates per-pixel screen checks)
++  if (!ctx->config->cacheOnly) {
+   int clampYMax = ctx->dstHeight;
+   if (ctx->screenHeight - cfgY < clampYMax) clampYMax = ctx->screenHeight - cfgY;
+   if (dstYStart < -cfgY) dstYStart = -cfgY;
+@@ -233,11 +236,12 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+   if (dstXStart < -cfgX) dstXStart = -cfgX;
+   if (dstXEnd > clampXMax) dstXEnd = clampXMax;
+ 
++  }
+   if (dstYStart >= dstYEnd || dstXStart >= dstXEnd) return 1;
+ 
+   // Pre-compute orientation and render-mode state once per callback invocation
+   DirectPixelWriter pw;
+-  pw.init(renderer, ctx->config->useGrayscale, ctx->config->finalMonochrome);
++  pw.init(renderer, ctx->config->useGrayscale, ctx->config->finalMonochrome, ctx->config->imageContrast);
+ 
+   // The cache streams to disk one MCU-row band at a time. Flushing rows below
+   // this block (raster order guarantees they are final) repositions the band;
+@@ -267,7 +271,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+         const int outX = cfgX + dstX;
+         uint8_t gray = row[dstX - blockX];
+         const uint8_t dithered = quantize(gray, outX, outY);
+-        pw.writePixel(outX, dithered);
++        if (!ctx->config->cacheOnly) pw.writePixel(outX, dithered);
+         if (caching) cw.writePixel(outX, dithered);
+       }
+     }
+@@ -320,7 +324,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
+ 
+         const uint8_t dithered = quantize(gray, outX, outY);
+-        pw.writePixel(outX, dithered);
++        if (!ctx->config->cacheOnly) pw.writePixel(outX, dithered);
+         if (caching) cw.writePixel(outX, dithered);
+       }
+ 
+@@ -337,7 +341,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
+ 
+         const uint8_t dithered = quantize(gray, outX, outY);
+-        pw.writePixel(outX, dithered);
++        if (!ctx->config->cacheOnly) pw.writePixel(outX, dithered);
+         if (caching) cw.writePixel(outX, dithered);
+       }
+ 
+@@ -357,7 +361,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
+ 
+         const uint8_t dithered = quantize(gray, outX, outY);
+-        pw.writePixel(outX, dithered);
++        if (!ctx->config->cacheOnly) pw.writePixel(outX, dithered);
+         if (caching) cw.writePixel(outX, dithered);
+       }
+     }
+@@ -384,7 +388,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
+       uint8_t gray = row[lx];
+ 
+       const uint8_t dithered = quantize(gray, outX, outY);
+-      pw.writePixel(outX, dithered);
++      if (!ctx->config->cacheOnly) pw.writePixel(outX, dithered);
+       if (caching) cw.writePixel(outX, dithered);
+     }
+   }
+diff --git a/lib/Epub/Epub/converters/PngToFramebufferConverter.cpp b/lib/Epub/Epub/converters/PngToFramebufferConverter.cpp
+index b271e502629398d63329e32994fe8aaaf8c5c9ef..1eb0b5a46245c44787b347e9155b2cbc06356f2c 100644
+--- a/lib/Epub/Epub/converters/PngToFramebufferConverter.cpp
++++ b/lib/Epub/Epub/converters/PngToFramebufferConverter.cpp
+@@ -229,7 +229,7 @@ void mappedPngRow(void* user, int dstY, const uint8_t* levels, int width) {
+   for (int x = 0; x < width; ++x) {
+     const int outX = ctx->config->x + x;
+     const uint8_t value = ctx->config->finalMonochrome ? levels[x] * 3 : levels[x];
+-    if (outX >= 0 && outX < ctx->screenWidth && outY >= 0 && outY < ctx->screenHeight) {
++    if (!ctx->config->cacheOnly && outX >= 0 && outX < ctx->screenWidth && outY >= 0 && outY < ctx->screenHeight) {
+       pw.writePixel(outX, value);
+     }
+     // Cache all image pixels even when the live framebuffer clips the row.
+@@ -239,7 +239,7 @@ void mappedPngRow(void* user, int dstY, const uint8_t* levels, int width) {
+ 
+ int pngDrawCallback(PNGDRAW* pDraw) {
+   PngContext* ctx = reinterpret_cast<PngContext*>(pDraw->pUser);
+-  if (!ctx || !ctx->config || !ctx->renderer || !ctx->grayLineBuffer) return 0;
++  if (!ctx || !ctx->config || !ctx->renderer || !ctx->grayLineBuffer || ctx->config->isCancelled()) return 0;
+ 
+   ImageToFramebufferDecoder::yieldDuringDecode(ctx->lastYieldMs);
+ 
+@@ -287,12 +287,12 @@ int pngDrawCallback(PNGDRAW* pDraw) {
+ 
+   // Pre-compute orientation and render-mode state once per callback.
+   DirectPixelWriter pw;
+-  pw.init(*ctx->renderer, ctx->config->useGrayscale, ctx->config->finalMonochrome);
++  pw.init(*ctx->renderer, ctx->config->useGrayscale, ctx->config->finalMonochrome, ctx->config->imageContrast);
+ 
+   for (int dstY = firstDstY; dstY < endDstY; dstY++) {
+     ctx->lastDstY = dstY;
+     int outY = ctx->config->y + dstY;
+-    if (outY >= ctx->screenHeight) continue;
++    if (!ctx->config->cacheOnly && outY >= ctx->screenHeight) continue;
+ 
+     pw.beginRow(outY);
+ 
+@@ -317,13 +317,13 @@ int pngDrawCallback(PNGDRAW* pDraw) {
+ 
+     for (int dstX = 0; dstX < dstWidth; dstX++) {
+       int outX = outXBase + dstX;
+-      if (outX >= 0 && outX < screenWidth) {
++      if (ctx->config->cacheOnly || (outX >= 0 && outX < screenWidth)) {
+         uint8_t gray = ctx->grayLineBuffer[srcX];
+ 
+         const uint8_t ditheredGray = ctx->config->finalMonochrome ? quantizeGrayToMono(gray, dstX, dstY, useDithering)
+                                      : useDithering               ? applyBayerDither4Level(gray, outX, outY)
+                                                                   : quantizeGrayTo4Level(gray);
+-        pw.writePixel(outX, ditheredGray);
++        if (!ctx->config->cacheOnly) pw.writePixel(outX, ditheredGray);
+         if (caching) cw.writePixel(outX, ditheredGray);
+       }
+ 
+diff --git a/lib/GfxRenderer/Bitmap.cpp b/lib/GfxRenderer/Bitmap.cpp
+index 163c68e4a93e2a591a2d0168e796b5fb2bfe5f00..7f2466fdfe7ee17b8aa36740a96f1205234d877d 100644
+--- a/lib/GfxRenderer/Bitmap.cpp
++++ b/lib/GfxRenderer/Bitmap.cpp
+@@ -88,6 +88,8 @@ const char* Bitmap::errorToString(BmpReaderError err) {
+ }
+ 
+ BmpReaderError Bitmap::parseHeaders() {
++  rowWindow.invalidate();
++  rowWindowAttempted = false;
+   if (!file) return BmpReaderError::FileInvalid;
+   if (!file.seek(0)) return BmpReaderError::SeekStartFailed;
+ 
+@@ -262,6 +264,26 @@ uint8_t Bitmap::pixelLuminance(const uint8_t* row, const int x) const {
+   }
+ }
+ 
++bool Bitmap::readRawRow(uint8_t* rowBuffer) const {
++  // One bounded transient PSRAM window per bitmap, with a direct-read fallback
++  // on C3, wide rows or memory pressure. Avoid an allocation on every row.
++  constexpr size_t WindowBytes = 8 * 1024;
++  if (!rowWindowAttempted) {
++    rowWindowAttempted = true;
++    const auto heap = byteHeapSnapshot(MemoryPool::Psram);
++    if (rowBytes > 0 && static_cast<size_t>(rowBytes) <= WindowBytes / 2 &&
++        heap.free >= WindowBytes + 128 * 1024 && heap.largest >= WindowBytes) {
++      rowWindow.allocate(WindowBytes);
++    }
++  }
++  if (rowWindow.capacity() < static_cast<size_t>(rowBytes)) {
++    return file.read(rowBuffer, rowBytes) == rowBytes;
++  }
++  return rowWindow.serveRow(rowBuffer, rowBytes, [this](uint8_t* dst, size_t want) {
++    return file.read(dst, want);
++  });
++}
++
+ BmpReaderError Bitmap::readAveragedRow(uint8_t* rowBuffer) const {
+   std::fill_n(resampleSums.get(), outputWidth, 0U);
+   // Integer overlap weights preserve fractional source pixels without floating
+@@ -273,6 +295,7 @@ BmpReaderError Bitmap::readAveragedRow(uint8_t* rowBuffer) const {
+   if (sourceRowsRead != firstRow) {
+     // Fractional footprints can share a source row. Re-read it rather than
+     // retaining another row buffer or relying on the caller's scratch contents.
++    rowWindow.invalidate();
+     if (!file.seek(bfOffBits + static_cast<uint32_t>(firstRow) * rowBytes)) {
+       LOG_ERR("BMP", "Failed to seek resampling row %d", firstRow);
+       return BmpReaderError::SeekPixelDataFailed;
+@@ -280,7 +303,7 @@ BmpReaderError Bitmap::readAveragedRow(uint8_t* rowBuffer) const {
+     sourceRowsRead = firstRow;
+   }
+   for (int y = firstRow; y < endRow; ++y) {
+-    if (file.read(rowBuffer, rowBytes) != rowBytes) {
++    if (!readRawRow(rowBuffer)) {
+       LOG_ERR("BMP", "Incomplete resampling row %d", y);
+       return BmpReaderError::ShortReadRow;
+     }
+@@ -312,7 +335,7 @@ BmpReaderError Bitmap::readNextRow(uint8_t* data, uint8_t* rowBuffer) const {
+     const auto result = readAveragedRow(rowBuffer);
+     if (result != BmpReaderError::Ok) return result;
+   } else {
+-    if (file.read(rowBuffer, rowBytes) != rowBytes) return BmpReaderError::ShortReadRow;
++    if (!readRawRow(rowBuffer)) return BmpReaderError::ShortReadRow;
+     ++sourceRowsRead;
+   }
+ 
+@@ -388,6 +411,7 @@ BmpReaderError Bitmap::readNextRow(uint8_t* data, uint8_t* rowBuffer) const {
+ 
+ BmpReaderError Bitmap::readRowGray(const int y, uint8_t* gray, uint8_t* rowBuffer) const {
+   if (y < 0 || y >= height) return BmpReaderError::BadDimensions;
++  rowWindow.invalidate();
+   const uint32_t fileRow = topDown ? y : height - 1 - y;
+   if (!file.seek(bfOffBits + fileRow * rowBytes)) return BmpReaderError::SeekPixelDataFailed;
+   if (file.read(rowBuffer, rowBytes) != rowBytes) return BmpReaderError::ShortReadRow;
+@@ -396,6 +420,7 @@ BmpReaderError Bitmap::readRowGray(const int y, uint8_t* gray, uint8_t* rowBuffe
+ }
+ 
+ BmpReaderError Bitmap::rewindToData() const {
++  rowWindow.invalidate();
+   if (!file.seek(bfOffBits)) {
+     return BmpReaderError::SeekPixelDataFailed;
+   }
+diff --git a/lib/GfxRenderer/Bitmap.h b/lib/GfxRenderer/Bitmap.h
+index 6b77614c88c86a96c6d2485454ce33fc38560979..53e90808048f9bfb5a74e7c2f074d6c1af245912 100644
+--- a/lib/GfxRenderer/Bitmap.h
++++ b/lib/GfxRenderer/Bitmap.h
+@@ -6,6 +6,7 @@
+ #include <memory>
+ 
+ #include "BitmapHelpers.h"
++#include "RowWindow.h"
+ 
+ #pragma pack(push, 1)
+ struct BmpHeader {
+@@ -91,6 +92,7 @@ class Bitmap {
+   static uint32_t readLE32(HalFile& f);
+   uint8_t pixelLuminance(const uint8_t* row, int x) const;
+   BmpReaderError readAveragedRow(uint8_t* rowBuffer) const;
++  bool readRawRow(uint8_t* rowBuffer) const;
+ 
+   HalFile& file;
+   bool dithering = false;
+@@ -111,6 +113,8 @@ class Bitmap {
+   // Dithering state (mutable for const methods)
+   mutable int16_t* errorCurRow = nullptr;
+   mutable int16_t* errorNextRow = nullptr;
++  mutable RowWindow rowWindow;
++  mutable bool rowWindowAttempted = false;
+   mutable int sourceRowsRead = 0;
+   mutable int outputRowsRead = 0;
+ 
+diff --git a/lib/GfxRenderer/GfxRenderer.cpp b/lib/GfxRenderer/GfxRenderer.cpp
+index 4eaf7cc676fbb4aacfbc0f2c33621a124bce8a60..ad4b0f1c6c7b0eb5b558624696c5ba34ecfe445e 100644
+--- a/lib/GfxRenderer/GfxRenderer.cpp
++++ b/lib/GfxRenderer/GfxRenderer.cpp
+@@ -3977,9 +3977,19 @@ void GfxRenderer::preconditionGrayscale(int x, int y, int w, int h) const {
+                                 static_cast<uint16_t>(x1 - x0 + 1), static_cast<uint16_t>(y1 - y0 + 1));
+ }
+ 
+-void GfxRenderer::copyGrayscaleLsbBuffers() const { display.copyGrayscaleLsbBuffers(frameBuffer); }
++void GfxRenderer::copyGrayscaleLsbBuffers(uint8_t* plane) const {
++  if (!plane) plane = frameBuffer;
++  // Zero encodes black in an absolute plane and no gray in an overlay.
++  display.maskLightLeakBorder(plane, 0, panelHeight, false);
++  display.copyGrayscaleLsbBuffers(plane);
++}
+ 
+-void GfxRenderer::copyGrayscaleMsbBuffers() const { display.copyGrayscaleMsbBuffers(frameBuffer); }
++void GfxRenderer::copyGrayscaleMsbBuffers(uint8_t* plane) const {
++  if (!plane) plane = frameBuffer;
++  // Zero encodes black in an absolute plane and no gray in an overlay.
++  display.maskLightLeakBorder(plane, 0, panelHeight, false);
++  display.copyGrayscaleMsbBuffers(plane);
++}
+ 
+ void GfxRenderer::displayGrayBuffer(const bool turnOffScreen) const {
+ #if defined(CROSSINK_LANGUAGE_BENCHMARK)
+@@ -4205,6 +4215,46 @@ bool GfxRenderer::supportsDirectGrayscale() const {
+ #endif
+ }
+ 
++bool GfxRenderer::supportsCombinedGrayscale() const {
++#ifdef SIMULATOR
++  return false;
++#else
++  if (display.isInverted()) return false;
++  const auto caps = display.grayscaleCapabilities(HalDisplay::GrayscaleMode::Absolute);
++  return supportsDirectGrayscale() || (caps.supported() && caps.base == freeink::GrayscaleBase::Combined);
++#endif
++}
++
++bool GfxRenderer::supportsRegionalGrayscale() const {
++#ifdef SIMULATOR
++  return false;
++#else
++  return !display.isInverted() && display.grayscaleCapabilities(HalDisplay::GrayscaleMode::Direct).regionalDirect;
++#endif
++}
++
++bool GfxRenderer::displayDirectGrayRegion(int x, int y, int width, int height) const {
++#ifdef SIMULATOR
++  return false;
++#else
++  if (width <= 0 || height <= 0) return false;
++  int ax, ay, bx, by;
++  screenToPanel(x, y, ax, ay);
++  screenToPanel(x + width - 1, y + height - 1, bx, by);
++  const int x0 = std::max(0, std::min(ax, bx));
++  const int y0 = std::max(0, std::min(ay, by));
++  const int x1 = std::min<int>(panelWidth - 1, std::max(ax, bx));
++  const int y1 = std::min<int>(panelHeight - 1, std::max(ay, by));
++  if (x1 < x0 || y1 < y0) return true;  // The image is completely outside the viewport.
++  return display.displayDirectGrayRegion(x0, y0, x1 - x0 + 1, y1 - y0 + 1, fadingFix);
++#endif
++}
++
++bool GfxRenderer::beginCombinedGrayscale() const {
++  if (!supportsCombinedGrayscale()) return false;
++  return supportsDirectGrayscale() ? displayDirectGrayscaleBase() : displayAbsoluteGrayscaleBase();
++}
++
+ bool GfxRenderer::displayAbsoluteGrayscaleBase(HalDisplay::RefreshMode fallback) const {
+   absoluteGrayPlanes = false;
+ #ifdef SIMULATOR
+diff --git a/lib/GfxRenderer/GfxRenderer.h b/lib/GfxRenderer/GfxRenderer.h
+index 6bcdedbd50a8c9f1fdc80c18de40d9f08ec561f3..6ed841853b1a876f7f5f94e89e960497e8bb68a7 100644
+--- a/lib/GfxRenderer/GfxRenderer.h
++++ b/lib/GfxRenderer/GfxRenderer.h
+@@ -28,6 +28,7 @@ class SdCardFont;
+ 
+ #include "../ScreenCalibration/ScreenInsets.h"
+ #include "Bitmap.h"
++#include "ImageContrast.h"
+ 
+ namespace glyphBitmap {
+ struct Frame;
+@@ -160,6 +161,8 @@ class GfxRenderer {
+   mutable int8_t textWeight_ = 0;
+   mutable uint8_t textInkLuminance_ = 0;
+   uint8_t imageContrast_ = NORMAL_IMAGE_CONTRAST;
++  bool monochromeImages_ = false;
++  bool transparentImageBackground_ = false;
+   // Reader images drawn as a negative in Dark Mode (see setInvertImages). Reader pages only; covers ignore it.
+   mutable bool invertImages_ = false;
+   mutable int textClipLeft_ = 0;
+@@ -625,6 +628,10 @@ class GfxRenderer {
+   // The GrayscaleMode enum stays out of this header: the simulator's HalDisplay
+   // does not define it.
+   bool supportsDirectGrayscale() const;
++  bool supportsCombinedGrayscale() const;
++  bool supportsRegionalGrayscale() const;
++  bool displayDirectGrayRegion(int x, int y, int width, int height) const;
++  bool beginCombinedGrayscale() const;
+   bool displayDirectGrayscaleBase(HalDisplay::RefreshMode fallback = HalDisplay::HALF_REFRESH) const;
+   RenderMode getRenderMode() const { return renderMode; }
+   uint8_t getTextDarkness() const { return textDarkness_; }
+@@ -650,6 +657,10 @@ class GfxRenderer {
+   void setTextWeight(const int8_t weight) const { textWeight_ = weight < -2 ? -2 : (weight > 2 ? 2 : weight); }
+   void setImageContrast(uint8_t contrast) { imageContrast_ = contrast; }
+   uint8_t getImageContrast() const { return imageContrast_; }
++  void setMonochromeImages(bool enabled) { monochromeImages_ = enabled; }
++  bool monochromeImages() const { return monochromeImages_; }
++  void setTransparentImageBackground(bool enabled) { transparentImageBackground_ = enabled; }
++  bool transparentImageBackground() const { return transparentImageBackground_; }
+   // When set, images inside book pages are not pre-inverted for Dark Mode, so the panel's
+   // frame inversion shows them as a negative. The reader sets this before drawing a page;
+   // it only affects ImageBlock, never covers or sleep screens.
+@@ -680,8 +691,8 @@ class GfxRenderer {
+   // `fallback`).
+   void displayGrayscaleBase(HalDisplay::RefreshMode fallback = HalDisplay::HALF_REFRESH,
+                             bool turnOffScreen = false) const;
+-  void copyGrayscaleLsbBuffers() const;
+-  void copyGrayscaleMsbBuffers() const;
++  void copyGrayscaleLsbBuffers(uint8_t* plane = nullptr) const;
++  void copyGrayscaleMsbBuffers(uint8_t* plane = nullptr) const;
+   void displayGrayBuffer(bool turnOffScreen = false) const;
+   void writeGrayscalePlaneStrip(bool lsbPlane, const uint8_t* scratch, int yStart, int numRows) const;
+   bool shouldSkipImageBlanking() const;
+diff --git a/lib/GfxRenderer/ImageContrast.h b/lib/GfxRenderer/ImageContrast.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6c6feb4d4b2fc8775c9fa428d5cb185b93ecdcf
+--- /dev/null
++++ b/lib/GfxRenderer/ImageContrast.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include <cstdint>
++
++inline constexpr uint8_t NORMAL_IMAGE_CONTRAST = 100;
++
++// Move a controlled fraction of midtone pixels to the neighboring panel
++// shade. Preserve pure black and white so line art and page margins stay crisp.
++constexpr uint8_t applyImageContrast(uint8_t level, uint8_t contrast, int panelX, int panelY) {
++  if (contrast == NORMAL_IMAGE_CONTRAST || level == 0 || level >= 3) return level;
++  constexpr uint8_t matrix[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
++  const bool stronger = contrast > NORMAL_IMAGE_CONTRAST;
++  const int distance = stronger ? contrast - NORMAL_IMAGE_CONTRAST : NORMAL_IMAGE_CONTRAST - contrast;
++  const int threshold = distance * (stronger ? 16 : 8) / 100;
++  if (matrix[panelY & 3][panelX & 3] >= threshold) return level;
++  return static_cast<uint8_t>((level == 2) == stronger ? level + 1 : level - 1);
++}
++
++constexpr uint8_t applyImageMonochrome(uint8_t level) {
++  return level < 2 ? 0 : 3;
++}
+diff --git a/lib/GfxRenderer/RowWindow.h b/lib/GfxRenderer/RowWindow.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d3654f44f288416c3426315500d3bd8b9d7d6c1
+--- /dev/null
++++ b/lib/GfxRenderer/RowWindow.h
+@@ -0,0 +1,45 @@
++#pragma once
++
++#include <Memory.h>
++#include <cstring>
++
++// Adapted from CrossPoint #4654. The window owns the unread tail; invalidate
++// it whenever the underlying file seeks. Never skip bytes between rows.
++class RowWindow {
++ public:
++  bool allocate(size_t cap, bool psram = true) {
++    if (cap <= capacity_) return true;
++    auto buffer = psram ? makePsramByteBufferNoThrow(cap) : makeHeapByteBufferNoThrow(cap);
++    if (!buffer) return false;
++    buffer_ = std::move(buffer);
++    capacity_ = cap;
++    invalidate();
++    return true;
++  }
++  size_t capacity() const { return capacity_; }
++  void invalidate() { length_ = position_ = 0; }
++
++  template <typename Reader>
++  bool serveRow(uint8_t* output, size_t bytes, Reader&& read) {
++    if (!bytes || bytes > capacity_) return false;
++    if (length_ - position_ < bytes) {
++      const size_t tail = length_ - position_;
++      if (tail) memmove(buffer_.get(), buffer_.get() + position_, tail);
++      position_ = 0;
++      length_ = tail;
++      const size_t want = capacity_ - tail;
++      const int got = read(buffer_.get() + tail, want);
++      if (got > 0) length_ += static_cast<size_t>(got);
++      if (length_ < bytes) return false;
++    }
++    memcpy(output, buffer_.get() + position_, bytes);
++    position_ += bytes;
++    return true;
++  }
++
++ private:
++  HeapByteBuffer buffer_;
++  size_t capacity_ = 0;
++  size_t length_ = 0;
++  size_t position_ = 0;
++};
+diff --git a/lib/hal/HalDisplay.cpp b/lib/hal/HalDisplay.cpp
+index 512f1d4227b371a224a46e055d69b8655c2b3e67..571e69d1a73ae2c9b0dc89aa0d5d1343dd2c6f0c 100644
+--- a/lib/hal/HalDisplay.cpp
++++ b/lib/hal/HalDisplay.cpp
+@@ -128,12 +128,9 @@ EInkDisplay::RefreshMode convertRefreshMode(HalDisplay::RefreshMode mode) {
+ }
+ 
+ void HalDisplay::displayBuffer(HalDisplay::RefreshMode mode, bool turnOffScreen) {
++  maskBwLightLeakBorder();
+   HalSpiBus::Lock spiLock;
+ 
+-  if (gpio.deviceIsX3() && mode == RefreshMode::HALF_REFRESH) {
+-    einkDisplay.requestResync(1);
+-  }
+-
+   einkDisplay.displayBuffer(convertRefreshMode(mode), turnOffScreen);
+ #if defined(FREEINK_DEVICE_X4PRO) && FREEINK_DEVICE_X4PRO && !defined(SIMULATOR)
+   lastPaintWasPlainUi = !readerRefresh && !turnOffScreen && !einkDisplay.isInverted() && einkDisplay.displayCommitted();
+@@ -176,11 +173,7 @@ bool HalDisplay::restoreVisibleFrame() {
+ }
+ 
+ void HalDisplay::displayBufferAsync(HalDisplay::RefreshMode mode) {
+-  rejectPlainUiBaseline();
+-  if (gpio.deviceIsX3() && mode == RefreshMode::HALF_REFRESH) {
+-    einkDisplay.requestResync(1);
+-  }
+-
++  maskBwLightLeakBorder();
+   einkDisplay.displayBufferAsyncNoShadow(convertRefreshMode(mode));
+ }
+ 
+@@ -205,13 +198,9 @@ bool HalDisplay::displayGrayscaleBase(GrayscaleMode mode, RefreshMode fallback,
+ }
+ 
+ void HalDisplay::refreshDisplay(HalDisplay::RefreshMode mode, bool turnOffScreen) {
+-  rejectPlainUiBaseline();
++  maskBwLightLeakBorder();
+   HalSpiBus::Lock spiLock;
+ 
+-  if (gpio.deviceIsX3() && mode == RefreshMode::HALF_REFRESH) {
+-    einkDisplay.requestResync(1);
+-  }
+-
+   einkDisplay.refreshDisplay(convertRefreshMode(mode), turnOffScreen);
+ }
+ 
+@@ -272,17 +261,7 @@ void HalDisplay::copyGrayscaleBuffers(const uint8_t* lsbBuffer, const uint8_t* m
+ }
+ 
+ void HalDisplay::displayGrayscaleBase(RefreshMode fallback, bool turnOffScreen) {
+-  rejectPlainUiBaseline();
+-  // X3: a HALF or FULL fallback means the caller wants a clean base (e.g. the
+-  // sleep cover, a full-screen swap from arbitrary prior content). Without
+-  // this, the X3 grayscale base takes its gentle differential happy path and
+-  // the prior home/reader frame ghosts through the soft aa_pre_bw_mid
+-  // waveform. Forcing a resync makes displayGrayscaleBase clear first,
+-  // matching displayBuffer(HALF)/displayBuffer(FULL).
+-  if (gpio.deviceIsX3() && fallback != RefreshMode::FAST_REFRESH) {
+-    einkDisplay.requestResync(1);
+-  }
+-
++  maskBwLightLeakBorder();
+   einkDisplay.displayGrayscaleBase(convertRefreshMode(fallback), turnOffScreen);
+ }
+ 
+@@ -298,6 +277,11 @@ void HalDisplay::copyGrayscaleMsbBuffers(const uint8_t* msbBuffer) { einkDisplay
+ 
+ void HalDisplay::cleanupGrayscaleBuffers(const uint8_t* bwBuffer) { einkDisplay.cleanupGrayscaleBuffers(bwBuffer); }
+ 
++bool HalDisplay::displayDirectGrayRegion(uint16_t x, uint16_t y, uint16_t width, uint16_t height, bool turnOffScreen) {
++  HalSpiBus::Lock spiLock;
++  return einkDisplay.displayDirectGrayRegion({x, y, width, height}, turnOffScreen);
++}
++
+ void HalDisplay::displayGrayBuffer(bool turnOffScreen) {
+   rejectPlainUiBaseline();
+   HalSpiBus::Lock spiLock;
+diff --git a/lib/hal/HalDisplay.h b/lib/hal/HalDisplay.h
+index 4a60c99ab346469f235f62cb1ede5763c6207e4b..4919553641ebc92f0e4a6a691ce85510da99acd3 100644
+--- a/lib/hal/HalDisplay.h
++++ b/lib/hal/HalDisplay.h
+@@ -135,6 +135,7 @@ class HalDisplay {
+   void copyGrayscaleMsbBuffers(const uint8_t* msbBuffer);
+   void cleanupGrayscaleBuffers(const uint8_t* bwBuffer);
+ 
++  bool displayDirectGrayRegion(uint16_t x, uint16_t y, uint16_t width, uint16_t height, bool turnOffScreen);
+   void displayGrayBuffer(bool turnOffScreen = false);
+ 
+   // Tiled grayscale: stream one band of a plane (lsbPlane selects LSB/MSB RAM)
+diff --git a/src/activities/ScreenTransitionRefresh.h b/src/activities/ScreenTransitionRefresh.h
+index efee36e11b664431bed0cc87565a7ea17debd10a..9f6f8a3252077b8f27ea89ff8a84eabcfadace90 100644
+--- a/src/activities/ScreenTransitionRefresh.h
++++ b/src/activities/ScreenTransitionRefresh.h
+@@ -1,24 +1,15 @@
+ #pragma once
+ 
+ #include <HalDisplay.h>
+-#include <HalGPIO.h>
+ 
+ #include <cstdint>
+ 
+-// Network workflows replace large parts of the screen as their state changes.
+-// X4-class panels use a single-pass clean refresh for those transitions;
+-// repeated renders within the same state (progress, signal strength, selection)
+-// remain fast.
++// Ordinary navigation must not insert a black/white cleaning pulse. The panel
++// driver still handles its required boot/wake baseline; explicit cleaning and
++// the reader's configured refresh cadence remain separate.
+ class ScreenTransitionRefresh {
+  public:
+-  HalDisplay::RefreshMode modeFor(const uint8_t screenState) {
+-    const bool screenChanged = !hasRendered_ || screenState != lastScreenState_;
+-    lastScreenState_ = screenState;
+-    hasRendered_ = true;
+-    return screenChanged && !gpio.deviceIsX3() ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
++  HalDisplay::RefreshMode modeFor(const uint8_t /*screenState*/) {
++    return HalDisplay::FAST_REFRESH;
+   }
+-
+- private:
+-  uint8_t lastScreenState_ = 0;
+-  bool hasRendered_ = false;
+ };
+diff --git a/src/activities/reader/BookImageTransform.h b/src/activities/reader/BookImageTransform.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8831acb394cae4117f8fd1171dbe8b726138b608
+--- /dev/null
++++ b/src/activities/reader/BookImageTransform.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include <algorithm>
++#include <cmath>
++
++// Image coordinates remain stable while zooming about the fingers' midpoint.
++// Fixed-size geometry only; no allocations on the touch/render path.
++struct BookImageTransform {
++  float scale = 1, fit = 1, x = 0, y = 0;
++  int imageW = 1, imageH = 1, viewW = 1, viewH = 1;
++  void reset(int iw, int ih, int vw, int vh) {
++    imageW = std::max(1, iw); imageH = std::max(1, ih);
++    viewW = std::max(1, vw); viewH = std::max(1, vh);
++    fit = std::min(float(viewW) / imageW, float(viewH) / imageH);
++    scale = fit; x = (viewW - imageW * scale) / 2; y = (viewH - imageH * scale) / 2;
++  }
++  void clamp() {
++    const float w = imageW * scale, h = imageH * scale;
++    x = w <= viewW ? (viewW - w) / 2 : std::clamp(x, viewW - w, 0.0f);
++    y = h <= viewH ? (viewH - h) / 2 : std::clamp(y, viewH - h, 0.0f);
++  }
++  void zoom(float factor, float cx, float cy, float dx = 0, float dy = 0) {
++    const float next = std::clamp(scale * factor, fit, fit * 8);
++    const float ratio = next / scale;
++    x = cx - (cx - x) * ratio + dx; y = cy - (cy - y) * ratio + dy;
++    scale = next; clamp();
++  }
++  void pan(float dx, float dy) { x += dx; y += dy; clamp(); }
++};
+diff --git a/src/activities/reader/BookImageViewerActivity.cpp b/src/activities/reader/BookImageViewerActivity.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1986a7803a3ab5fe1b4ae8198cd42b1e18c44562
+--- /dev/null
++++ b/src/activities/reader/BookImageViewerActivity.cpp
+@@ -0,0 +1,152 @@
++#include "BookImageViewerActivity.h"
++#include <Epub.h>
++#include <HalStorage.h>
++#include <I18n.h>
++#include <Logging.h>
++#include <cmath>
++#include "Epub/blocks/ImageBlock.h"
++#include "Epub/converters/DirectPixelWriter.h"
++#include "Epub/converters/ImageDecoderFactory.h"
++#include "activities/util/ImageViewerGrayscale.h"
++#include "fontIds.h"
++
++BookImageViewerActivity::BookImageViewerActivity(GfxRenderer& renderer, MappedInputManager& input,
++    std::shared_ptr<Epub> book, std::string source, std::string path)
++    : Activity("BookImageViewer", renderer, input), book(std::move(book)), source(std::move(source)),
++      path(std::move(path)) {}
++
++void BookImageViewerActivity::onEnter() {
++  Activity::onEnter();
++  cachePath = book->getCachePath() + "/image-view.pxc";
++  // The reader can recreate its small image cache after return; do not retain
++  // those payloads alongside the viewer's bounded high-resolution pixels.
++  ImageBlock::releaseSessionPixelCache();
++  requestUpdate();
++}
++void BookImageViewerActivity::close() {
++  if (closing.exchange(true)) return;
++  mappedInput.suppressCurrentTouchContact();
++  finish();
++}
++void BookImageViewerActivity::onExit() {
++  pixels.reset();
++  book.reset();
++  if (!cachePath.empty()) Storage.remove(cachePath.c_str());
++  Activity::onExit();
++}
++bool BookImageViewerActivity::loadImage() {
++  // Decode to a temporary packed cache using the existing streaming codecs.
++  // The high-resolution payload is PSRAM-only: never consume internal heap for
++  // a second image. No full-size RGB bitmap or extra framebuffer is allocated.
++  if (!psramHeapAvailable()) { LOG_ERR("BIV", "Viewer needs PSRAM"); return false; }
++  if (!Storage.exists(path.c_str()) && !book->extractItemToFile(source, path)) {
++    LOG_ERR("BIV", "Cannot extract book image"); return false;
++  }
++  auto* decoder = ImageDecoderFactory::getDecoder(path);
++  ImageDimensions dims{};
++  if (!decoder || !decoder->getDimensions(path, dims) || dims.width <= 0 || dims.height <= 0) {
++    LOG_ERR("BIV", "Unsupported or invalid book image"); return false;
++  }
++  constexpr int MAX_SIDE = 1536; // <= 576 KiB packed; large sources are downsampled once.
++  const float downscale = std::min(1.0f, float(MAX_SIDE) / std::max(dims.width, dims.height));
++  width = std::max(1, int(dims.width * downscale)); height = std::max(1, int(dims.height * downscale));
++  stride = (width + 3) / 4;
++  const size_t bytes = size_t(stride) * height;
++  const auto pool = byteHeapSnapshot(MemoryPool::Psram);
++  if (pool.largest < bytes || pool.free < bytes + 256 * 1024) {
++    LOG_ERR("BIV", "No PSRAM headroom for %u image bytes", unsigned(bytes)); return false;
++  }
++  RenderConfig config{};
++  config.x = 0; config.y = 0; config.maxWidth = width; config.maxHeight = height;
++  config.useExactDimensions = true; config.cachePath = cachePath;
++  config.useGrayscale = true;
++  config.cacheOnly = true;
++  config.cancelContext = this;
++  config.cancelled = [](void* context) { return static_cast<BookImageViewerActivity*>(context)->closing.load(); };
++  renderer.setRenderMode(GfxRenderer::BW);
++  Storage.remove(cachePath.c_str());
++  if (!decoder->decodeToFramebuffer(path, renderer, config)) {
++    LOG_ERR("BIV", "Image decode failed"); return false;
++  }
++  FsFile cache;
++  uint16_t w = 0, h = 0;
++  if (!Storage.openFileForRead("BIV", cachePath, cache)) { LOG_ERR("BIV", "No decoded image cache"); return false; }
++  const bool valid = cache.read(&w, 2) == 2 && cache.read(&h, 2) == 2 && w == width && h == height && cache.size() == bytes + 4;
++  if (!valid) { cache.close(); LOG_ERR("BIV", "Invalid image cache dimensions"); return false; }
++  pixels = makePsramByteBufferNoThrow(bytes);
++  if (!pixels) { cache.close(); LOG_ERR("BIV", "Cannot allocate %u PSRAM bytes", unsigned(bytes)); return false; }
++  const bool read = cache.read(pixels.get(), bytes) == int(bytes);
++  cache.close();
++  Storage.remove(cachePath.c_str());
++  if (!read) { pixels.reset(); LOG_ERR("BIV", "Incomplete image cache read"); return false; }
++  book.reset(); // Parent owns the EPUB; the viewer now needs only packed pixels.
++  transform.reset(width, height, renderer.getScreenWidth(), renderer.getScreenHeight());
++  return true;
++}
++void BookImageViewerActivity::loop() {
++  int x = 0, y = 0;
++  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) { close(); return; }
++  // X wins even during a drag; it is not interpreted as panning or a page tap.
++  if (mappedInput.isScreenTouchHeld(x, y) && x >= renderer.getScreenWidth() - 52 && y < 52) { close(); return; }
++  if (waitForRelease) {
++    if (!mappedInput.isScreenTouchHeld(x, y)) waitForRelease = false;
++    return;
++  }
++  int x1, y1, x2, y2;
++  const bool two = mappedInput.getTwoFingerTouch(x1, y1, x2, y2);
++  RenderLock lock(*this, RenderLock::Mode::Try);
++  if (!lock.ownsLock() || !pixels || closing) return;
++  if (two) {
++    const float dx = float(x2) - x1, dy = float(y2) - y1;
++    const float span = std::sqrt(dx * dx + dy * dy);
++    const float cx = (x1 + x2) * 0.5f, cy = (y1 + y2) * 0.5f;
++    if (pinching && lastSpan > 10 && span > 10) {
++      transform.zoom(span / lastSpan, lastCenterX, lastCenterY, cx - lastCenterX, cy - lastCenterY);
++      dirty = true;
++    }
++    pinching = true; dragging = false;
++    lastSpan = span; lastCenterX = cx; lastCenterY = cy;
++  } else if (mappedInput.isScreenTouchHeld(x, y)) {
++    if (pinching) { pinching = false; dragging = false; }
++    if (dragging) { transform.pan(x - lastX, y - lastY); dirty = true; }
++    dragging = true; lastX = x; lastY = y;
++  } else { dragging = pinching = false; }
++  // Coalesce touch frames; no allocations or disk reads while fingers move.
++  if (dirty && millis() - lastDraw >= 100) { dirty = false; lastDraw = millis(); requestUpdate(); }
++}
++void BookImageViewerActivity::drawFrame(bool grayscale, bool chrome) {
++  if (pixels) {
++    DirectPixelWriter writer;
++    writer.init(renderer, grayscale, !SETTINGS.imageGrayscale, renderer.getImageContrast());
++    const int vw = renderer.getScreenWidth(), vh = renderer.getScreenHeight();
++    for (int y = 0; y < vh; ++y) {
++      const int sy = int(std::floor((y - transform.y) / transform.scale));
++      if (sy < 0 || sy >= height) continue;
++      writer.beginRow(y);
++      for (int x = 0; x < vw; ++x) {
++        const int sx = int(std::floor((x - transform.x) / transform.scale));
++        if (sx < 0 || sx >= width) continue;
++        const uint8_t packed = pixels[size_t(sy) * stride + sx / 4];
++        writer.writePixel(x, (packed >> (6 - (sx & 3) * 2)) & 3);
++      }
++    }
++  } else {
++    renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2, failed ? tr(STR_FAILED_LOWER) : tr(STR_LOADING));
++  }
++  // Draw last, with a solid hit area so X remains legible over every image shade.
++  if (!chrome) return;
++  const int left = renderer.getScreenWidth() - 48;
++  renderer.fillRect(left, 0, 48, 48, false);
++  renderer.drawLine(left + 15, 15, left + 33, 33, 2, true);
++  renderer.drawLine(left + 33, 15, left + 15, 33, 2, true);
++}
++void BookImageViewerActivity::render(RenderLock&&) {
++  if (!loadAttempted) {
++    // Show immediate feedback and the close affordance before disk/codec work.
++    renderer.setRenderMode(GfxRenderer::BW); renderer.clearScreen(); drawFrame(false);
++    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
++    loadAttempted = true; failed = !loadImage();
++    if (closing.load()) return;
++  }
++  renderImageViewerGrayscale(renderer, [this](bool gray, bool chrome) { drawFrame(gray, chrome); return true; });
++}
+diff --git a/src/activities/reader/BookImageViewerActivity.h b/src/activities/reader/BookImageViewerActivity.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c23a5a12838b1f6e98d9c42fca311de71cd3f7ec
+--- /dev/null
++++ b/src/activities/reader/BookImageViewerActivity.h
+@@ -0,0 +1,38 @@
++#pragma once
++#include <Memory.h>
++#include <atomic>
++#include <memory>
++#include <string>
++#include "activities/Activity.h"
++#include "BookImageTransform.h"
++class Epub;
++
++class BookImageViewerActivity final : public Activity {
++ public:
++  BookImageViewerActivity(GfxRenderer& renderer, MappedInputManager& input, std::shared_ptr<Epub> book,
++                          std::string source, std::string path);
++  void onEnter() override;
++  void onExit() override;
++  void loop() override;
++  void render(RenderLock&&) override;
++  bool isReaderActivity() const override { return true; }
++  bool allowEdgeSlideGestures() const override { return false; }
++  bool allowFrontlightPanelGesture() const override { return false; }
++  bool allowGlobalHomeSwipeGesture() const override { return false; }
++  bool handleHomeGesture() override { close(); return true; }
++ private:
++  void close();
++  bool loadImage();
++  void drawFrame(bool grayscale, bool chrome = true);
++  std::shared_ptr<Epub> book;
++  std::string source, path, cachePath;
++  HeapByteBuffer pixels; // PSRAM only, <= 576 KiB, allocated once, freed on exit.
++  BookImageTransform transform;
++  int width = 0, height = 0, stride = 0;
++  std::atomic<bool> closing{false};
++  bool loadAttempted = false, failed = false, waitForRelease = true;
++  bool dragging = false, pinching = false, dirty = true;
++  float lastSpan = 0, lastCenterX = 0, lastCenterY = 0;
++  int lastX = 0, lastY = 0;
++  unsigned long lastDraw = 0;
++};
+diff --git a/src/activities/reader/EpubGrayscale.cpp b/src/activities/reader/EpubGrayscale.cpp
+index 42a6eb2ece8da6a29eb70992371aa98e78aa1242..0ac315b8f5030e6f309c4cdfecc203b41a052732 100644
+--- a/src/activities/reader/EpubGrayscale.cpp
++++ b/src/activities/reader/EpubGrayscale.cpp
+@@ -101,6 +101,28 @@ bool runAbsoluteImageGrayscalePass(GfxRenderer& renderer, const Page& page, cons
+   return true;
+ }
+ 
++bool runCombinedImagePass(GfxRenderer& renderer, const Page& page, const int fontId, const int marginLeft,
++                          const int marginTop, uint8_t* plane) {
++  if (!plane || !renderer.beginCombinedGrayscale()) return false;
++
++  for (const auto mode : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
++    std::memcpy(plane, renderer.getFrameBuffer(), renderer.getBufferSize());
++    renderer.setRenderMode(mode);
++    renderer.beginStripTarget(plane, 0, renderer.getDisplayHeight());
++    page.renderImages(renderer, fontId, marginLeft, marginTop);
++    renderer.endStripTarget();
++    if (mode == GfxRenderer::GRAYSCALE_LSB)
++      renderer.copyGrayscaleLsbBuffers(plane);
++    else
++      renderer.copyGrayscaleMsbBuffers(plane);
++  }
++  renderer.displayGrayBuffer();
++  renderer.setRenderMode(GfxRenderer::BW);
++  renderer.cleanupGrayscaleWithFrameBuffer();
++  return true;
++}
++
++
+ bool runTiledGrayscalePass(GfxRenderer& renderer, const Page& page, const int fontId, const int marginLeft,
+                            const int marginTop, const bool foregroundBlack, const bool needsTextGrayscale,
+                            const bool needsImageGrayscale, uint8_t* scratch, const size_t scratchSize,
+diff --git a/src/activities/reader/EpubGrayscale.h b/src/activities/reader/EpubGrayscale.h
+index f3808a7f700d7a1caa4b09816c731a6717c5c5e6..8c7d44b61abe9f59e200d72fc0a4009685c84c9d 100644
+--- a/src/activities/reader/EpubGrayscale.h
++++ b/src/activities/reader/EpubGrayscale.h
+@@ -9,6 +9,12 @@ class GfxRenderer;
+ class Page;
+ 
+ namespace EpubGrayscale {
++
++// Copies the finished BW composition into each complete plane as a text and UI
++// baseline. Only the image pixels get four-tone encoding, in one panel refresh.
++bool runCombinedImagePass(GfxRenderer& renderer, const Page& page, int fontId, int marginLeft, int marginTop,
++                          uint8_t* plane);
++
+ constexpr int GRAYSCALE_STRIP_ROWS = 80;
+ 
+ // Reader-owned, reusable scratch. Prefer one complete mask in PSRAM, but keep
+diff --git a/src/activities/reader/EpubReaderFootnoteSelectActivity.cpp b/src/activities/reader/EpubReaderFootnoteSelectActivity.cpp
+index c6aedd6b6b85caea313f32df8847070544cd1fcd..6093e0f7c183a65243265e5dbf1ac2b99b8ee96a 100644
+--- a/src/activities/reader/EpubReaderFootnoteSelectActivity.cpp
++++ b/src/activities/reader/EpubReaderFootnoteSelectActivity.cpp
+@@ -185,6 +185,7 @@ void EpubReaderFootnoteSelectActivity::render(RenderLock&&) {
+   }
+ 
+   renderer.clearScreen(ReaderUtils::readerBackgroundColor());
++  renderer.setInvertImages(SETTINGS.invertImagesDark != 0);
+   page->renderText(renderer, fontId, marginLeft, marginTop, ReaderUtils::readerForegroundBlack());
+   ReaderRuling::drawSelectionPage(renderer, *page, fontId, marginLeft, marginTop);
+   page->renderImages(renderer, fontId, marginLeft, marginTop, ReaderUtils::readerForegroundBlack());
+diff --git a/test/CMakeLists.txt b/test/CMakeLists.txt
+index 3128970eaf0200cae55d4f2d2da27025f28965c3..763cc3d26ff1fad9b10f114c3e2e78d4e57fdb10 100644
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -61,6 +61,7 @@ add_subdirectory(release_json_parser)
+ add_subdirectory(differential_rounding)
+ add_subdirectory(collapsible_toc)
+ add_subdirectory(hyphenation_eval)
++add_subdirectory(book_image_viewer)
+ add_subdirectory(utf8_compose)
+ add_subdirectory(unique_codepoint_set)
+ add_subdirectory(minibidi_arabic)
+@@ -298,3 +299,5 @@ add_subdirectory(readest_position_sync)
+ add_subdirectory(readest_source_position)
+ 
+ add_subdirectory(clipping_list_visibility)
++
++add_subdirectory(image_refresh_regions)
+diff --git a/test/bitmap_resample/BitmapResampleTest.cpp b/test/bitmap_resample/BitmapResampleTest.cpp
+index 4c6f09ebdc0362bd98edd0a4f31df749ba878f17..fa0264422c6527ad16ebcdf0d8979075528ac0cd 100644
+--- a/test/bitmap_resample/BitmapResampleTest.cpp
++++ b/test/bitmap_resample/BitmapResampleTest.cpp
+@@ -412,3 +412,30 @@ TEST(BitmapResample, MonochromeExpansionPreservesPalettePixelsAndPadding) {
+     }
+   }
+ }
++
++TEST(BitmapRowWindow, PreservesUnalignedRowsAndInvalidatesAfterSeek) {
++  RowWindow window;
++  ASSERT_TRUE(window.allocate(17, false));
++  std::vector<uint8_t> bytes(70);
++  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = i;
++  size_t pos = 0;
++  int reads = 0;
++  auto read = [&](uint8_t* dst, size_t want) {
++    ++reads;
++    const size_t got = std::min(want, bytes.size() - pos);
++    memcpy(dst, bytes.data() + pos, got);
++    pos += got;
++    return static_cast<int>(got);
++  };
++  uint8_t row[7];
++  for (size_t i = 0; i < 10; ++i) {
++    ASSERT_TRUE(window.serveRow(row, sizeof(row), read));
++    EXPECT_TRUE(std::equal(row, row + sizeof(row), bytes.data() + i * sizeof(row)));
++  }
++  EXPECT_LT(reads, 10);
++  EXPECT_FALSE(window.serveRow(row, sizeof(row), read));
++  window.invalidate();
++  pos = 7;
++  ASSERT_TRUE(window.serveRow(row, sizeof(row), read));
++  EXPECT_TRUE(std::equal(row, row + sizeof(row), bytes.data() + 7));
++}
+diff --git a/test/book_image_viewer/BookImageCacheTest.cpp b/test/book_image_viewer/BookImageCacheTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a06e27004032b31c8861c216a8e00be9c34d5728
+--- /dev/null
++++ b/test/book_image_viewer/BookImageCacheTest.cpp
+@@ -0,0 +1,50 @@
++#include <GfxRenderer.h>
++#include <HalStorage.h>
++#include <JPEGDEC.h>
++#include <JpegToFramebufferConverter.h>
++#include "Epub/converters/DirectPixelWriter.h"
++#include <cassert>
++#include <algorithm>
++int main() {
++  fakeheap::reset(); Storage.reset(); jpegdec_test::reset();
++  Storage.put("image.jpg",{0xff,0xd8,0xff,0xd9});
++  jpegdec_test::width=912; jpegdec_test::height=608;
++  GfxRenderer renderer;
++  RenderConfig config{}; config.maxWidth=912;config.maxHeight=608;config.useExactDimensions=true;
++  config.cacheOnly=true;config.cachePath="viewer.pxc";config.useDithering=false;
++  JpegToFramebufferConverter decoder;
++  assert(decoder.decodeToFramebuffer("image.jpg",renderer,config));
++  const auto& bytes=Storage.bytes("viewer.pxc");
++  assert(bytes.size()==4+228*608);
++  // Every pixel, including right/bottom pixels outside the screen, is shade 1.
++  assert(std::all_of(bytes.begin()+4,bytes.end(),[](uint8_t v){return v==0x55;}));
++  const auto* fb=renderer.getWriteTarget();
++  assert(std::all_of(fb,fb+800*480/8,[](uint8_t v){return v==0xff;}));
++  config.cachePath="cancelled.pxc";
++  config.cancelled=[](void*){return true;};
++  assert(!decoder.decodeToFramebuffer("image.jpg",renderer,config));
++  assert(!Storage.exists("cancelled.pxc"));
++  assert(Storage.openHandles("image.jpg")==0);
++  assert(fakeheap::live.empty());
++  // Cached white pixels respect the optional transparent-background setting.
++  DirectPixelWriter pixels;
++  renderer.getWriteTarget()[0]=0;
++  renderer.transparent=true;
++  pixels.init(renderer);pixels.beginRow(0);pixels.writePixel(0,3);
++  assert(renderer.getWriteTarget()[0]==0);
++  renderer.transparent=false;
++  pixels.init(renderer);pixels.beginRow(0);pixels.writePixel(0,3);
++  assert(renderer.getWriteTarget()[0]==0x80);
++  std::fill(renderer.getWriteTarget(),renderer.getWriteTarget()+800*480/8,0xff);
++  // Interrupt a decode already in progress, not just before it begins.
++  int polls=0;
++  config.cancelContext=&polls;
++  config.cancelled=[](void* context){return ++*static_cast<int*>(context)>4;};
++  config.cachePath="interrupted.pxc";
++  assert(!decoder.decodeToFramebuffer("image.jpg",renderer,config));
++  assert(polls>4);
++  assert(!Storage.exists("interrupted.pxc"));
++  assert(std::all_of(fb,fb+800*480/8,[](uint8_t v){return v==0xff;}));
++  assert(Storage.openHandles("image.jpg")==0);
++  assert(fakeheap::live.empty());
++}
+diff --git a/test/book_image_viewer/BookImageTransformTest.cpp b/test/book_image_viewer/BookImageTransformTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..699b38173048a14f219d8fd1b7126594e947eb14
+--- /dev/null
++++ b/test/book_image_viewer/BookImageTransformTest.cpp
+@@ -0,0 +1,23 @@
++#include "activities/reader/BookImageTransform.h"
++#include <cassert>
++#include <cmath>
++static bool near(float a, float b) { return std::abs(a-b) < 0.01f; }
++int main() {
++  BookImageTransform t;
++  t.reset(1200, 800, 480, 800);
++  assert(near(t.fit, .4f) && near(t.x, 0) && near(t.y, 240));
++  t.zoom(4, 240, 400);
++  assert(near(t.scale, 1.6f) && near((240-t.x)/t.scale,600) && near((400-t.y)/t.scale,400));
++  t.pan(100000,100000); assert(near(t.x,0) && near(t.y,0));
++  t.pan(-100000,-100000); assert(near(t.x,480-1920) && near(t.y,800-1280));
++  t.zoom(.0001f, 20, 20); assert(near(t.scale,t.fit) && near(t.x,0) && near(t.y,240));
++  t.zoom(100000,240,400); assert(near(t.scale,t.fit*8));
++  // Pinch translation moves both axes while preserving the focal point.
++  t.reset(1000,1000,480,800); t.zoom(4,240,400);
++  const float beforeX=t.x, beforeY=t.y;
++  t.zoom(1,240,400,15,-20); assert(near(t.x,beforeX+15) && near(t.y,beforeY-20));
++  // Landscape and very thin images remain centred on the axis that fits.
++  t.reset(100,2000,800,480); t.zoom(2,400,240); t.pan(-1000,30);
++  assert(near(t.x,(800-100*t.scale)/2));
++  t.reset(0,0,0,0); assert(t.scale>0 && std::isfinite(t.scale));
++}
+diff --git a/test/book_image_viewer/CMakeLists.txt b/test/book_image_viewer/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..625802e62103bfc34b31fc3dac14bac6798a3fa5
+--- /dev/null
++++ b/test/book_image_viewer/CMakeLists.txt
+@@ -0,0 +1,14 @@
++add_executable(book_image_transform_test BookImageTransformTest.cpp)
++target_include_directories(book_image_transform_test PRIVATE ${REPO_ROOT}/src)
++target_compile_options(book_image_transform_test PRIVATE -UNDEBUG)
++add_test(NAME book_image_transform COMMAND book_image_transform_test)
++add_executable(book_image_cache_test BookImageCacheTest.cpp
++ ${REPO_ROOT}/lib/Epub/Epub/converters/JpegToFramebufferConverter.cpp
++ ${REPO_ROOT}/lib/Epub/Epub/converters/ImageToFramebufferDecoder.cpp)
++target_include_directories(book_image_cache_test PRIVATE stubs
++ ${REPO_ROOT}/test/memory_policy/jpeg_decoder_stubs ${REPO_ROOT}/test/memory_policy/stubs
++ ${REPO_ROOT}/lib/Epub/Epub/converters ${REPO_ROOT}/lib/Epub
++ ${REPO_ROOT}/lib/Memory ${REPO_ROOT}/lib/MemoryBudget ${REPO_ROOT}/lib/GfxRenderer)
++target_compile_definitions(book_image_cache_test PRIVATE ARDUINO_ARCH_ESP32=1 CROSSINK_MEMORY_TEST=1)
++target_compile_options(book_image_cache_test PRIVATE -UNDEBUG)
++add_test(NAME book_image_cache COMMAND book_image_cache_test)
+diff --git a/test/book_image_viewer/stubs/GfxRenderer.h b/test/book_image_viewer/stubs/GfxRenderer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9ddad904bd6c467c692ddcbf5b21dea930a11db
+--- /dev/null
++++ b/test/book_image_viewer/stubs/GfxRenderer.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++class GfxRenderer {
++ public:
++  enum RenderMode { BW, GRAYSCALE_MSB, GRAYSCALE_LSB };
++  enum Orientation { Portrait, LandscapeClockwise, PortraitInverted, LandscapeCounterClockwise };
++
++  int getScreenWidth() const { return width; }
++  int getScreenHeight() const { return height; }
++  int getDisplayWidth() const { return width; }
++  int getDisplayHeight() const { return height; }
++  uint16_t getDisplayWidthBytes() const { return static_cast<uint16_t>((width + 7) / 8); }
++  uint8_t* getWriteTarget() { return framebuffer.data(); }
++  int getWriteOriginY() const { return 0; }
++  int getWriteRows() const { return height; }
++  RenderMode getRenderMode() const { return BW; }
++  bool monochromeImages() const { return false; }
++  bool transparent = false;
++  bool transparentImageBackground() const { return transparent; }
++  bool isDisplayInverted() const { return false; }
++  bool grayPlanesAreAbsolute() const { return false; }
++  void screenToPanel(int x, int y, int& panelX, int& panelY) const { panelX = x; panelY = y; }
++  Orientation getOrientation() const { return LandscapeCounterClockwise; }
++
++ private:
++  static constexpr int width = 800;
++  static constexpr int height = 480;
++  std::vector<uint8_t> framebuffer = std::vector<uint8_t>((width + 7) / 8 * height, 0xff);
++};
+diff --git a/test/book_image_viewer/stubs/JPEGDEC.h b/test/book_image_viewer/stubs/JPEGDEC.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0d0364253db59ba64e696f6011c7aa5fe18f24e
+--- /dev/null
++++ b/test/book_image_viewer/stubs/JPEGDEC.h
+@@ -0,0 +1,95 @@
++#pragma once
++
++#include <cstdint>
++#include <algorithm>
++#include <cstring>
++
++struct JPEGFILE {
++  int32_t iPos = 0;
++  int32_t iSize = 0;
++  void* fHandle = nullptr;
++};
++
++struct JPEGDRAW {
++  int x = 0;
++  int y = 0;
++  int iWidth = 0;
++  int iHeight = 0;
++  int iWidthUsed = 0;
++  int iBpp = 0;
++  uint16_t* pPixels = nullptr;
++  void* pUser = nullptr;
++};
++
++using JPEG_READ_CALLBACK = int32_t(JPEGFILE*, uint8_t*, int32_t);
++using JPEG_SEEK_CALLBACK = int32_t(JPEGFILE*, int32_t);
++using JPEG_DRAW_CALLBACK = int(JPEGDRAW*);
++using JPEG_OPEN_CALLBACK = void*(const char*, int32_t*);
++using JPEG_CLOSE_CALLBACK = void(void*);
++
++inline constexpr int JPEG_MODE_PROGRESSIVE = 1;
++inline constexpr int EIGHT_BIT_GRAYSCALE = 3;
++inline constexpr int JPEG_SCALE_HALF = 2;
++inline constexpr int JPEG_SCALE_QUARTER = 4;
++inline constexpr int JPEG_SCALE_EIGHTH = 8;
++
++namespace jpegdec_test {
++inline int openResult = 1;
++inline int decodeResult = 1;
++inline int closeCalls = 0;
++inline int width = 320;
++inline int height = 240;
++
++inline void reset() {
++  openResult = 1;
++  decodeResult = 1;
++  closeCalls = 0;
++  width = 320;
++  height = 240;
++}
++}  // namespace jpegdec_test
++
++class JPEGDEC {
++ public:
++  int open(const char* filename, JPEG_OPEN_CALLBACK* openCallback, JPEG_CLOSE_CALLBACK* closeCallback,
++           JPEG_READ_CALLBACK*, JPEG_SEEK_CALLBACK*, JPEG_DRAW_CALLBACK* callback) {
++    callback_ = callback;
++    closeCallback_ = closeCallback;
++    handle_ = (*openCallback)(filename, &file_.iSize);
++    file_.fHandle = handle_;
++    if (!handle_) return 0;
++    return jpegdec_test::openResult;
++  }
++
++  int openRAM(uint8_t*, int, JPEG_DRAW_CALLBACK*) { return jpegdec_test::openResult; }
++
++  void close() {
++    ++jpegdec_test::closeCalls;
++    if (closeCallback_) (*closeCallback_)(handle_);
++  }
++
++  int getLastError() const { return 77; }
++  int getWidth() const { return jpegdec_test::width; }
++  int getHeight() const { return jpegdec_test::height; }
++  int getJPEGType() const { return 0; }
++  void setPixelType(int) {}
++  void setUserPointer(void* user) { user_ = user; }
++  int decode(int, int, int) {
++    if (!jpegdec_test::decodeResult) return 0;
++    uint16_t data[128]; std::memset(data, 0x55, sizeof(data));
++    for (int y=0; y<jpegdec_test::height; y+=16) for(int x=0;x<jpegdec_test::width;x+=16) {
++      JPEGDRAW draw; draw.x=x;draw.y=y;draw.iWidth=16;draw.iWidthUsed=std::min(16,jpegdec_test::width-x);
++      draw.iHeight=std::min(16,jpegdec_test::height-y);draw.pPixels=data;draw.pUser=user_;
++      if (!callback_(&draw)) return 0;
++    }
++    return 1;
++  }
++
++ private:
++  JPEG_DRAW_CALLBACK* callback_ = nullptr;
++  void* user_ = nullptr;
++  JPEGFILE file_{};
++  void* handle_ = nullptr;
++  JPEG_CLOSE_CALLBACK* closeCallback_ = nullptr;
++  uint8_t padding_[128]{};
++};
+diff --git a/test/epub_grayscale/EpubGrayscaleTest.cpp b/test/epub_grayscale/EpubGrayscaleTest.cpp
+index 6e47e4e50ef2e1fee84ffb296614a4637f2506fe..e9d578c48e9db8ee77c297cf9b7fbd5032717cf5 100644
+--- a/test/epub_grayscale/EpubGrayscaleTest.cpp
++++ b/test/epub_grayscale/EpubGrayscaleTest.cpp
+@@ -293,6 +293,45 @@ TEST_F(EpubGrayscaleTest, RetentionFailureFallsBackWithoutOverrunningOldBuffer)
+   EXPECT_EQ(retainedPxcCapacity, 39u);
+ }
+ 
++TEST_F(EpubGrayscaleTest, CombinedImagePagePublishesOnlyFinalGrayscaleAndKeepsText) {
++  GfxRenderer r(32, 24);
++  r.orientation = GfxRenderer::LandscapeCounterClockwise;
++  Page page;
++  ImageBlock block("combined.jpg", "", 4, 4);
++  Storage.put("combined_gray_v4.pxc", cache(4, 4));
++  page.images.push_back({&block, 8, 2});
++  r.clearScreen(0xff);
++  r.bw[0] = 0x00;  // Book text or controls outside the illustration.
++  const auto original = r.bw;
++  std::vector<uint8_t> plane(r.getBufferSize());
++
++  EXPECT_FALSE(EpubGrayscale::runCombinedImagePass(r, page, 0, 0, 0, plane.data()));
++  EXPECT_TRUE(r.events.empty());
++  r.combinedSupported = true;
++  ASSERT_TRUE(EpubGrayscale::runCombinedImagePass(r, page, 0, 0, 0, plane.data()));
++  EXPECT_EQ(r.events, (std::vector<std::string>{"combined", "lsb", "msb", "gray", "cleanup"}));
++  EXPECT_EQ(r.bw, original);
++  EXPECT_EQ(r.lsb[0], 0x00);
++  EXPECT_EQ(r.msb[0], 0x00);
++  const int picture = 2 * r.stride + 1;
++  EXPECT_EQ(r.lsb[picture] & 0xf0, 0x50);  // levels 0/1/2/3 -> 0/1/0/1
++  EXPECT_EQ(r.msb[picture] & 0xf0, 0x30);  // levels 0/1/2/3 -> 0/0/1/1
++  EXPECT_EQ(r.getRenderMode(), GfxRenderer::BW);
++}
++
++TEST_F(EpubGrayscaleTest, PendingImageUsesBackgroundWithoutBorder) {
++  for (bool foreground : {false, true}) {
++    for (int size : {1, 2, 21}) {
++      GfxRenderer renderer;
++      ImageBlock block("pending.jpg", "", size, size);
++      block.renderPlaceholder(renderer, 7, 11, foreground);
++      ASSERT_EQ(renderer.placeholderRects.size(), 1u);
++      const std::array<int,5> expected{7,11,size,size,foreground?0:1};
++      EXPECT_EQ(renderer.placeholderRects[0], expected);
++    }
++  }
++}
++
+ TEST_F(EpubGrayscaleTest, ImageBlockPreservesScanAndFailureFallback) {
+   GfxRenderer r;
+   ImageBlock block("image.jpg", "", 21, 23);
+@@ -609,3 +648,26 @@ TEST_F(EpubGrayscaleTest, TiledReplayFailureStopsBeforeDisplayingGrayAndSignalsM
+   }
+ }
+ }  // namespace
++
++TEST_F(EpubGrayscaleTest, ProtectionOverlayRunsBeforeUploadingEveryPlaneOrStrip) {
++  for (int path = 0; path < 3; ++path) {
++    fakeheap::reset(path == 2);
++    GfxRenderer r(32,160); Page page;
++    std::vector<uint8_t> scratch(r.stride * (path == 1 ? r.height : 80));
++    const auto baseline = r.bw;
++    struct Context {GfxRenderer* renderer; int calls=0;};
++    Context context{&r};
++    const auto protect = [](void* value) {
++      auto& c=*static_cast<Context*>(value); auto& target=*c.renderer;
++      EXPECT_TRUE(target.active);
++      EXPECT_NE(target.mode,GfxRenderer::BW);
++      target.target[0]=0x5a; ++c.calls;
++    };
++    ASSERT_TRUE(EpubGrayscale::runTiledGrayscalePass(r,page,1,0,0,true,true,false,
++      scratch.data(),scratch.size(),path==2,nullptr,protect,&context));
++    EXPECT_EQ(context.calls,path==0 ? 4 : 2);
++    EXPECT_EQ(r.lsb[0],0x5a); EXPECT_EQ(r.msb[0],0x5a);
++    if(path==0) { EXPECT_EQ(r.lsb[80*r.stride],0x5a); EXPECT_EQ(r.msb[80*r.stride],0x5a); }
++    EXPECT_EQ(r.bw,baseline);
++  }
++}
+diff --git a/test/epub_grayscale/stubs/GfxRenderer.h b/test/epub_grayscale/stubs/GfxRenderer.h
+index b10bb3d5a63c5a914e24d5a4f37b1bf6f6803481..1bd8fdb87c6b90f3e931b5b36e0f0ef77ee723c0 100644
+--- a/test/epub_grayscale/stubs/GfxRenderer.h
++++ b/test/epub_grayscale/stubs/GfxRenderer.h
+@@ -2,6 +2,7 @@
+ #include <FontCacheManager.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <cassert>
+ #include <cstdint>
+ #include <cstring>
+@@ -41,7 +42,9 @@ class GfxRenderer {
+   void displayBuffer(int) { events.push_back("display"); }
+   std::vector<uint8_t> savedBw;
+   bool supported = true, inverted = false, active = false;
++  bool combinedSupported = false, absolute = false;
+   int origin = 0, rows = 0, placeholders = 0;
++  std::vector<std::array<int,5>> placeholderRects;
+   uint8_t* target = nullptr;
+   uint8_t* pairedTarget = nullptr;
+   std::vector<uint8_t> bw, lsb, msb;
+@@ -65,6 +68,16 @@ class GfxRenderer {
+   }
+   bool grayPlanesAreAbsolute() const { return absolute; }
+   uint8_t* getFrameBuffer() { return bw.data(); }
++  bool beginCombinedGrayscale() {
++    if (!combinedSupported || inverted) return false;
++    absolute = true;
++    events.push_back("combined");
++    return true;
++  }
++  uint8_t* getFrameBuffer() { return bw.data(); }
++  size_t getBufferSize() const { return bw.size(); }
++  void copyGrayscaleLsbBuffers(uint8_t* plane) { writeGrayscalePlaneStrip(true, plane, 0, height); }
++  void copyGrayscaleMsbBuffers(uint8_t* plane) { writeGrayscalePlaneStrip(false, plane, 0, height); }
+   bool supportsStripGrayscale() const { return supported && !inverted; }
+   bool isStripTargetActive() const { return active; }
+   int getWriteOriginY() const { return active ? origin : 0; }
+@@ -129,9 +142,10 @@ class GfxRenderer {
+   void copyGrayscaleLsbBuffers() { lsb = bw; }
+   void copyGrayscaleMsbBuffers() { msb = bw; }
+   FontCacheManager* getFontCacheManager() { return &fonts; }
++  bool invertImages() const { return false; }
+   void preserveImagePolarity(int, int, int, int) {}
+   bool isDisplayInverted() const { return inverted; }
+-  void fillRect(int, int, int, int, bool) { ++placeholders; }
++  void fillRect(int x, int y, int w, int h, bool black) { ++placeholders; placeholderRects.push_back({x,y,w,h,black?1:0}); }
+   bool glyphIntersectsStrip(int x0, int y0, int x1, int y1) const {
+     if (!active) return true;
+     int lo, hi;
+diff --git a/test/image_refresh_regions/CMakeLists.txt b/test/image_refresh_regions/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..a41cca990f8ef1fb25ec0d4fba9f6c0ac2acb98f
+--- /dev/null
++++ b/test/image_refresh_regions/CMakeLists.txt
+@@ -0,0 +1,12 @@
++find_package(Python3 COMPONENTS Interpreter REQUIRED)
++set(IMAGE_RECTS ${CMAKE_CURRENT_BINARY_DIR}/ImageRects.inc)
++set(IMAGE_REFRESH ${CMAKE_CURRENT_BINARY_DIR}/ImageRefresh.inc)
++add_custom_command(OUTPUT ${IMAGE_RECTS} ${IMAGE_REFRESH}
++  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractImageRefresh.py
++    ${REPO_ROOT}/lib/Epub/Epub/Page.h ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp ${IMAGE_RECTS} ${IMAGE_REFRESH}
++  DEPENDS ${REPO_ROOT}/lib/Epub/Epub/Page.h ${REPO_ROOT}/src/activities/reader/EpubReaderActivity.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/ExtractImageRefresh.py VERBATIM)
++add_executable(image_refresh_regions_test ImageRefreshRegionsTest.cpp ${IMAGE_RECTS} ${IMAGE_REFRESH})
++target_include_directories(image_refresh_regions_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
++target_compile_options(image_refresh_regions_test PRIVATE -UNDEBUG)
++add_test(NAME image_refresh_regions COMMAND image_refresh_regions_test)
+diff --git a/test/image_refresh_regions/ExtractImageRefresh.py b/test/image_refresh_regions/ExtractImageRefresh.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..313b30af0263cc75c38cd540779f6a03579271b2
+--- /dev/null
++++ b/test/image_refresh_regions/ExtractImageRefresh.py
+@@ -0,0 +1,14 @@
++from pathlib import Path
++import sys
++header=Path(sys.argv[1]).read_text()
++a=header.index("  template <typename Callback>\n  bool forEachImageRect(")
++b=header.index("  // Total area of all images",a)
++Path(sys.argv[3]).write_text(header[a:b])
++source=Path(sys.argv[2]).read_text()
++a=source.index('  if (regionalImageMsb) {\n    // Advance the page with text only.')
++b=source.index('  const bool needsAnyGrayscale',a)
++Path(sys.argv[4]).write_text('bool Reader::renderImage() {\n'+source[a:b]+'  return false;\n}\n')
++a=source.index('    if (regionalImageMsb) {',source.index('  const auto composePageBuffer'))
++b=source.index('    finalizeBufferComposition();',a)
++with Path(sys.argv[4]).open('a') as out:
++    out.write('\nvoid Reader::composePage() {\n'+source[a:b]+'}\n')
+diff --git a/test/image_refresh_regions/ImageRefreshRegionsTest.cpp b/test/image_refresh_regions/ImageRefreshRegionsTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e6abe39b615665fa9087524365166b5a59f3f3a
+--- /dev/null
++++ b/test/image_refresh_regions/ImageRefreshRegionsTest.cpp
+@@ -0,0 +1,174 @@
++#include <algorithm>
++#include <array>
++#include <cstring>
++#include <cassert>
++#include <cstdint>
++#include <iostream>
++#include <memory>
++#include <vector>
++#define LOG_ERR(...) do {} while(0)
++constexpr int TAG_PageLine=1,TAG_PageImage=2;
++struct Block {int16_t width,height;int16_t getWidth()const{return width;}int16_t getHeight()const{return height;}};
++struct Element {int16_t xPos=0,yPos=0;virtual ~Element()=default;virtual int getTag()const{return TAG_PageLine;}};
++struct PageImage:Element {
++ Block block;
++ PageImage(int x,int y,int w,int h):block{int16_t(w),int16_t(h)}{xPos=x;yPos=y;}
++ int getTag()const override{return TAG_PageImage;}
++ const Block& getImageBlock()const{return block;}
++};
++struct Renderer;
++struct Page {
++ void renderImages(Renderer&,int,int,int,bool) const;
++ void renderText(Renderer&,int,int,int,bool) const;
++ void render(Renderer&,int,int,int,bool) const;
++ void renderWithImagePlaceholders(Renderer& renderer,int font,int left,int top,bool foreground,bool) const {
++  renderText(renderer,font,left,top,foreground);
++ }
++ unsigned decodes = 0;
++ void prepareImageCaches() { ++decodes; }
++ std::vector<std::unique_ptr<Element>>elements;
++ #include "ImageRects.inc"
++ int imageArea()const{int area=0;forEachImageRect([&](int,int,int w,int h){area+=w*h;});return area;}
++};
++namespace HalDisplay {enum {FAST_REFRESH=1,HALF_REFRESH=2};}
++struct Renderer {
++ enum RenderMode {BW,GRAYSCALE_LSB,GRAYSCALE_MSB};
++ struct FrameBufferLoan {
++  Renderer& renderer;
++  explicit FrameBufferLoan(Renderer& renderer) : renderer(renderer) {
++   std::fill(renderer.pixels.begin(), renderer.pixels.end(), 9);
++  }
++  void end() {}
++ };
++ RenderMode mode=BW;
++ uint8_t* target=nullptr;
++ std::vector<uint8_t> lsb,msb;
++ std::vector<std::array<int,4>> regions;
++ unsigned baseCalls=0,cleanups=0;
++ bool grayFails=false;
++ int failY = -1;
++ unsigned failedWindows = 0;
++ bool displayDirectGrayscaleBase(){++baseCalls;return true;}
++ uint8_t* getFrameBuffer(){return pixels.data();}
++ size_t getBufferSize()const{return pixels.size();}
++ int getDisplayHeight()const{return 160;}
++ void setRenderMode(RenderMode next){mode=next;}
++ void beginStripTarget(uint8_t* data,int,int){target=data;}
++ void endStripTarget(){target=nullptr;}
++ void copyGrayscaleLsbBuffers(uint8_t* data){lsb.assign(data,data+pixels.size());}
++ void copyGrayscaleMsbBuffers(uint8_t* data){msb.assign(data,data+pixels.size());}
++ bool displayDirectGrayRegion(int x,int y,int w,int h){
++  if (grayFails || y == failY) { ++failedWindows; return false; }
++  regions.push_back({x,y,w,h});
++  // The panel changes only the requested image. Page text stays untouched.
++  auto next=frames.back();
++  for(int j=y;j<y+h;++j)for(int i=x;i<x+w;++i)next[j*100+i]=2+lsb[j*100+i]+msb[j*100+i];
++  frames.push_back(std::move(next));return true;
++ }
++ void cleanupGrayscaleWithFrameBuffer(){++cleanups;}
++ void displayBuffer(int mode){displayGrayscaleBase(mode);}
++
++ std::vector<uint8_t> pixels = std::vector<uint8_t>(100 * 160);
++ std::vector<std::vector<uint8_t>> frames;
++ std::vector<int> modes;
++ void displayGrayscaleBase(int mode) {
++  frames.push_back(pixels);
++  modes.push_back(mode);
++ }
++};
++using GfxRenderer=Renderer;
++void Page::renderText(Renderer& renderer,int,int,int,bool) const {
++ forEachImageRect([&](int x,int y,int w,int h){
++  for(int j=y;j<y+h;++j)for(int i=x;i<x+w;++i)renderer.pixels[j*100+i]=0;
++ });
++}
++void Page::render(Renderer& renderer,int font,int left,int top,bool foreground) const {
++ renderText(renderer,font,left,top,foreground);
++ renderImages(renderer,font,left,top,foreground);
++}
++void Page::renderImages(Renderer& renderer,int,int,int,bool) const {
++ forEachImageRect([&](int x,int y,int w,int h){
++  for(int j=y;j<y+h;++j)for(int i=x;i<x+w;++i)
++   if (renderer.mode == Renderer::BW) renderer.pixels[j*100+i] = 1;
++   else renderer.target[j*100+i]=(renderer.mode==Renderer::GRAYSCALE_LSB ? (i+j)%2 : i%2);
++ });
++}
++struct Reader {
++ Page* page=nullptr;
++ std::unique_ptr<uint8_t[]> regionalImageLsb,regionalImageMsb;
++ int fontId=0,orientedMarginLeft=0,orientedMarginTop=0;
++ bool renderImage();
++ void composePage();
++ bool foregroundBlack = true, pageHasImagesNeedingDecode = false;
++ Renderer renderer;
++ bool pageHasImages = true, deferImageLoading = false, cleanImageBasePending = false;
++ int pagesUntilFullRefresh = 3;
++ int manualScreenRefreshMode() { return HalDisplay::HALF_REFRESH; }
++};
++#include "ImageRefresh.inc"
++int main() {
++ for (bool cleanup : {false, true}) {
++  Reader reader;
++  reader.cleanImageBasePending = cleanup;
++  for (size_t i = 0; i < reader.renderer.pixels.size(); ++i) reader.renderer.pixels[i] = (i % 3 != 0);
++  const auto composed = reader.renderer.pixels;
++  assert(reader.renderImage());
++  assert(reader.renderer.frames.size() == 1);
++  assert(reader.renderer.frames.front() == composed);
++  assert(reader.renderer.modes.front() == HalDisplay::FAST_REFRESH);
++  assert(reader.pagesUntilFullRefresh == 3 && !reader.cleanImageBasePending);
++ }
++ // Cached and freshly decoded images use the same image-only refinement.
++ for(bool uncached : {false,true}) {
++  Page images;images.elements.push_back(std::make_unique<PageImage>(8,12,16,16));
++  images.elements.push_back(std::make_unique<PageImage>(8,90,16,16));
++  Reader reader;reader.page=&images;reader.cleanImageBasePending=true;
++  reader.pageHasImagesNeedingDecode=uncached;
++  reader.regionalImageLsb=std::make_unique<uint8_t[]>(reader.renderer.getBufferSize());
++  reader.regionalImageMsb=std::make_unique<uint8_t[]>(reader.renderer.getBufferSize());
++  for(size_t i=0;i<reader.renderer.pixels.size();++i)reader.renderer.pixels[i]=i%3!=0;
++  reader.composePage();
++  const auto composed=reader.renderer.pixels;
++  assert(reader.renderImage());
++  assert(reader.renderer.modes==std::vector<int>{HalDisplay::FAST_REFRESH});
++  assert(reader.renderer.frames.front()==composed);
++  assert(reader.renderer.frames.front()[12*100+8]==0);
++  assert(reader.renderer.frames[1][12*100+8]>=2);
++  assert(images.decodes==unsigned(uncached));
++  assert(reader.renderer.regions.size()==2);
++  assert((reader.renderer.regions[0]==std::array<int,4>{8,12,16,16}));
++  assert((reader.renderer.regions[1]==std::array<int,4>{8,90,16,16}));
++  for(const auto& frame:reader.renderer.frames)
++   for(int y=28;y<90;++y)for(int x=0;x<100;++x)assert(frame[y*100+x]==composed[y*100+x]);
++  assert(reader.renderer.pixels[12*100+8]==1 && reader.renderer.mode==Renderer::BW);
++  assert(reader.renderer.pixels[45*100+8]==composed[45*100+8]);
++  assert(reader.renderer.cleanups==1 && !reader.cleanImageBasePending && reader.pagesUntilFullRefresh==3);
++ }
++ // A failed regional pass leaves the initial frame and makes no full-page retry.
++ Page failurePage;failurePage.elements.push_back(std::make_unique<PageImage>(8,12,16,16));
++ Reader failed;failed.page=&failurePage;failed.renderer.grayFails=true;
++ failed.regionalImageLsb=std::make_unique<uint8_t[]>(failed.renderer.getBufferSize());
++ failed.regionalImageMsb=std::make_unique<uint8_t[]>(failed.renderer.getBufferSize());
++ const auto bwFailure=failed.renderer.pixels;
++ assert(failed.renderImage() && failed.renderer.frames.size()==1);
++ assert(failed.renderer.frames.front()==bwFailure && failed.renderer.mode==Renderer::BW);
++ assert(failed.renderer.failedWindows == 2);
++ Page separate;
++ separate.elements.push_back(std::make_unique<PageImage>(8,12,16,16));
++ separate.elements.push_back(std::make_unique<PageImage>(8,90,16,16));
++ Reader partial;
++ partial.page = &separate;
++ partial.renderer.failY = 12;
++ partial.regionalImageLsb = std::make_unique<uint8_t[]>(partial.renderer.getBufferSize());
++ partial.regionalImageMsb = std::make_unique<uint8_t[]>(partial.renderer.getBufferSize());
++ partial.composePage();
++ assert(partial.renderImage());
++ assert(partial.renderer.failedWindows == 2);
++ assert((partial.renderer.regions == std::vector<std::array<int,4>>{{8,90,16,16}}));
++ assert(partial.renderer.modes == std::vector<int>{HalDisplay::FAST_REFRESH});
++ Reader manual;manual.pagesUntilFullRefresh=-1;assert(manual.renderImage());
++ assert(manual.renderer.modes==std::vector<int>{HalDisplay::HALF_REFRESH});
++ Page empty;empty.elements.push_back(std::make_unique<Element>());
++ int count=0;assert(!empty.forEachImageRect([&](int,int,int,int){++count;}));assert(count==0);
++ std::cout<<"Image refresh paints text once and updates only photo windows\n";
++}
+diff --git a/test/memory_policy/jpeg_decoder_stubs/GfxRenderer.h b/test/memory_policy/jpeg_decoder_stubs/GfxRenderer.h
+index 4de51d90b338696a4b4b1f1fa6d144ed562671df..896e071388ce9269122e9ed150c666f5b9739dae 100644
+--- a/test/memory_policy/jpeg_decoder_stubs/GfxRenderer.h
++++ b/test/memory_policy/jpeg_decoder_stubs/GfxRenderer.h
+@@ -19,6 +19,7 @@ class GfxRenderer {
+   RenderMode getRenderMode() const { return BW; }
+   bool isDisplayInverted() const { return false; }
+   bool grayPlanesAreAbsolute() const { return false; }
++  void screenToPanel(int x, int y, int& panelX, int& panelY) const { panelX = x; panelY = y; }
+   Orientation getOrientation() const { return LandscapeCounterClockwise; }
+ 
+  private:

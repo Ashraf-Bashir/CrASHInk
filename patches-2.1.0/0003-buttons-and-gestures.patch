@@ -1,0 +1,510 @@
+diff --git a/include/DeviceCapabilities.h b/include/DeviceCapabilities.h
+index 0a9f9702d8bf4f1c40768a3b68eff3cfe340b8ef..a6e19a6b9c94aabc6b459dce0ca9709e23b28d44 100644
+--- a/include/DeviceCapabilities.h
++++ b/include/DeviceCapabilities.h
+@@ -29,7 +29,8 @@ inline constexpr bool deviceUsesGlobalTouchscreenLock() {
+ 
+ inline bool deviceHasEdgeSideButtons(const HalGPIO& gpio) {
+ #ifdef SIMULATOR
+-  return gpio.deviceIsX3();
++  (void)gpio;
++  return false;
+ #else
+   return gpio.hasEdgeSideButtons();
+ #endif
+@@ -38,10 +39,11 @@ inline bool deviceHasEdgeSideButtons(const HalGPIO& gpio) {
+ // Portrait side-button geometry for orientation-aware menu and slider input.
+ // Keep the legacy side-button hint layout separate.
+ inline bool deviceUsesHorizontalSideButtonsForMenus(const HalGPIO& gpio) {
+-#if defined(SIMULATOR_DEVICE_X4_PRO) || defined(SIMULATOR_DEVICE_X4_CLASSIC)
++#if defined(SIMULATOR_DEVICE_X4_PRO)
++  (void)gpio;
+   return true;
+ #else
+-  return deviceHasEdgeSideButtons(gpio) || gpio.deviceIsX3();
++  return deviceHasEdgeSideButtons(gpio);
+ #endif
+ }
+ 
+@@ -54,17 +56,5 @@ inline bool deviceUsesSideButtonHintGutters(const HalGPIO& gpio) {
+ #endif
+ }
+ 
+-// Touch readers can safely dedicate both side buttons to a chord because Back
+-// and Confirm remain available on-screen. X4 Classic has the same two edge
+-// buttons plus a separate four-button front cluster, so it has the same escape
+-// path without a touchscreen.
+-inline bool deviceSupportsSideButtonChord(const HalGPIO& gpio) {
+-#if FREEINK_DEVICE_EEGO_A4
+-  // EEGO reserves Up + Down for a hardware reset.
+-  return false;
+-#elif CROSSINK_APP_DEVICE_X4CLASSIC || defined(SIMULATOR_DEVICE_X4_CLASSIC)
+-  return true;
+-#else
+-  return gpio.hasTouch();
+-#endif
+-}
++// Back and Confirm stay available on screen while a side-button chord is active.
++inline bool deviceSupportsSideButtonChord(const HalGPIO& gpio) { return gpio.hasTouch(); }
+diff --git a/src/GlobalActions.h b/src/GlobalActions.h
+index f637bd3d0b7d36dbfee700bb93d552c0fd2546ff..5eedc52c136efd913fa66a4c0c1f906adb766c2d 100644
+--- a/src/GlobalActions.h
++++ b/src/GlobalActions.h
+@@ -11,11 +11,6 @@
+ // Keep its manual shortcut on the clean HALF waveform used before the manual
+ // refresh change; X3 and every other device retain the explicit full refresh.
+ inline HalDisplay::RefreshMode manualScreenRefreshMode() {
+-#if FREEINK_DEVICE_X4
+-  if (gpio.deviceIsX4()) {
+-    return HalDisplay::HALF_REFRESH;
+-  }
+-#endif
+   return HalDisplay::FULL_REFRESH;
+ }
+ 
+diff --git a/src/activities/Activity.h b/src/activities/Activity.h
+index 330277a5a9d6ebc166fcc7fbc177a044cfa3b530..689a00dcb1e0e8cc0dda6be17d8b9886f4e126bb 100644
+--- a/src/activities/Activity.h
++++ b/src/activities/Activity.h
+@@ -88,6 +88,7 @@ class Activity {
+   virtual bool usesFullScreenReaderVerticalSwipes() const { return false; }
+   // Overlays can reserve the frontlight gesture for their own dismissal.
+   virtual bool allowFrontlightPanelGesture() const { return true; }
++  virtual bool allowEdgeSlideGestures() const { return true; }
+   // Partial-screen overlays preserve pixels from the activity beneath them.
+   // After a full-screen child pops, ActivityManager must redraw that source
+   // activity before pushing one of these overlays again.
+diff --git a/src/activities/reader/ReaderButtonShortcuts.h b/src/activities/reader/ReaderButtonShortcuts.h
+index 91a493b2ebdfa6f94453c8ea36adc9552fc044e4..fc63824395f07556f9f2a70d681739057bb9f8db 100644
+--- a/src/activities/reader/ReaderButtonShortcuts.h
++++ b/src/activities/reader/ReaderButtonShortcuts.h
+@@ -38,9 +38,9 @@ class ReaderButtonShortcuts {
+ 
+   Result update(MappedInputManager& input, const unsigned long now) {
+     Result upResult = updateOne(input, MappedInputManager::Button::Up, true, up_, now, SETTINGS.sideButtonUpShort,
+-                                SETTINGS.sideButtonUpLong);
++                                SETTINGS.sideButtonUpLong, SETTINGS.sideButtonUpDouble);
+     Result downResult = updateOne(input, MappedInputManager::Button::Down, false, down_, now,
+-                                  SETTINGS.sideButtonDownShort, SETTINGS.sideButtonDownLong);
++                                  SETTINGS.sideButtonDownShort, SETTINGS.sideButtonDownLong, SETTINGS.sideButtonDownDouble);
+     Result leftResult = updateOne(input, MappedInputManager::Button::Left, true, left_, now,
+                                   CrossPointSettings::PREVIOUS_PAGE, SETTINGS.frontButtonLeftLong);
+     Result rightResult = updateOne(input, MappedInputManager::Button::Right, false, right_, now,
+@@ -50,7 +50,11 @@ class ReaderButtonShortcuts {
+     if (rightResult.triggered) return rightResult;
+     if (upResult.triggered) return upResult;
+     if (downResult.triggered) return downResult;
+-    upResult.consumed = upResult.consumed || downResult.consumed || leftResult.consumed || rightResult.consumed;
++    Result expired = expirePending(up_, true, now);
++    if (expired.triggered) return expired;
++    expired = expirePending(down_, false, now);
++    if (expired.triggered) return expired;
++    upResult.consumed = upResult.consumed || downResult.consumed || leftResult.consumed || rightResult.consumed || up_.pending || down_.pending;
+     return upResult;
+   }
+ 
+@@ -59,22 +63,44 @@ class ReaderButtonShortcuts {
+     unsigned long pressedAt = 0;
+     bool tracking = false;
+     bool actionFired = false;
++    bool doubleCandidate = false;
++    bool pending = false;
++    unsigned long pendingAt = 0;
++    uint8_t pendingAction = CrossPointSettings::IGNORE;
+   };
+   ButtonState up_;
+   ButtonState down_;
+   ButtonState left_;
+   ButtonState right_;
+ 
++  static Result expirePending(ButtonState& state, bool up, unsigned long now) {
++    Result result;
++    result.up = up;
++    if (!state.pending || state.tracking || now - state.pendingAt < 300) return result;
++    state.pending = false;
++    if (now - state.pendingAt > 1500 || state.pendingAction == CrossPointSettings::IGNORE) return result;
++    result.triggered = result.consumed = true;
++    result.action = state.pendingAction;
++    return result;
++  }
++
+   static Result updateOne(MappedInputManager& input, const MappedInputManager::Button button, const bool up,
+                           ButtonState& state, const unsigned long now, const uint8_t shortAction,
+-                          const uint8_t longAction) {
++                          const uint8_t longAction, const uint8_t doubleAction = CrossPointSettings::IGNORE) {
+     Result result;
+     result.up = up;
+     const bool pressEdge = input.wasPressed(button);
+     if (pressEdge) {
++      const Result expired = state.pending && now - state.pendingAt > 300 ? expirePending(state, up, now) : Result{};
++      // Decide on the second down edge. Waiting for its release lets the
++      // single-click deadline fire in the middle of a valid second press.
++      state.doubleCandidate = doubleAction != CrossPointSettings::IGNORE && state.pending &&
++                              now - state.pendingAt <= 300;
++      if (state.doubleCandidate) state.pending = false;
+       state.pressedAt = now;
+       state.tracking = true;
+       state.actionFired = false;
++      if (expired.triggered) return expired;
+     }
+     if (!state.tracking) return result;
+ 
+@@ -82,7 +108,7 @@ class ReaderButtonShortcuts {
+     const bool pressed = input.isPressed(button);
+     const bool released = input.wasReleased(button);
+     const bool immediatePageTurn =
+-        longAction == CrossPointSettings::IGNORE &&
++        longAction == CrossPointSettings::IGNORE && doubleAction == CrossPointSettings::IGNORE &&
+         (shortAction == CrossPointSettings::PAGE_TURN || shortAction == CrossPointSettings::PREVIOUS_PAGE);
+     if (pressEdge && immediatePageTurn) {
+       state.actionFired = true;
+@@ -98,12 +124,24 @@ class ReaderButtonShortcuts {
+                now - state.pressedAt >= ReaderUtils::SKIP_HOLD_MS && (pressed || released)) {
+       state.actionFired = true;
+       result.triggered = true;
++      state.pending = false;
+       result.longPress = true;
+       result.action = longAction;
+     } else if (released) {
+       if (!state.actionFired) {
+-        result.triggered = true;
+-        result.action = shortAction;
++        if (doubleAction == CrossPointSettings::IGNORE) {
++          result.triggered = true;
++          result.action = shortAction;
++        } else if (state.doubleCandidate) {
++          state.pending = false;
++          result.triggered = true;
++          result.action = doubleAction;
++          state.doubleCandidate = false;
++        } else {
++          state.pending = true;
++          state.pendingAt = now;
++          state.pendingAction = shortAction;
++        }
+       }
+     }
+     if (!pressed) state.tracking = false;
+diff --git a/src/activities/util/KeyboardEntryActivity.cpp b/src/activities/util/KeyboardEntryActivity.cpp
+index 0105d669654c3ccff66e117f59d81167fd76dd8c..5c1ada809b5adf447010db22c282250c3a0a4acc 100644
+--- a/src/activities/util/KeyboardEntryActivity.cpp
++++ b/src/activities/util/KeyboardEntryActivity.cpp
+@@ -138,10 +138,6 @@ const fui::KeyboardLayout URL_SNIPPET_LAYOUT{URL_SNIP_ROWS, 4};
+ void KeyboardEntryActivity::onEnter() {
+   Activity::onEnter();
+   inputLineHeight = renderer.getLineHeight(UI_12_FONT_ID);
+-#if CROSSINK_APP_CAP_TOUCH
+-  pendingFeedback = 0;
+-  feedbackSequence = 0;
+-#endif
+   cursorPos = text.length();
+   layoutId = inputType == InputType::Url ? fui::KeyboardLayoutId::QwertyEn : keyboard_layouts::startingLayout();
+   const uint16_t enabledLayouts = keyboard_layouts::enabled();
+@@ -171,16 +167,6 @@ void KeyboardEntryActivity::onEnter() {
+ 
+ void KeyboardEntryActivity::onExit() { Activity::onExit(); }
+ 
+-#if CROSSINK_APP_CAP_TOUCH
+-void KeyboardEntryActivity::showTouchFeedback(const int16_t value) {
+-  // Keep zero reserved for no feedback, including after sequence wraparound.
+-  feedbackSequence = feedbackSequence == UINT16_MAX ? 1 : feedbackSequence + 1;
+-  pendingFeedback.store((static_cast<uint32_t>(feedbackSequence) << 16) | static_cast<uint16_t>(value));
+-  requestUpdate();
+-}
+-
+-#endif
+-
+ const fui::KeyboardLayout& KeyboardEntryActivity::currentLayout() const {
+   if (symbols) return fui::builtinKeyboardLayout(layoutId, shifted, true);
+   if (inputType == InputType::Url) {
+@@ -329,21 +315,22 @@ bool KeyboardEntryActivity::activateValue(const int16_t value, const bool longPr
+       clampSelection();
+       return true;
+     case fui::QWERTY_KEY_ENTER:
+-      if (text.length() < minLength) return true;
++      if (text.length() < minLength) return false;
+       onComplete(text);
+       return false;
+     case fui::QWERTY_KEY_BACKSPACE:
+       if (longPress) {
++        if (text.empty()) return false;
+         text.clear();
+         cursorPos = 0;
+         return true;
+       }
++      if (!backspaceUtf8()) return false;
+       delPressCount++;
+       if (delPressCount >= 2) {
+         hintVisible = true;
+         hintShowTime = millis();
+       }
+-      backspaceUtf8();
+       return true;
+     default: {
+       delPressCount = 0;
+@@ -353,7 +340,9 @@ bool KeyboardEntryActivity::activateValue(const int16_t value, const bool longPr
+       const char* out = longPress ? fui::keyboardAltOutputFor(layer, value) : nullptr;
+       if (!out) out = fui::keyboardOutputFor(layer, value);
+       if (!out) return false;
++      const auto oldLength = text.size();
+       insertUtf8(out);
++      if (text.size() == oldLength) return false;
+       if (shifted && !symbols) {
+         shifted = false;  // shift auto-releases after one character
+         clampSelection();
+@@ -622,20 +611,15 @@ void KeyboardEntryActivity::loop() {
+     const fui::TouchHoldRouter::Result result =
+         touchRouter.update(interactions, tapCandidate, static_cast<int16_t>(tx), static_cast<int16_t>(ty), tapped,
+                            static_cast<int16_t>(tapX), static_cast<int16_t>(tapY), inContact, millis());
+-    if (result.activeChanged && interactions.activeIndex() >= 0) {
+-      buttonSelectionVisible = false;
+-      showTouchFeedback(interactions.publishedData()[interactions.activeIndex()].value);
+-    }
+     if (result.event) {
+       buttonSelectionVisible = false;
+-      showTouchFeedback(result.event.value);
+       syncSelectionToValue(result.event.value);
+       if (activateValue(result.event.value, result.event.longPress)) {
+         requestUpdate();
+       }
+       return;
+     }
+-    // Feedback requests coalesce while the panel is busy; input keeps polling.
++    // A held key only updates the panel when its action fires.
+     if (tapCandidate || tapped) {
+       return;
+     }
+@@ -801,9 +785,6 @@ void KeyboardEntryActivity::loop() {
+ }
+ 
+ void KeyboardEntryActivity::render(RenderLock&&) {
+-#if CROSSINK_APP_CAP_TOUCH
+-  const uint32_t feedback = pendingFeedback.load();
+-#endif
+   renderer.clearScreen();
+ 
+   const auto pageWidth = renderer.getScreenWidth();
+@@ -1052,9 +1033,6 @@ void KeyboardEntryActivity::render(RenderLock&&) {
+ #if CROSSINK_APP_CAP_TOUCH
+   auto& frameInteractions = paintInteractions;
+   frameInteractions.clearFlash();
+-  if (feedback && !cursorMode && !buttonSelectionVisible.load()) {
+-    frameInteractions.setFlash(ACTION_KEY, static_cast<int16_t>(feedback & 0xFFFF));
+-  }
+ #else
+   auto& frameInteractions = interactions;
+   frameInteractions.beginPublishCycle();
+@@ -1152,14 +1130,6 @@ void KeyboardEntryActivity::render(RenderLock&&) {
+   GUI.drawSideButtonHints(renderer, ">", "<");
+ 
+   renderer.displayBuffer();
+-#if CROSSINK_APP_CAP_TOUCH
+-  // Only acknowledge the frame actually displayed. A newer press (including
+-  // the same key again) must survive an older refresh completing.
+-  uint32_t expected = feedback;
+-  if (feedback && pendingFeedback.compare_exchange_strong(expected, 0)) {
+-    requestUpdate();  // Remove the flash even if typing has stopped.
+-  }
+-#endif
+ }
+ 
+ void KeyboardEntryActivity::onComplete(std::string text) {
+diff --git a/src/activities/util/KeyboardEntryActivity.h b/src/activities/util/KeyboardEntryActivity.h
+index 5c339b838347624f4837e43c7e28679082ca72c0..88b64758734dc13774979514017ea4767be73233 100644
+--- a/src/activities/util/KeyboardEntryActivity.h
++++ b/src/activities/util/KeyboardEntryActivity.h
+@@ -67,12 +67,8 @@ class KeyboardEntryActivity : public Activity {
+   // 48 keys, so 56 retains headroom for the double-buffered interaction table.
+   freeink::ui::InteractionBuffer<56> interactions;
+ #if CROSSINK_APP_CAP_TOUCH
+-  // Render-only state prevents live contact changes from altering a frame's
+-  // feedback. Fixed storage is reused for the lifetime of this activity.
++  // Render-side scratch keeps the published hit map stable during repaint.
+   freeink::ui::InteractionBuffer<56> paintInteractions;
+-  std::atomic<uint32_t> pendingFeedback{0};
+-  uint16_t feedbackSequence = 0;  // Main task only; distinguishes repeated keys.
+-  void showTouchFeedback(int16_t value);
+ #endif
+ 
+   // GPIO selection over the current layout grid (row/col in layout terms;
+diff --git a/src/network/CrossPointWebServer.cpp b/src/network/CrossPointWebServer.cpp
+index d1833e18e84d8a6407d620c692ed4b4cf654e56c..a710c56ad0dbe905f12ee1221325626437fe601d 100644
+--- a/src/network/CrossPointWebServer.cpp
++++ b/src/network/CrossPointWebServer.cpp
+@@ -1950,7 +1950,8 @@ void CrossPointWebServer::handleGetSettings() const {
+     doc.clear();
+     doc["key"] = s.key;
+     if (isSideButtonActionSetting(s)) {
+-      const bool up = settingKeyIs(s, "sideButtonUpShort") || settingKeyIs(s, "sideButtonUpLong");
++      const bool up = settingKeyIs(s, "sideButtonUpShort") || settingKeyIs(s, "sideButtonUpDouble") ||
++                      settingKeyIs(s, "sideButtonUpLong");
+       doc["name"] = sideButtonGroupLabel(up) + " " + I18N.get(s.nameId);
+     } else {
+       doc["name"] = I18N.get(s.nameId);
+diff --git a/test/CMakeLists.txt b/test/CMakeLists.txt
+index f017eef6c83585bd7f0b8e2ded4e410df42bc6c7..0ae15e1af7b0320ab90f56a6fd6e61a6cc767d0f 100644
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -237,6 +237,7 @@ add_subdirectory(picco_slide_switch)
+ add_subdirectory(input_wake)
+ add_subdirectory(button_navigation)
+ add_subdirectory(button_capture)
++add_subdirectory(reader_button_double)
+ add_test(NAME ReaderRestartStatsRegression
+   COMMAND ${Python3_EXECUTABLE} ${REPO_ROOT}/scripts/test_reader_restart_stats.py)
+ add_test(NAME ReaderStatsLatencyRegression
+diff --git a/test/reader_button_double/CMakeLists.txt b/test/reader_button_double/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5f627fe7ec10638257b168ad47c3f1c029a32ff
+--- /dev/null
++++ b/test/reader_button_double/CMakeLists.txt
+@@ -0,0 +1,11 @@
++find_package(Python3 COMPONENTS Interpreter REQUIRED)
++set(SHORTCUTS ${CMAKE_CURRENT_BINARY_DIR}/ReaderButtonShortcutsUnderTest.h)
++add_custom_command(OUTPUT ${SHORTCUTS}
++ COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ExtractShortcuts.py
++ ${REPO_ROOT}/src/activities/reader/ReaderButtonShortcuts.h ${SHORTCUTS}
++ DEPENDS ExtractShortcuts.py ${REPO_ROOT}/src/activities/reader/ReaderButtonShortcuts.h)
++add_executable(reader_button_double_test ReaderButtonDoubleTest.cpp ${SHORTCUTS})
++target_include_directories(reader_button_double_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
++target_compile_features(reader_button_double_test PRIVATE cxx_std_17)
++target_compile_options(reader_button_double_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
++add_test(NAME reader_button_double COMMAND reader_button_double_test)
+diff --git a/test/reader_button_double/ExtractShortcuts.py b/test/reader_button_double/ExtractShortcuts.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d58d473ec8206554bcebd946082bfabed44d78c1
+--- /dev/null
++++ b/test/reader_button_double/ExtractShortcuts.py
+@@ -0,0 +1,4 @@
++from pathlib import Path
++import sys
++s=Path(sys.argv[1]).read_text()
++Path(sys.argv[2]).write_text('\n'.join(x for x in s.splitlines() if not x.startswith('#include'))+'\n')
+diff --git a/test/reader_button_double/ReaderButtonDoubleTest.cpp b/test/reader_button_double/ReaderButtonDoubleTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c453cfbf9b464b67f33c705dd3e154f4970e4021
+--- /dev/null
++++ b/test/reader_button_double/ReaderButtonDoubleTest.cpp
+@@ -0,0 +1,51 @@
++#include <cassert>
++#include <cstdint>
++#include <array>
++struct CrossPointSettings {enum:uint8_t{IGNORE=0,PAGE_TURN=1,PREVIOUS_PAGE=31,OTHER=50};};
++struct {uint8_t sideButtonUpShort=1,sideButtonUpLong=0,sideButtonUpDouble=31;
++ uint8_t sideButtonDownShort=1,sideButtonDownLong=0,sideButtonDownDouble=31;
++ uint8_t frontButtonLeftLong=0,frontButtonRightLong=0;} SETTINGS;
++namespace ReaderUtils {constexpr unsigned long SKIP_HOLD_MS=500;}
++enum class QuickLockTrigger {FrontLeftLong,FrontRightLong,SideUpLong,SideUpShort,SideDownLong,SideDownShort};
++struct MappedInputManager {
++ enum class Button{Up,Down,Left,Right};std::array<bool,4> held{},press{},release{};
++ bool wasPressed(Button b){return press[(int)b];}bool wasReleased(Button b){return release[(int)b];}
++ bool isPressed(Button b){return held[(int)b];}bool hasInjectedRelease(Button)const{return false;}
++ void suppressNextFrontRelease(Button){}void suppressNextSideRelease(Button){}
++ void frame(Button b,bool down,bool pressed=false,bool released=false){press={};release={};held[(int)b]=down;press[(int)b]=pressed;release[(int)b]=released;}
++};
++#include "ReaderButtonShortcutsUnderTest.h"
++int main(){for(auto button:{MappedInputManager::Button::Up,MappedInputManager::Button::Down}) {
++ // Second press begins inside 300ms, but release lands beyond the old deadline.
++ ReaderButtonShortcuts tracker;MappedInputManager input;
++ input.frame(button,true,true);assert(!tracker.update(input,10).triggered);
++ input.frame(button,false,false,true);assert(!tracker.update(input,50).triggered);
++ input.frame(button,true,true);assert(!tracker.update(input,290).triggered);
++ input.frame(button,true);auto held=tracker.update(input,365);assert(!held.triggered&&held.consumed);
++ input.frame(button,false,false,true);auto twice=tracker.update(input,390);
++ assert(twice.triggered&&twice.action==CrossPointSettings::PREVIOUS_PAGE&&!twice.longPress);
++ input.frame(button,false);assert(!tracker.update(input,1000).triggered);
++ // Single click is still delivered exactly once after the double-click window.
++ ReaderButtonShortcuts single;
++ input.frame(button,true,true);single.update(input,1010);input.frame(button,false,false,true);single.update(input,1050);
++ input.frame(button,false);assert(!single.update(input,1349).triggered);auto once=single.update(input,1350);
++ assert(once.triggered&&once.action==CrossPointSettings::PAGE_TURN);assert(!single.update(input,1400).triggered);
++ // A genuinely late second press preserves both independent single clicks.
++ ReaderButtonShortcuts separate;
++ input.frame(button,true,true);separate.update(input,1510);input.frame(button,false,false,true);separate.update(input,1550);
++ input.frame(button,true,true);auto first=separate.update(input,1900);assert(first.triggered&&first.action==CrossPointSettings::PAGE_TURN);
++ input.frame(button,false,false,true);assert(!separate.update(input,1950).triggered);
++ input.frame(button,false);auto second=separate.update(input,2250);assert(second.triggered&&second.action==CrossPointSettings::PAGE_TURN);
++ // A configured long press takes precedence over a held second click.
++ SETTINGS.sideButtonUpLong=SETTINGS.sideButtonDownLong=CrossPointSettings::OTHER;
++ ReaderButtonShortcuts longClick;
++ input.frame(button,true,true);longClick.update(input,2010);input.frame(button,false,false,true);longClick.update(input,2050);
++ input.frame(button,true,true);longClick.update(input,2290);input.frame(button,true);auto hold=longClick.update(input,2790);
++ assert(hold.triggered&&hold.longPress&&hold.action==CrossPointSettings::OTHER);
++ input.frame(button,false,false,true);assert(!longClick.update(input,2800).triggered);
++ SETTINGS.sideButtonUpLong=SETTINGS.sideButtonDownLong=CrossPointSettings::IGNORE;
++ // Without a double-click assignment, short page turns stay immediate.
++ SETTINGS.sideButtonUpDouble=SETTINGS.sideButtonDownDouble=CrossPointSettings::IGNORE;
++ ReaderButtonShortcuts immediate;input.frame(button,true,true);assert(immediate.update(input,3010).action==CrossPointSettings::PAGE_TURN);
++ SETTINGS.sideButtonUpDouble=SETTINGS.sideButtonDownDouble=CrossPointSettings::PREVIOUS_PAGE;
++}}
+diff --git a/test/touch_page_turn/test_swipe_only.py b/test/touch_page_turn/test_swipe_only.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..afece0c0a242f9fc8f22389985a904101359cefd
+--- /dev/null
++++ b/test/touch_page_turn/test_swipe_only.py
+@@ -0,0 +1,65 @@
++"""Compile and exercise the production touch routing function in isolation."""
++from pathlib import Path
++import subprocess
++import tempfile
++
++root = Path(__file__).resolve().parents[2]
++source = (root / 'src/activities/reader/ReaderUtils.h').read_text()
++start = source.index('inline TouchPageTurn detectTouchPageTurn(')
++end = source.index('\ninline bool isBottomStatusBarTap', start)
++fixture = r'''
++#include <cassert>
++#include <cstdint>
++#define CROSSINK_APP_CAP_TOUCH 1
++struct { bool touchReaderControls=true; uint8_t pageTurnGesture=0, previousPageGesture=0; } SETTINGS;
++struct GfxRenderer {};
++struct MappedInputManager {
++ enum class SwipeDir { None, Left, Right, Up, Down };
++ SwipeDir swipe=SwipeDir::None;
++ bool touch=true, tap=false;
++ bool hasTouch() const { return touch; }
++ SwipeDir wasSwipe() const { return swipe; }
++ bool wasScreenTapped(int& x,int& y) const { x=120; y=300; return tap; }
++ unsigned long getHeldTime() const { return 50; }
++};
++struct TouchPageTurn { bool prev,next,tapped; int x,y; unsigned long heldMs; };
++'''
++checks = r'''
++int main() {
++ GfxRenderer renderer;
++ MappedInputManager input;
++ // Every old persisted gesture combination must now behave identically.
++ for(int next=0;next<5;++next) for(int prev=0;prev<5;++prev) {
++  SETTINGS.pageTurnGesture=next; SETTINGS.previousPageGesture=prev;
++  input.swipe=MappedInputManager::SwipeDir::None; input.tap=true;
++  auto tap=detectTouchPageTurn(renderer,input);
++  assert(tap.tapped && !tap.next && !tap.prev && tap.x==120 && tap.y==300);
++  input.tap=false;
++  for(bool rtl : {false,true}) {
++   input.swipe=MappedInputManager::SwipeDir::Left;
++   auto left=detectTouchPageTurn(renderer,input,rtl);
++   assert(left.next==!rtl && left.prev==rtl && !left.tapped);
++   input.swipe=MappedInputManager::SwipeDir::Right;
++   auto right=detectTouchPageTurn(renderer,input,rtl);
++   assert(right.prev==!rtl && right.next==rtl);
++  }
++ }
++ input.swipe=MappedInputManager::SwipeDir::Left;
++ SETTINGS.touchReaderControls=false;
++ auto disabled=detectTouchPageTurn(renderer,input);
++ assert(!disabled.next && !disabled.prev && !disabled.tapped);
++ SETTINGS.touchReaderControls=true; input.touch=false;
++ disabled=detectTouchPageTurn(renderer,input);
++ assert(!disabled.next && !disabled.prev);
++}
++'''
++with tempfile.TemporaryDirectory() as directory:
++    cpp = Path(directory)/'test.cpp'
++    cpp.write_text('#include <initializer_list>\n' + fixture + source[start:end] + checks)
++    executable = Path(directory)/'test'
++    subprocess.run(['c++','-std=c++17',str(cpp),'-o',str(executable)],check=True)
++    subprocess.run([str(executable)],check=True)
++settings = (root/'src/SettingsList.cpp').read_text()
++assert '&CrossPointSettings::pageTurnGesture' not in settings
++assert '&CrossPointSettings::previousPageGesture' not in settings
++print('Swipe-only routing passed: legacy settings, LTR/RTL, taps, disabled touch, settings removal.')

@@ -1,0 +1,454 @@
+diff --git a/lib/LibraryIndex/LibraryChangeProbe.cpp b/lib/LibraryIndex/LibraryChangeProbe.cpp
+index c23589fd54dfc02701c5b23bc4a1443861bcfd8f..ea9f288320f07f95c43b04fe4e0a187d7a6e185c 100644
+--- a/lib/LibraryIndex/LibraryChangeProbe.cpp
++++ b/lib/LibraryIndex/LibraryChangeProbe.cpp
+@@ -28,12 +28,20 @@ bool LibraryChangeProbe::Fingerprint::operator==(const Fingerprint& other) const
+ }
+ void LibraryChangeProbe::reset() {
+   if (directory) directory.close();
++  countOnly = false;
+   expected = {};
+   actual = {};
+   state = State::Idle;
+   indexRow = depth = 0;
+   entriesSeen = 0;
+ }
++void LibraryChangeProbe::beginCount() {
++  reset();
++  countOnly = true;
++  nameText.reserve(255);
++  std::strcpy(folders[0].path, "/");
++  state = openFolder(false) ? State::Walking : State::Unavailable;
++}
+ void LibraryChangeProbe::begin(const LibraryIndexFile& index, const bool requireReusableMetadata) {
+   reset();
+   this->requireReusableMetadata = requireReusableMetadata;
+@@ -80,7 +88,7 @@ LibraryChangeProbe::State LibraryChangeProbe::step(LibraryIndexFile& index) {
+   if (!entry) {
+     if (entry.allocationFailed() || FsHelpers::directoryIterationFailed(directory)) return finish(State::Unavailable);
+     directory.close();
+-    if (depth == 0) return finish(expected == actual ? State::Unchanged : State::Changed);
++    if (depth == 0) return finish(countOnly || expected == actual ? State::Unchanged : State::Changed);
+     --depth;
+     if (!openFolder(true)) return finish(State::Unavailable);
+     return state;
+@@ -116,7 +124,7 @@ LibraryChangeProbe::State LibraryChangeProbe::step(LibraryIndexFile& index) {
+   if (fileTypeFor(nameText) == 0) return state;
+   actual.add(clixPathHash(fullPath, static_cast<size_t>(length)), size, modified, created);
+   // More current books than indexed books already proves a change.
+-  if (actual.count > expected.count) return finish(State::Changed);
++  if (!countOnly && actual.count > expected.count) return finish(State::Changed);
+   return state;
+ }
+ }  // namespace library
+diff --git a/lib/LibraryIndex/LibraryChangeProbe.h b/lib/LibraryIndex/LibraryChangeProbe.h
+index 3605448b494f393ed86aa09478ddad5652a5bfae..72f80b35f15de9c5eb3ddfa8c87d902a828983af 100644
+--- a/lib/LibraryIndex/LibraryChangeProbe.h
++++ b/lib/LibraryIndex/LibraryChangeProbe.h
+@@ -15,6 +15,8 @@ class LibraryChangeProbe {
+   enum class State : uint8_t { Idle, ReadingIndex, Walking, Unchanged, Changed, Unavailable };
+   ~LibraryChangeProbe() { reset(); }
+   void reset();
++  void beginCount();
++  uint32_t bookCount() const { return actual.count; }
+   void begin(const LibraryIndexFile& index, bool requireReusableMetadata = false);
+   State step(LibraryIndexFile& index);
+ 
+@@ -39,6 +41,7 @@ class LibraryChangeProbe {
+   std::string nameText;
+   State state = State::Idle;
+   bool requireReusableMetadata = false;
++  bool countOnly = false;
+   uint16_t indexRow = 0;
+   uint8_t depth = 0;
+   uint32_t entriesSeen = 0;
+diff --git a/src/GlobalActions.h b/src/GlobalActions.h
+index 5f7d5d559b477db5e9584be618861befa5ca9cdf..dafcb0f4cc76ca46829a01ef10b1b7897dc18c55 100644
+--- a/src/GlobalActions.h
++++ b/src/GlobalActions.h
+@@ -59,8 +59,6 @@ inline bool isPowerButtonActionAvailableOutsideReader(const CrossPointSettings::
+ }
+ 
+ void enterDeepSleep(bool fromTimeout = false);
+-// Called after polling input during a synchronous Library scan.
+-bool shouldStopLibraryScanForSleep(bool touchActivity);
+ // Deep sleep from the silent Readest sleep-sync boot: the sleep screen is still on the
+ // panel (nothing was drawn during the sync), so this only powers down.
+ void enterDeepSleepAfterReadestSync(bool keepSleepFrame);
+diff --git a/src/activities/Activity.h b/src/activities/Activity.h
+index 71f746decb9a0085f87c8991bd51bb0e1ef4d813..c59016b434fce27a2aead2d7124ada50d2555fed 100644
+--- a/src/activities/Activity.h
++++ b/src/activities/Activity.h
+@@ -43,7 +43,12 @@ class Activity {
+   virtual void prepareForSleep() {}
+   // Join storage workers before sleep artwork starts decoding or SD powers down.
+   virtual void onBeforeSleep() {}
++  // Transient app scopes can close before the sleep screen is composed.
++  virtual bool closeBeforeSleep() const { return false; }
++  virtual bool idleTimeoutExpired() const { return false; }
+   virtual void loop() {}
++  // Suspended activities may advance worker transport here without changing the activity stack.
++  virtual void serviceBackgroundWork() {}
+ 
+   virtual void render(RenderLock&&) {}
+   // Optional work on the render task with the render lock held. The current
+@@ -74,6 +79,7 @@ class Activity {
+   // Called from the main loop as soon as raw input arrives, before a global
+   // shortcut or gesture can consume it instead of entering activity loop().
+   virtual void onUserInput() {}
++  virtual void onChildUserInput() {}
+   // Quick Lock may permit one reader-only long-press trigger to unlock. The
+   // activity validates that trigger without routing any other normal input.
+   virtual bool handleQuickLockUnlock(QuickLockTrigger) { return false; }
+@@ -86,6 +92,8 @@ class Activity {
+   // Lists use spatial menu directions; text-selection/keyboard screens keep their own navigation rules.
+   virtual bool usesMenuButtonOrientation() const { return !isBookReaderActivity(); }
+   virtual bool isHomeActivity() const { return false; }
++  // Only a working first-boot destination may accept a pending OTA slot.
++  virtual bool isUsableBootScreen() const { return isHomeActivity(); }
+   virtual AppNavigation::View appNavigationView() const { return AppNavigation::View::None; }
+   // The open book uses its vertical swipe actions across the entire page;
+   // dialogs and lists retain their normal edge or scroll gestures.
+diff --git a/src/activities/ActivityManager.h b/src/activities/ActivityManager.h
+index 076a90df3e1e505b3be826450792b4a7e8cd7223..fd67afe12cc1f8ca13fc0c849592a4926aff4915 100644
+--- a/src/activities/ActivityManager.h
++++ b/src/activities/ActivityManager.h
+@@ -46,6 +46,7 @@ enum class StrId : uint16_t;
+ class Activity;    // forward declaration
+ class RenderLock;  // forward declaration
+ class ChargingBookPreparation;
++class ReaderActivity;
+ 
+ #if CROSSINK_APP_CAP_TOUCH
+ struct LiveLightSwipeState {
+@@ -96,6 +97,11 @@ class ActivityManager {
+   MappedInputManager& mappedInput;
+   std::vector<std::unique_ptr<Activity>> stackActivities;
+   std::unique_ptr<Activity> currentActivity;
++  std::unique_ptr<ReaderActivity> bookOpen;
++  std::unique_ptr<ReaderActivity> nextBookOpen;
++  bool discardBookOpen = false;
++  void pollBookOpen();
++  void cancelBookOpen(bool wait = false);
+ #if CROSSINK_APP_CAP_TOUCH
+   LiveLightSwipeState edgeLightSwipe;
+   LiveLightSwipeState twoFingerLightSwipe;
+@@ -105,6 +111,7 @@ class ActivityManager {
+   // Apply navigation and render requests without polling the outgoing activity.
+   void processPendingActivities();
+   bool prepareSleepPlugins(bool quickResume, bool fromReaderOrHome, bool& attemptedJoin);
++  bool closeExpiredActivityScope(bool forSleep);
+ 
+   // Pending activity to be launched on next loop iteration
+   std::unique_ptr<Activity> pendingActivity;
+@@ -174,16 +181,15 @@ class ActivityManager {
+   bool handleGlobalHomeGesture();
+ 
+  public:
+-  explicit ActivityManager(GfxRenderer& renderer, MappedInputManager& mappedInput)
+-      : renderer(renderer), mappedInput(mappedInput), renderingMutex(xSemaphoreCreateMutex()) {
+-    assert(renderingMutex != nullptr);
+-    stackActivities.reserve(10);
+-  }
+-  ~ActivityManager() { assert(false); /* should never be called */ };
+-
+-  void begin(uint32_t renderTaskStackBytes = 16384);
++  explicit ActivityManager(GfxRenderer& renderer, MappedInputManager& mappedInput);
++  ~ActivityManager();
++
++  // Scalable-font rasterization also uses the S3 render task stack.
++  static constexpr uint32_t ReaderRenderStackBytes = FREEINK_MCU_S3 ? 24576 : 16384;
++  void begin(uint32_t renderTaskStackBytes = ReaderRenderStackBytes);
++  void loop(bool isolatedInput = false);
++  bool paintUsableBootScreen();
+   void preferFastFrontlightFrame() { frontlightIconPending = false; frontlightFramePending = true; }
+-  void loop();
+   bool handleReadestStatusTap();
+ 
+   // Will replace currentActivity and drop all activities on stack
+@@ -211,6 +217,7 @@ class ActivityManager {
+                   bool cleanImageBaseOnEntry = false, ReaderOpeningNotice notice = ReaderOpeningNotice::Delayed,
+                   bool fromBookSelection = false);
+   void goToSelectedBook(std::string path);
++  bool isPreparingBook() const { return bookOpen || nextBookOpen; }
+   void goToReaderAndRunMenuAction(std::string path, uint8_t action);
+   // Returns true only when sleep rendered a known complete B/W frame.
+   bool goToSleep(SleepRequest request = {}, ChargingBookPreparation* preparation = nullptr,
+diff --git a/src/activities/network/CrossPointWebServerActivity.cpp b/src/activities/network/CrossPointWebServerActivity.cpp
+index fee9c4728a9e2c417b3853d2200a41b79d0e1098..945c0d05e2141564fdc798f65121ea47b60ead9e 100644
+--- a/src/activities/network/CrossPointWebServerActivity.cpp
++++ b/src/activities/network/CrossPointWebServerActivity.cpp
+@@ -108,7 +108,7 @@ void CrossPointWebServerActivity::onEnter() {
+ 
+ void CrossPointWebServerActivity::onExit() {
+   pluginevents::refreshSubscriptions();
+-  library::invalidateLibraryIndex();
++  library::invalidateLibraryIndex(true);
+   Activity::onExit();
+ 
+   state = WebServerActivityState::SHUTTING_DOWN;
+diff --git a/src/activities/reader/ReaderActivity.cpp b/src/activities/reader/ReaderActivity.cpp
+index c4508a3a84db913677d277a0587e54497c9af497..78e9e55e60c0647cdef94ab43358256052da5f95 100644
+--- a/src/activities/reader/ReaderActivity.cpp
++++ b/src/activities/reader/ReaderActivity.cpp
+@@ -16,7 +16,6 @@
+ #include "XtcReaderActivity.h"
+ #include "activities/util/BmpViewerActivity.h"
+ #include "activities/util/FullScreenMessageActivity.h"
+-#include "components/UITheme.h"
+ 
+ bool ReaderActivity::isXtcFile(const std::string& path) { return FsHelpers::hasXtcExtension(path); }
+ 
+@@ -29,8 +28,19 @@ static bool isImagePreviewFile(const std::string& path) {
+   return FsHelpers::hasBmpExtension(path) || FsHelpers::hasPngExtension(path);
+ }
+ 
++ReaderActivity::ReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string initialBookPath,
++                               bool suppressInitialBackRelease, bool allowFastInitialRefresh, bool cleanImageBaseOnEntry, bool keepWakeFrame, bool fromBookSelection)
++    : Activity("Reader", renderer, mappedInput),
++      initialBookPath(std::move(initialBookPath)),
++      suppressInitialBackRelease(suppressInitialBackRelease),
++      allowFastInitialRefresh(allowFastInitialRefresh),
++      cleanImageBaseOnEntry(cleanImageBaseOnEntry), keepWakeFrame(keepWakeFrame), fromBookSelection(fromBookSelection) {}
++
++ReaderActivity::~ReaderActivity() = default;
++
+ int ReaderActivity::initialRefreshCountdown() const {
+-  if (!allowFastInitialRefresh) return 0;
++  // Opening a book is navigation, not a request to clean the panel.
++  // Start the normal configured cadence without an entry cleaning pulse.
+ 
+   const int refreshFrequency = SETTINGS.getRefreshFrequency();
+   return refreshFrequency > 1 ? refreshFrequency : 2;
+@@ -49,40 +59,11 @@ ReaderActivity::EpubOpenResult ReaderActivity::loadEpub(const std::string& path)
+     result.failure = Epub::OpenFailure::OutOfMemory;
+     return result;
+   }
+-  // Resolve the book orientation before any opening notice, without changing global settings.
+   result.readerSettings = EpubReaderActivity::readBookReaderSettings(*epub);
+-  const auto previousOrientation = renderer.getOrientation();
+-  const uint8_t bookOrientation = result.readerSettings.readerSettings.orientation;
+-  ReaderUtils::applyOrientation(
+-      renderer, bookOrientation < CrossPointSettings::ORIENTATION_COUNT ? bookOrientation : SETTINGS.orientation);
+-
+-  // First open: building the spine/TOC index (book.bin) takes a couple of seconds. Show the
+-  // indexing popup so it isn't a silent wait on the home screen. The cachePath/hash is known at
+-  // construction, so this check is valid before load().
+-  const bool uncached = !Storage.exists((epub->getCachePath() + "/book.bin").c_str());
+-  if (uncached) {
+-    // The popup replaces the restored Quick Resume frame, so the reader must clean it.
+-    allowFastInitialRefresh = false;
+-    openingFeedback.showIndexing(renderer);
+-  } else if (openingFeedback.showCachedEpubLoading(renderer)) {
+-    allowFastInitialRefresh = false;
+-  }
+-  // Lend the framebuffer's 48 KB for every EPUB load: even a cached book may
+-  // rebuild stale/missing CSS and need miniz's ~43 KB streaming workspace. The
+-  // panel keeps showing its last image, and the next activity redraws fully.
+-  GfxRenderer::FrameBufferLoan loan(renderer);
+   const bool loaded = epub->load(
+       true, result.readerSettings.hasSafeModeOverride,
+       Epub::XLocationLoadMode::Immediate, true);
+   if (loaded) epub->ensureOptimizerImageIndex();
+-  loan.end();
+-  // The framebuffer is available again. Don't leave a slow cached metadata
+-  // open silent while the reader resolves and loads its first layout.
+-  if (loaded && !uncached && openingFeedback.showCachedEpubLoading(renderer)) {
+-    allowFastInitialRefresh = false;
+-  }
+-  // The reader applies its settings on entry; failed opens return to the original UI.
+-  renderer.setOrientation(previousOrientation);
+   if (loaded) {
+     result.epub = std::move(epub);
+     result.failure = Epub::OpenFailure::None;
+@@ -153,8 +134,6 @@ void ReaderActivity::goToLibrary(const std::string& fromBookPath) {
+ 
+ void ReaderActivity::onGoToEpubReader(std::unique_ptr<Epub> epub,
+                                       EpubReaderActivity::BookReaderSettingsData readerSettings) {
+-  const auto epubPath = epub->getPath();
+-  currentBookPath = epubPath;
+   // A retained-frame fast refresh is only supplied by the direct sleep-wake
+   // route. The current book is already first in recents, so avoid loading and
+   // rewriting that store solely to record the same entry again. Adapted from
+@@ -170,77 +149,47 @@ void ReaderActivity::onGoToBmpViewer(const std::string& path) {
+ }
+ 
+ void ReaderActivity::onGoToXtcReader(std::unique_ptr<Xtc> xtc) {
+-  const auto xtcPath = xtc->getPath();
+-  currentBookPath = xtcPath;
+   activityManager.replaceActivity(std::make_unique<XtcReaderActivity>(
+       renderer, mappedInput, std::move(xtc), initialRefreshCountdown(), allowFastInitialRefresh, openingFeedback));
+ }
+ 
+ void ReaderActivity::onGoToTxtReader(std::unique_ptr<Txt> txt) {
+-  const auto txtPath = txt->getPath();
+-  currentBookPath = txtPath;
+   activityManager.replaceActivity(std::make_unique<TxtReaderActivity>(
+       renderer, mappedInput, std::move(txt), initialRefreshCountdown(), allowFastInitialRefresh, openingFeedback));
+ }
+ 
+-void ReaderActivity::onEnter() {
+-  Activity::onEnter();
+-
+-  if (suppressInitialBackRelease) {
+-    mappedInput.suppressNextBackRelease();
+-  }
+-
+-  if (initialBookPath.empty()) {
+-    goToLibrary();  // Start from root when entering via Browse
+-    return;
+-  }
+-
+-  if (isImagePreviewFile(initialBookPath)) {
+-    GUI.drawPopup(renderer, tr(STR_LOADING));
+-    onGoToBmpViewer(initialBookPath);
+-    return;
++bool ReaderActivity::startOpen() {
++  if (suppressInitialBackRelease) mappedInput.suppressNextBackRelease();
++  imagePreview = isImagePreviewFile(initialBookPath);
++  if (initialBookPath.empty() || imagePreview) {
++    openReady.store(true, std::memory_order_release);
++    return true;
+   }
++  const auto open = [](void* context) {
++    auto& reader = *static_cast<ReaderActivity*>(context);
++    reader.prepareBook();
++    reader.openReady.store(true, std::memory_order_release);
++    vTaskDelete(nullptr);
++  };
++  return xTaskCreate(open, "BookOpen", 12288, this, tskIDLE_PRIORITY, nullptr) == pdPASS;
++}
+ 
+-  currentBookPath = initialBookPath;
++void ReaderActivity::prepareBook() {
+   if (isXtcFile(initialBookPath)) {
+-    openingFeedback.start(notice);
+-    auto xtc = loadXtc(initialBookPath);
+-    if (!xtc) {
+-      onGoBack();
+-      return;
+-    }
+-    onGoToXtcReader(std::move(xtc));
++    xtcOpen = loadXtc(initialBookPath);
+   } else if (isTxtFile(initialBookPath)) {
+-    openingFeedback.start(notice);
+-    auto txt = loadTxt(initialBookPath);
+-    if (!txt) {
+-      onGoBack();
+-      return;
+-    }
+-    onGoToTxtReader(std::move(txt));
++    txtOpen = loadTxt(initialBookPath);
+   } else {
+-    // Prefer one opening notice: Loading for slow cached work, Indexing for rebuilds.
+-#ifdef SIMULATOR
+-    const bool usablePsram = ESP.getPsramSize() > 0;
+-#else
+-    const bool usablePsram = psramHeapAvailable();
+-#endif
+-    // A cached wake already has a readable Quick Resume frame. Keep real
+-    // indexing feedback available if the saved layout cannot be reused.
+-    openingFeedback.start(usablePsram ? ReaderOpeningNotice::DelayedIndexing : ReaderOpeningNotice::IndexingOnly,
+-                          notice == ReaderOpeningNotice::Disabled);
+-#if LOG_LEVEL >= 2
+-    const auto epubOpenStarted = millis();
+-#endif
+-    auto result = loadEpub(initialBookPath);
+-    if (!result.epub) {
+-      queueEpubOpenAlert(result.failure);
+-      onGoBack();
+-      return;
+-    }
+-    LOG_DBG("OPEN", "EPUB metadata and opener work: %lu ms", millis() - epubOpenStarted);
+-    onGoToEpubReader(std::move(result.epub), std::move(result.readerSettings));
++    epubOpen = loadEpub(initialBookPath);
+   }
+ }
+ 
+-void ReaderActivity::onGoBack() { finish(); }
++void ReaderActivity::completeOpen(const bool hasSource) {
++  if (initialBookPath.empty()) return goToLibrary();
++  if (imagePreview) return onGoToBmpViewer(initialBookPath);
++  if (xtcOpen) return onGoToXtcReader(std::move(xtcOpen));
++  if (txtOpen) return onGoToTxtReader(std::move(txtOpen));
++  if (epubOpen.epub) return onGoToEpubReader(std::move(epubOpen.epub), std::move(epubOpen.readerSettings));
++  if (!isTxtFile(initialBookPath) && !isXtcFile(initialBookPath)) queueEpubOpenAlert(epubOpen.failure);
++  if (!hasSource) onGoHome();
++}
+diff --git a/src/activities/reader/ReaderActivity.h b/src/activities/reader/ReaderActivity.h
+index 8669518fdab6304fa39a351934ccbef3915e84de..ad7bfe106e732a292f613335768a26d55f73b382 100644
+--- a/src/activities/reader/ReaderActivity.h
++++ b/src/activities/reader/ReaderActivity.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <atomic>
+ #include <memory>
+ 
+ #include "EpubReaderActivity.h"
+@@ -17,13 +18,17 @@ class ReaderActivity final : public Activity {
+   };
+ 
+   std::string initialBookPath;
+-  std::string currentBookPath;  // Track current book path for navigation
+   bool suppressInitialBackRelease = false;
+   bool allowFastInitialRefresh = false;
+   bool cleanImageBaseOnEntry = false;
+-  ReaderOpeningNotice notice;
+-  const bool fromBookSelection;
+-  // Non-static (unlike the other loaders): draws the first-open indexing popup, which needs the renderer.
++  bool keepWakeFrame = false;
++  bool fromBookSelection = false;
++  EpubOpenResult epubOpen;
++  std::unique_ptr<Xtc> xtcOpen;
++  std::unique_ptr<Txt> txtOpen;
++  std::atomic<bool> openReady{false};
++  bool imagePreview = false;
++  void prepareBook();
+   EpubOpenResult loadEpub(const std::string& path);
+   static std::unique_ptr<Xtc> loadXtc(const std::string& path);
+   static std::unique_ptr<Txt> loadTxt(const std::string& path);
+@@ -38,21 +43,15 @@ class ReaderActivity final : public Activity {
+   void onGoToBmpViewer(const std::string& path);
+   void queueEpubOpenAlert(Epub::OpenFailure failure);
+ 
+-  void onGoBack();
+   int initialRefreshCountdown() const;
+ 
+  public:
+   explicit ReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string initialBookPath,
+                           bool suppressInitialBackRelease = false, bool allowFastInitialRefresh = false,
+-                          bool cleanImageBaseOnEntry = false, ReaderOpeningNotice notice = ReaderOpeningNotice::Delayed,
+-                          bool fromBookSelection = false)
+-      : Activity("Reader", renderer, mappedInput),
+-        initialBookPath(std::move(initialBookPath)),
+-        suppressInitialBackRelease(suppressInitialBackRelease),
+-        allowFastInitialRefresh(allowFastInitialRefresh),
+-        cleanImageBaseOnEntry(cleanImageBaseOnEntry),
+-        notice(notice),
+-        fromBookSelection(fromBookSelection) {}
+-  void onEnter() override;
+-  bool isReaderActivity() const override { return true; }
++                          bool cleanImageBaseOnEntry = false, bool keepWakeFrame = false, bool fromBookSelection = false);
++  ~ReaderActivity() override;
++  bool startOpen();
++  bool matchesPath(const std::string& path) const { return initialBookPath == path; }
++  bool isOpenReady() const { return openReady.load(std::memory_order_acquire); }
++  void completeOpen(bool hasSource);
+ };
+diff --git a/test/library_thumbnails/ExtractLibrarySnapshot.py b/test/library_thumbnails/ExtractLibrarySnapshot.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5c14d2ac181e70a4e3c8d9fd3d3af15a23e4645
+--- /dev/null
++++ b/test/library_thumbnails/ExtractLibrarySnapshot.py
+@@ -0,0 +1,11 @@
++from pathlib import Path
++import sys
++s=Path(sys.argv[1]).read_text()
++def body(signature):
++ a=s.index(signature);start=s.index('{',a);end=start+1;depth=1
++ while depth:
++  depth+=(s[end]=='{')-(s[end]=='}');end+=1
++ return s[a:end]
++key=body('uint64_t indexedViewKey(')
++warm=body('  void prepareView()').replace('  void prepareView()', 'void TestScan::prepareView()')
++Path(sys.argv[2]).write_text(key+'\n'+warm+'\n')
