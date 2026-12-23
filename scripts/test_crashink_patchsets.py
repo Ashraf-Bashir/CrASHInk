@@ -23,6 +23,12 @@ class PatchsetsTest(unittest.TestCase):
         self.assertEqual(selected["patch-directory"], "patches-2.0.0")
         self.assertEqual(selected["sdk-commit"], "f7fa9b6871192ea27d8aa37a03beaa749462c3ab")
 
+    def test_stable_210_baseline_is_independent_and_pinned(self):
+        selected = patchsets.resolve("2.1.0")
+        self.assertEqual(selected["commit"], "1a79aeb7d328e44574613245a56668b8608ec906")
+        self.assertEqual(selected["patch-directory"], "patches-2.1.0")
+        self.assertEqual(selected["sdk-commit"], "f588436f25c226d4d9e9de53ab042d1871a885ac")
+
     def test_unfinished_stack_cannot_replace_working_build(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
