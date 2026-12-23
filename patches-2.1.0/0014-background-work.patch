@@ -188,10 +188,18 @@ index fee9c4728a9e2c417b3853d2200a41b79d0e1098..945c0d05e2141564fdc798f65121ea47
  
    state = WebServerActivityState::SHUTTING_DOWN;
 diff --git a/src/activities/reader/ReaderActivity.cpp b/src/activities/reader/ReaderActivity.cpp
-index c4508a3a84db913677d277a0587e54497c9af497..78e9e55e60c0647cdef94ab43358256052da5f95 100644
+index c4508a3a84db913677d277a0587e54497c9af497..e71a62cd7f97d73d3a8a2423f4110af28fa4c50a 100644
 --- a/src/activities/reader/ReaderActivity.cpp
 +++ b/src/activities/reader/ReaderActivity.cpp
-@@ -16,7 +16,6 @@
+@@ -1,6 +1,7 @@
+ #include "ReaderActivity.h"
+ 
+ #include <FsHelpers.h>
++#include <GfxRenderer.h>
+ #include <HalStorage.h>
+ #include <I18n.h>
+ #include <Memory.h>
+@@ -16,7 +17,6 @@
  #include "XtcReaderActivity.h"
  #include "activities/util/BmpViewerActivity.h"
  #include "activities/util/FullScreenMessageActivity.h"
@@ -199,7 +207,7 @@ index c4508a3a84db913677d277a0587e54497c9af497..78e9e55e60c0647cdef94ab433582560
  
  bool ReaderActivity::isXtcFile(const std::string& path) { return FsHelpers::hasXtcExtension(path); }
  
-@@ -29,8 +28,19 @@ static bool isImagePreviewFile(const std::string& path) {
+@@ -29,8 +29,19 @@ static bool isImagePreviewFile(const std::string& path) {
    return FsHelpers::hasBmpExtension(path) || FsHelpers::hasPngExtension(path);
  }
  
@@ -220,7 +228,7 @@ index c4508a3a84db913677d277a0587e54497c9af497..78e9e55e60c0647cdef94ab433582560
  
    const int refreshFrequency = SETTINGS.getRefreshFrequency();
    return refreshFrequency > 1 ? refreshFrequency : 2;
-@@ -49,40 +59,11 @@ ReaderActivity::EpubOpenResult ReaderActivity::loadEpub(const std::string& path)
+@@ -49,40 +60,13 @@ ReaderActivity::EpubOpenResult ReaderActivity::loadEpub(const std::string& path)
      result.failure = Epub::OpenFailure::OutOfMemory;
      return result;
    }
@@ -246,8 +254,11 @@ index c4508a3a84db913677d277a0587e54497c9af497..78e9e55e60c0647cdef94ab433582560
 -  // rebuild stale/missing CSS and need miniz's ~43 KB streaming workspace. The
 -  // panel keeps showing its last image, and the next activity redraws fully.
 -  GfxRenderer::FrameBufferLoan loan(renderer);
++  openPhase.store(Storage.exists((epub->getCachePath() + "/book.bin").c_str()) ? OpenPhase::Cached
++                                                                              : OpenPhase::Indexing);
    const bool loaded = epub->load(
-       true, result.readerSettings.hasSafeModeOverride,
+-      true, result.readerSettings.hasSafeModeOverride,
++      true, result.readerSettings.hasSafeModeOverride || result.readerSettings.readerSettings.embeddedStyle == 0,
        Epub::XLocationLoadMode::Immediate, true);
    if (loaded) epub->ensureOptimizerImageIndex();
 -  loan.end();
@@ -261,7 +272,7 @@ index c4508a3a84db913677d277a0587e54497c9af497..78e9e55e60c0647cdef94ab433582560
    if (loaded) {
      result.epub = std::move(epub);
      result.failure = Epub::OpenFailure::None;
-@@ -153,8 +134,6 @@ void ReaderActivity::goToLibrary(const std::string& fromBookPath) {
+@@ -153,8 +137,6 @@ void ReaderActivity::goToLibrary(const std::string& fromBookPath) {
  
  void ReaderActivity::onGoToEpubReader(std::unique_ptr<Epub> epub,
                                        EpubReaderActivity::BookReaderSettingsData readerSettings) {
@@ -270,7 +281,7 @@ index c4508a3a84db913677d277a0587e54497c9af497..78e9e55e60c0647cdef94ab433582560
    // A retained-frame fast refresh is only supplied by the direct sleep-wake
    // route. The current book is already first in recents, so avoid loading and
    // rewriting that store solely to record the same entry again. Adapted from
-@@ -170,77 +149,47 @@ void ReaderActivity::onGoToBmpViewer(const std::string& path) {
+@@ -170,77 +152,75 @@ void ReaderActivity::onGoToBmpViewer(const std::string& path) {
  }
  
  void ReaderActivity::onGoToXtcReader(std::unique_ptr<Xtc> xtc) {
@@ -292,23 +303,21 @@ index c4508a3a84db913677d277a0587e54497c9af497..78e9e55e60c0647cdef94ab433582560
 -
 -  if (suppressInitialBackRelease) {
 -    mappedInput.suppressNextBackRelease();
--  }
--
--  if (initialBookPath.empty()) {
--    goToLibrary();  // Start from root when entering via Browse
--    return;
--  }
--
--  if (isImagePreviewFile(initialBookPath)) {
--    GUI.drawPopup(renderer, tr(STR_LOADING));
--    onGoToBmpViewer(initialBookPath);
--    return;
 +bool ReaderActivity::startOpen() {
 +  if (suppressInitialBackRelease) mappedInput.suppressNextBackRelease();
 +  imagePreview = isImagePreviewFile(initialBookPath);
 +  if (initialBookPath.empty() || imagePreview) {
 +    openReady.store(true, std::memory_order_release);
 +    return true;
+   }
+-
+-  if (initialBookPath.empty()) {
+-    goToLibrary();  // Start from root when entering via Browse
+-    return;
++  if (isTxtFile(initialBookPath) || isXtcFile(initialBookPath)) {
++    openingFeedback.start(keepWakeFrame ? ReaderOpeningNotice::Disabled : ReaderOpeningNotice::Delayed);
++  } else {
++    openingFeedback.start(ReaderOpeningNotice::DelayedIndexing, keepWakeFrame);
    }
 +  const auto open = [](void* context) {
 +    auto& reader = *static_cast<ReaderActivity*>(context);
@@ -317,6 +326,23 @@ index c4508a3a84db913677d277a0587e54497c9af497..78e9e55e60c0647cdef94ab433582560
 +    vTaskDelete(nullptr);
 +  };
 +  return xTaskCreate(open, "BookOpen", 12288, this, tskIDLE_PRIORITY, nullptr) == pdPASS;
++}
+ 
+-  if (isImagePreviewFile(initialBookPath)) {
+-    GUI.drawPopup(renderer, tr(STR_LOADING));
+-    onGoToBmpViewer(initialBookPath);
+-    return;
++// Only the foreground task may paint. The worker publishes the cache decision
++// without touching the displayed page or the source activity's framebuffer.
++void ReaderActivity::showOpeningFeedback() {
++  const auto phase = openPhase.load();
++  if (phase == OpenPhase::Waiting || keepWakeFrame || openingFeedback.hasDrawnOpeningNotice()) return;
++  RenderLock lock(RenderLock::Mode::Try);
++  if (!lock.ownsLock()) return;
++  if (phase == OpenPhase::Cached ? openingFeedback.showCachedEpubLoading(renderer)
++                                 : openingFeedback.showIndexing(renderer)) {
++    allowFastInitialRefresh = false;
+   }
 +}
  
 -  currentBookPath = initialBookPath;
@@ -371,12 +397,22 @@ index c4508a3a84db913677d277a0587e54497c9af497..78e9e55e60c0647cdef94ab433582560
 +  if (imagePreview) return onGoToBmpViewer(initialBookPath);
 +  if (xtcOpen) return onGoToXtcReader(std::move(xtcOpen));
 +  if (txtOpen) return onGoToTxtReader(std::move(txtOpen));
++  if (epubOpen.failure == Epub::OpenFailure::OutOfMemory) {
++    // Retry once after the async task has relinquished the book. Lending
++    // display RAM while a previous activity is still rendering is unsafe.
++    RenderLock lock;
++    openingFeedback.showIndexing(renderer);
++    GfxRenderer::FrameBufferLoan loan(renderer);
++    epubOpen = loadEpub(initialBookPath);
++    allowFastInitialRefresh = false;
++  }
 +  if (epubOpen.epub) return onGoToEpubReader(std::move(epubOpen.epub), std::move(epubOpen.readerSettings));
 +  if (!isTxtFile(initialBookPath) && !isXtcFile(initialBookPath)) queueEpubOpenAlert(epubOpen.failure);
 +  if (!hasSource) onGoHome();
++  else activityManager.requestUpdate();
 +}
 diff --git a/src/activities/reader/ReaderActivity.h b/src/activities/reader/ReaderActivity.h
-index 8669518fdab6304fa39a351934ccbef3915e84de..ad7bfe106e732a292f613335768a26d55f73b382 100644
+index 8669518fdab6304fa39a351934ccbef3915e84de..37768eddce1b556965bb308fb4e0a6d755dde979 100644
 --- a/src/activities/reader/ReaderActivity.h
 +++ b/src/activities/reader/ReaderActivity.h
 @@ -1,4 +1,5 @@
@@ -385,7 +421,7 @@ index 8669518fdab6304fa39a351934ccbef3915e84de..ad7bfe106e732a292f613335768a26d5
  #include <memory>
  
  #include "EpubReaderActivity.h"
-@@ -17,13 +18,17 @@ class ReaderActivity final : public Activity {
+@@ -17,13 +18,19 @@ class ReaderActivity final : public Activity {
    };
  
    std::string initialBookPath;
@@ -402,12 +438,14 @@ index 8669518fdab6304fa39a351934ccbef3915e84de..ad7bfe106e732a292f613335768a26d5
 +  std::unique_ptr<Xtc> xtcOpen;
 +  std::unique_ptr<Txt> txtOpen;
 +  std::atomic<bool> openReady{false};
++  enum class OpenPhase : uint8_t { Waiting, Cached, Indexing };
++  std::atomic<OpenPhase> openPhase{OpenPhase::Waiting};
 +  bool imagePreview = false;
 +  void prepareBook();
    EpubOpenResult loadEpub(const std::string& path);
    static std::unique_ptr<Xtc> loadXtc(const std::string& path);
    static std::unique_ptr<Txt> loadTxt(const std::string& path);
-@@ -38,21 +43,15 @@ class ReaderActivity final : public Activity {
+@@ -38,21 +45,16 @@ class ReaderActivity final : public Activity {
    void onGoToBmpViewer(const std::string& path);
    void queueEpubOpenAlert(Epub::OpenFailure failure);
  
@@ -431,6 +469,7 @@ index 8669518fdab6304fa39a351934ccbef3915e84de..ad7bfe106e732a292f613335768a26d5
 +                          bool cleanImageBaseOnEntry = false, bool keepWakeFrame = false, bool fromBookSelection = false);
 +  ~ReaderActivity() override;
 +  bool startOpen();
++  void showOpeningFeedback();
 +  bool matchesPath(const std::string& path) const { return initialBookPath == path; }
 +  bool isOpenReady() const { return openReady.load(std::memory_order_acquire); }
 +  void completeOpen(bool hasSource);

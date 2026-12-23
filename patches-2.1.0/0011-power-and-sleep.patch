@@ -77,6 +77,19 @@ index 9d28efea100c0b753703df066ec38c2a06b6ac64..6cdc400983831eca9f165a96dfc20bab
                                    CrossPointState::BOOT_RECENT_COUNT, APP_STATE.recentBootPos, APP_STATE.recentBootFill,
                                    std::min(APP_STATE.recentBootFill, CrossPointState::BOOT_RECENT_COUNT), selection)) {
        return false;
+diff --git a/src/activities/boot_sleep/ChargingBookPreparation.cpp b/src/activities/boot_sleep/ChargingBookPreparation.cpp
+index 0ba2b5736c25c3f00fbd2af1dff85f1739e87907..e574546f0c664bdd79244ec2b2abc8b50b687a8a 100644
+--- a/src/activities/boot_sleep/ChargingBookPreparation.cpp
++++ b/src/activities/boot_sleep/ChargingBookPreparation.cpp
+@@ -53,7 +53,7 @@ bool restoreFrameSnapshot(GfxRenderer& renderer) {
+ 
+ ChargingBookPreparation::ChargingBookPreparation(bool (*powerProbe)())
+     : powerPresent(powerProbe),
+-#if FREEINK_DEVICE_PICCO
++#if FREEINK_DEVICE_PICCO || FREEINK_DEVICE_X4PRO
+       shortWake(true),
+ #else
+       shortWake(SETTINGS.shortPowerPressWakes()),
 diff --git a/src/activities/boot_sleep/ImageFolderIndex.cpp b/src/activities/boot_sleep/ImageFolderIndex.cpp
 index bb09e5dc49f67dd129f7353a80e1c4bd6246fb49..6d8a9acba81924e037d6fce3b2544d6ca884635c 100644
 --- a/src/activities/boot_sleep/ImageFolderIndex.cpp
@@ -985,23 +998,24 @@ index 07a41b30cd4b5c5b4741a8702e75c309d5e659b3..83f0be79a14e2f32ccb4bf6ac34733f5
 +gtest_discover_tests(SleepEntryTest)
 diff --git a/test/sleep_wake_policy/ExtractSleepEntry.py b/test/sleep_wake_policy/ExtractSleepEntry.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..829cac09634f65bca507ac8ec137ddd799845617
+index 0000000000000000000000000000000000000000..9189028bcc3ddb1e03fe99c51896ea3537ae4eab
 --- /dev/null
 +++ b/test/sleep_wake_policy/ExtractSleepEntry.py
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,8 @@
 +from pathlib import Path
 +import sys
 +source, output = map(Path, sys.argv[1:])
 +text = source.read_text()
-+start = text.index('void enterDeepSleep(bool fromTimeout) {')
++start = text.index('static void sleepWithChargingPreparation(SleepRequest request) {')
 +end = text.index('\nvoid silentRestartAfterReadestAutoSync', start)
-+output.write_text(text[start:end])
++entry = text.index('void enterDeepSleep(bool fromTimeout) {')
++output.write_text(text[start:end] + text[entry:text.index('\nvoid setupDisplayAndFonts(', entry)])
 diff --git a/test/sleep_wake_policy/SleepEntryTest.cpp b/test/sleep_wake_policy/SleepEntryTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e6fea35f75839bc7db1707000ee49dcd65fa20cc
+index 0000000000000000000000000000000000000000..2b70df1982d30f1fe1da3f4d3242028a3905483f
 --- /dev/null
 +++ b/test/sleep_wake_policy/SleepEntryTest.cpp
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,154 @@
 +#include <gtest/gtest.h>
 +#include <algorithm>
 +#include <optional>
@@ -1024,6 +1038,7 @@ index 0000000000000000000000000000000000000000..e6fea35f75839bc7db1707000ee49dcd
 +  void startButtonCapture() { events.push_back("restart buttons"); }
 +} gpio;
 +struct State {
++  std::string chargePreparationFolder;
 +  bool lastSleepFromReader = false, showBootScreen = true;
 +  bool quickLockResumePending = false, quickLockRestoreFrontlight = false;
 +  void saveToFile() { events.push_back("save"); }
@@ -1033,23 +1048,59 @@ index 0000000000000000000000000000000000000000..e6fea35f75839bc7db1707000ee49dcd
 +  bool usesQuickResumeSleep(bool) { return quick; }
 +  bool shouldTrackReadingStats() { return false; }
 +} SETTINGS;
++enum class SleepTrigger { PowerButton, Timeout, CableBoot };
++struct SleepRequest {
++  SleepTrigger trigger;
++  bool isCableBoot() const { return trigger == SleepTrigger::CableBoot; }
++  bool allowsTimeoutQuickResume() const { return trigger == SleepTrigger::Timeout; }
++};
++struct SleepSyncBook { std::string path; };
++bool requestedWake = false, autoSync = false;
++std::optional<bool> sleepAfterHighlightWrite;
++namespace highlightWrite { bool busy() { return false; } }
++struct ChargingBookPreparation {
++  static bool hasExternalPower() { return true; }
++  bool pollWake() { return requestedWake; }
++  bool finishWake() { return requestedWake; }
++};
++struct { void arm() { events.push_back("arm wake"); } } usbSleepWakeToken;
++struct { void restart() { events.push_back("restart"); } } ESP;
++bool deviceSupportsChargePreparation() { return true; }
++struct {
++  bool getSyncOnSleep() { return true; }
++  bool hasCredentials() { return true; }
++} KOREADER_STORE;
++void runSleepSync(const SleepSyncBook& book, bool = false) {
++  if (!book.path.empty()) events.push_back("sync");
++}
 +struct ActivityManager {
 +  bool isReaderActivity() { return true; }
 +  std::string getCurrentBookPath() { return "/book.epub"; }
 +  bool requestUpdateAndWait() { return true; }
-+  bool goToSleep(bool) { events.push_back("sleep screen"); return false; }
++  bool goToSleep(SleepRequest, ChargingBookPreparation* preparation, SleepSyncBook* book,
++                 void (*before)(const SleepSyncBook&)) {
++    events.push_back("sleep screen");
++    if (book) book->path = "/book.epub";
++    if (preparation && !requestedWake) {
++      if (before && book) { before(*book); book->path.clear(); }
++      events.push_back("prepare");
++    }
++    return false;
++  }
 +  void goHome() { events.push_back("home"); }
 +} activityManager;
 +struct Light {
-+  void setOn(bool) { events.push_back("light off"); }
++  void setOutputSuspended(bool) { events.push_back("light off"); }
 +  void prepareForDeepSleep() { events.push_back("light sleep"); }
 +} Frontlight;
 +struct Clock { bool isAvailable() { return false; } } halClock;
 +struct StorageType {
++  bool ready() { return true; }
 +  bool exists(const char*) { return false; }
 +  void remove(const char*) {}
 +  bool shutdown() { events.push_back("storage shutdown"); return storageOk; }
 +} Storage;
++bool stopStorageForSleep() { return Storage.shutdown(); }
 +struct Display { void deepSleep() { events.push_back("display sleep"); } } display;
 +struct Token { void save(bool) {} } libraryScanSleepToken;
 +namespace library { bool libraryIndexNeedsRefresh() { return false; } }
@@ -1070,8 +1121,8 @@ index 0000000000000000000000000000000000000000..e6fea35f75839bc7db1707000ee49dcd
 +void saveSleepFrameBuffer() { events.push_back("save frame"); }
 +bool getCurrentLocalReadingStatsDateTime(ReadingStatsDateTime&) { return false; }
 +bool backupGlobalStats(bool) { return true; }
-+bool shouldReadestAutoSync(const std::string&) { return false; }
-+void silentRestartToReadestAutoSync(ReadestAutoSync::Mode, const std::string&, bool) {}
++bool shouldReadestAutoSync(const std::string&) { return autoSync; }
++void silentRestartToReadestAutoSync(ReadestAutoSync::Mode, const std::string&, bool) { events.push_back("readest"); }
 +void queueStorageSaveAlert() { events.push_back("save error"); }
 +void putTiltSensorToSleepForDeepSleep() {}
 +void mirrorWakeShortPressToNvs() { events.push_back("wake policy saved"); }
@@ -1100,6 +1151,24 @@ index 0000000000000000000000000000000000000000..e6fea35f75839bc7db1707000ee49dcd
 +  EXPECT_EQ(std::count(events.begin(), events.end(), "hardware sleep"), 0);
 +  EXPECT_EQ(std::count(events.begin(), events.end(), "restart buttons"), 1);
 +  EXPECT_EQ(events.back(), "home");
++}
++
++TEST(SleepEntry, ChargingSyncOnceAndWakePreemptsReadest) {
++  storageOk = true;
++  APP_STATE.chargePreparationFolder = "/books";
++  autoSync = true;
++  events.clear();
++  enterDeepSleep(false);
++  EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 1);
++  EXPECT_LT(std::find(events.begin(), events.end(), "sync"), std::find(events.begin(), events.end(), "prepare"));
++  EXPECT_EQ(std::count(events.begin(), events.end(), "readest"), 1);
++  events.clear();
++  requestedWake = true;
++  enterDeepSleep(false);
++  EXPECT_EQ(std::count(events.begin(), events.end(), "readest"), 0);
++  EXPECT_EQ(events.back(), "restart");
++  requestedWake = autoSync = false;
++  APP_STATE.chargePreparationFolder.clear();
 +}
 diff --git a/test/sleep_wake_policy/SleepWakePolicyTest.cpp b/test/sleep_wake_policy/SleepWakePolicyTest.cpp
 index 027d0179a3b9880b500f5506c0522f81c5c04abd..2390b5e1f5abfc8276f666d1339ab86452b63c53 100644
