@@ -2318,10 +2318,10 @@ index 0000000000000000000000000000000000000000..1b2492aaf6d559808edf788f60f7e6d2
 +};
 diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..b99883a28712f2e9389e6245cc7465deb1a958a3
+index 0000000000000000000000000000000000000000..8083a1d5dae4a258221cd394b9ff45880ba87ebb
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.cpp
-@@ -0,0 +1,2060 @@
+@@ -0,0 +1,2074 @@
 +#include "ReadestSyncActivity.h"
 +
 +#include <ArduinoJson.h>
@@ -2835,32 +2835,35 @@ index 0000000000000000000000000000000000000000..b99883a28712f2e9389e6245cc7465de
 +void ReadestSyncActivity::applyAutomatic() {
 +  using namespace readest;
 +  pendingCount = review.deferred() + unfittedChanges;
-+  // Count both directions before filtering. A truncated plan cannot prove
-+  // a small batch, so it must never auto-delete a partial set.
-+  const auto removals = review.summary(ReviewGroup::Delete);
-+  const size_t count = review.deferred() ? Options::BulkDelete : removals.count;
-+  const bool unresolvedRemoval = removals.deleteReadest &&
-+      !READEST_STORE.options.mayApply(Change::DeleteOnReadest, readestCopyMissing || unfittedChanges, count);
++  const bool manual = !sleepMode;
 +  const auto& options = READEST_STORE.options;
-+  // Filter after checking for paired edits, even if deletes are disabled.
-+  review.retain([&](const auto& row) { return options.mode(row.kind) != Mode::Off; });
++  const auto enabled = [&](const auto& row) { return options.mode(row.kind) != Mode::Off; };
++  const bool hasRemoteRemoval = review.summary(ReviewGroup::Delete).deleteReadest != 0;
++  review.retain(enabled);
++  // Count enabled deletions in both directions. Never auto-delete from
++  // a truncated snapshot, even when only a few removals fit.
++  const auto removals = review.summary(ReviewGroup::Delete).count;
++  const size_t count = review.deferred() ? 0 : removals;
++  const bool unresolvedRemoval = hasRemoteRemoval &&
++      !options.mayApply(Change::DeleteOnReadest, readestCopyMissing || unfittedChanges, count, manual);
 +  for (size_t i = 0; i < review.size(); ++i) {
 +    const auto kind = review.at(i).kind;
-+    const auto mode = options.mode(kind);
-+    // Never use an approximate location or guess which of two edits wins.
 +    const bool position = kind == Change::PositionToDevice || kind == Change::PositionToReadest;
-+    const bool conflict = position ? reviewPosition.estimatedDestination || readestCopyMissing :
-+        (conflictingColors && (kind == Change::RecolorOnDevice || kind == Change::RecolorOnReadest)) ||
-+        ((unresolvedRemoval || unfittedChanges) && kind == Change::AddToReadest) || readestCopyMissing;
-+    const bool incomplete = kind == Change::DeleteOnReadest && unfittedChanges;
-+    if (!options.mayApply(kind, conflict || incomplete || review.at(i).uncertain, count)) {
++    // Manual sync accepts the proposed color and position. Never guess a
++    // missing book or ambiguous highlight, or split paired replacements.
++    const bool conflict = !manual && (position ? reviewPosition.estimatedDestination :
++        conflictingColors && (kind == Change::RecolorOnDevice || kind == Change::RecolorOnReadest));
++    const bool unsafe = readestCopyMissing || review.at(i).uncertain ||
++        ((unresolvedRemoval || unfittedChanges) && kind == Change::AddToReadest) ||
++        (kind == Change::DeleteOnReadest && unfittedChanges);
++    if (!options.mayApply(kind, conflict || unsafe, count, manual)) {
 +      review.toggle(i);
-+      if (mode != Mode::Off) ++pendingCount;
++      ++pendingCount;
 +    }
 +  }
 +  if (!remainingMs()) { fail(tr(STR_READEST_SYNC_FAILED)); return; }
-+  const bool interactive = !sleepMode || openingBook();
-+  const bool prompt = interactive && review.selected() < review.size();
++  const bool prompt = manual ? removals >= Options::ManualBulkDelete :
++                               openingBook() && review.selected() < review.size();
 +  if (review.selected()) {
 +    reviewAfterApply = prompt;
 +    applyingAutomatically = true;
@@ -2871,12 +2874,23 @@ index 0000000000000000000000000000000000000000..b99883a28712f2e9389e6245cc7465de
 +    // Automatic writes invalidate the snapshot, including local clipping ordinals.
 +    // Rebuild once and never apply a fresh change without another decision.
 +    if (!planChanges(reviewBook)) return;
-+    review.retain([&](const auto& row) { return options.mode(row.kind) != Mode::Off; });
++    review.retain(enabled);
 +  } else if (!prompt) {
 +    syncSummary = pendingCount ? formatCount(tr(STR_READEST_REVIEW_UNAVAILABLE_FORMAT), pendingCount)
 +                               : tr(STR_READEST_REVIEW_NO_CHANGES);
 +    finishPositionSync({});
 +    return;
++  }
++  if (manual) {
++    // Keep unavailable rows pending without asking for unrelated approvals.
++    const auto before = review.size();
++    review.retain([](const auto& row) { return groupFor(row.kind) == ReviewGroup::Delete; });
++    unfittedChanges += before - review.size();
++    if (review.size() < Options::ManualBulkDelete) {
++      pendingCount = review.size() + review.deferred() + unfittedChanges;
++      finishPositionSync({});
++      return;
++    }
 +  }
 +  pendingCount = review.size() + review.deferred() + unfittedChanges;
 +  if (!review.size()) { finishPositionSync({}); return; }
@@ -5532,10 +5546,10 @@ index 0000000000000000000000000000000000000000..c5f802f1060c00cdec4c53bdd6c13fac
 +}  // namespace readest
 diff --git a/src/readest/ReadestAutomation.h b/src/readest/ReadestAutomation.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..7bebd1be5eef8ea013c0e4793581e6a3c135c3e8
+index 0000000000000000000000000000000000000000..6355e3c9eec98525adf668cf1a83bc727ee11dad
 --- /dev/null
 +++ b/src/readest/ReadestAutomation.h
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,86 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -5581,9 +5595,11 @@ index 0000000000000000000000000000000000000000..7bebd1be5eef8ea013c0e4793581e6a3
 +    }
 +  }
 +  static constexpr size_t BulkDelete = 7;
-+  bool mayApply(Change kind, bool uncertain, size_t deletionCount = BulkDelete) const {
-+    if (groupFor(kind) == ReviewGroup::Delete && (!deletionCount || deletionCount >= BulkDelete)) return false;
-+    return !uncertain && mode(kind) == Mode::Automatic;
++  static constexpr size_t ManualBulkDelete = 8;
++  bool mayApply(Change kind, bool uncertain, size_t deletionCount = 0, bool manual = false) const {
++    const auto limit = manual ? ManualBulkDelete : BulkDelete;
++    if (groupFor(kind) == ReviewGroup::Delete && (!deletionCount || deletionCount >= limit)) return false;
++    return !uncertain && (manual ? mode(kind) != Mode::Off : mode(kind) == Mode::Automatic);
 +  }
 +  bool hasAnnotations() const { return adds != Mode::Off || edits != Mode::Off || deletes != Mode::Off; }
 +};
@@ -8090,10 +8106,10 @@ index 0000000000000000000000000000000000000000..df5c91080842144103b4897cc452ab88
 +    source[source.index("void ReadestSyncActivity::applyAutomatic()"):source.index("void ReadestSyncActivity::finishPositionSync(")])
 diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..354369076a8b36a9abc43a72b44209898685bce8
+index 0000000000000000000000000000000000000000..fc694ff816393352892c7f42dda97e9e859a657d
 --- /dev/null
 +++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,503 @@
 +#include "ReadestClient.h"
 +#include "ReadestAutomation.h"
 +#include "ReadestHighlightColor.h"
@@ -8282,7 +8298,7 @@ index 0000000000000000000000000000000000000000..354369076a8b36a9abc43a72b4420989
 +  void finishPositionSync(std::string) { state = DONE; }
 +  void requestUpdate(bool) {}
 +  void applyReview() {
-+    assert(applyingAutomatically && review.selectedDeletions() < 7);
++    assert(applyingAutomatically && review.selectedDeletions() < (sleepMode ? 7U : 8U));
 +    applied += review.selected();
 +    if (!reviewAfterApply) state = DONE;
 +  }
@@ -8340,9 +8356,10 @@ index 0000000000000000000000000000000000000000..354369076a8b36a9abc43a72b4420989
 +          batch.review.add(i % 2 ? Change::DeleteOnReadest : Change::DeleteOnDevice, i, i, 0, "linked");
 +        batch.review.add(Change::AddToDevice, 12, 12, 0, "safe import");
 +        batch.applyAutomatic();
-+        assert(batch.applied == (n < 7 ? n + 1 : 1));
-+        assert(batch.pendingCount == (n < 7 ? 0 : n));
-+        if (n >= 7 && mode != 2) assert(batch.state == batch.REVIEWING && !batch.review.selectedDeletions());
++        const unsigned limit = mode ? 7 : 8;
++        assert(batch.applied == (n < limit ? n + 1 : 1));
++        assert(batch.pendingCount == (n < limit ? 0 : n));
++        if (n >= limit && mode != 2) assert(batch.state == batch.REVIEWING && !batch.review.selectedDeletions());
 +        else assert(batch.state == batch.DONE);
 +      }
 +    }
@@ -8350,6 +8367,32 @@ index 0000000000000000000000000000000000000000..354369076a8b36a9abc43a72b4420989
 +    manual.review.add(Change::AddToReadest, 0, 0, 0, "safe upload");
 +    manual.applyAutomatic();
 +    assert(manual.state == manual.DONE && manual.applied == 1 && !manual.pendingCount);
++    auto& settings = READEST_STORE.options;
++    settings.adds = settings.deletes = settings.edits = settings.position = Mode::Review;
++    ReadestSyncActivity mixed;
++    mixed.conflictingColors = mixed.reviewPosition.estimatedDestination = true;
++    mixed.review.add(Change::PositionToDevice, 0, 0, 0, "position");
++    mixed.review.add(Change::RecolorOnDevice, 0, 0, 0, "color");
++    mixed.review.add(Change::AddToDevice, 1, 1, 0, "import");
++    mixed.review.add(Change::DeleteOnReadest, 2, 2, 0, "linked");
++    mixed.applyAutomatic();
++    assert(mixed.state == mixed.DONE && mixed.applied == 4 && settings.deletes == Mode::Review);
++    ReadestSyncActivity bulk;
++    for (unsigned i = 0; i < 8; ++i) bulk.review.add(Change::DeleteOnDevice, i, i, 0, "linked");
++    bulk.review.add(Change::AddToReadest, 10, 10, 0, "ambiguous");
++    bulk.review.flagLastUncertain();
++    bulk.review.add(Change::AddToDevice, 11, 11, 0, "import");
++    bulk.applyAutomatic();
++    assert(bulk.state == bulk.REVIEWING && bulk.applied == 1 && bulk.review.size() == 8);
++    assert(bulk.pendingCount == 9 && !bulk.review.selected());
++    settings.deletes = Mode::Off;
++    ReadestSyncActivity disabled;
++    disabled.review.add(Change::DeleteOnDevice, 1, 1, 0, "disabled");
++    disabled.review.add(Change::AddToReadest, 2, 2, 0, "ambiguous");
++    disabled.review.flagLastUncertain();
++    disabled.applyAutomatic();
++    assert(disabled.state == disabled.DONE && !disabled.applied && disabled.pendingCount == 1);
++    settings = Options{};
 +    ReadestSyncActivity pending;
 +    pending.sleepMode = pending.opening = true;
 +    pending.review.add(Change::AddToReadest, 0, 0, 0, "ambiguous");
