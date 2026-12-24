@@ -2318,10 +2318,10 @@ index 0000000000000000000000000000000000000000..1b2492aaf6d559808edf788f60f7e6d2
 +};
 diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7494436bd0a28bc10cf71ce10efdba097fd8cfe7
+index 0000000000000000000000000000000000000000..b99883a28712f2e9389e6245cc7465deb1a958a3
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.cpp
-@@ -0,0 +1,2056 @@
+@@ -0,0 +1,2060 @@
 +#include "ReadestSyncActivity.h"
 +
 +#include <ArduinoJson.h>
@@ -2835,9 +2835,12 @@ index 0000000000000000000000000000000000000000..7494436bd0a28bc10cf71ce10efdba09
 +void ReadestSyncActivity::applyAutomatic() {
 +  using namespace readest;
 +  pendingCount = review.deferred() + unfittedChanges;
-+  // A local text edit may appear as removal plus addition. Do not silently
-+  // create a duplicate while its old linked text is awaiting review.
-+  const bool unresolvedRemoval = review.summary(ReviewGroup::Delete).deleteReadest != 0;
++  // Count both directions before filtering. A truncated plan cannot prove
++  // a small batch, so it must never auto-delete a partial set.
++  const auto removals = review.summary(ReviewGroup::Delete);
++  const size_t count = review.deferred() ? Options::BulkDelete : removals.count;
++  const bool unresolvedRemoval = removals.deleteReadest &&
++      !READEST_STORE.options.mayApply(Change::DeleteOnReadest, readestCopyMissing || unfittedChanges, count);
 +  const auto& options = READEST_STORE.options;
 +  // Filter after checking for paired edits, even if deletes are disabled.
 +  review.retain([&](const auto& row) { return options.mode(row.kind) != Mode::Off; });
@@ -2849,7 +2852,8 @@ index 0000000000000000000000000000000000000000..7494436bd0a28bc10cf71ce10efdba09
 +    const bool conflict = position ? reviewPosition.estimatedDestination || readestCopyMissing :
 +        (conflictingColors && (kind == Change::RecolorOnDevice || kind == Change::RecolorOnReadest)) ||
 +        ((unresolvedRemoval || unfittedChanges) && kind == Change::AddToReadest) || readestCopyMissing;
-+    if (!options.mayApply(kind, conflict || review.at(i).uncertain)) {
++    const bool incomplete = kind == Change::DeleteOnReadest && unfittedChanges;
++    if (!options.mayApply(kind, conflict || incomplete || review.at(i).uncertain, count)) {
 +      review.toggle(i);
 +      if (mode != Mode::Off) ++pendingCount;
 +    }
@@ -4756,10 +4760,10 @@ index 0000000000000000000000000000000000000000..44b8c0c72511a2b24824c2705532acc5
 +};
 diff --git a/src/activities/settings/ReadestSettingsActivity.cpp b/src/activities/settings/ReadestSettingsActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..626b6cc34f40cbc63b0799d6c89cb7b6ebfc5370
+index 0000000000000000000000000000000000000000..76867500c81d68eb577132e77087ccc2e1b0fc61
 --- /dev/null
 +++ b/src/activities/settings/ReadestSettingsActivity.cpp
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,454 @@
 +#include "ReadestSettingsActivity.h"
 +
 +#include <GfxRenderer.h>
@@ -5041,7 +5045,7 @@ index 0000000000000000000000000000000000000000..626b6cc34f40cbc63b0799d6c89cb7b6
 +  }
 +  if (page == Page::History || page == Page::Pending || page == Page::Recent) {
 +    for (const auto& row : journal.history) {
-+      if (page == Page::Pending && (journal.latest(row.path) != &row || row.status == readest::Status::Synced)) continue;
++      if (page == Page::Pending && journal.pendingEntry(row.path) != &row) continue;
 +      auto detail = dateLabel(row.timestamp) + "  ";
 +      if (row.sleep) detail += std::string(tr(STR_SLEEP)) + "  ";
 +      detail += statusLabel(row.status);
@@ -5081,12 +5085,30 @@ index 0000000000000000000000000000000000000000..626b6cc34f40cbc63b0799d6c89cb7b6
 +  if (page == Page::When) {
 +    bool* flags[] = {&o.sleep, &o.wake, &o.open, &o.close};
 +    if (!selectedIndex) o.initial = static_cast<readest::Initial>((static_cast<int>(o.initial) + 1) % 4);
-+    else *flags[selectedIndex - 1] = !*flags[selectedIndex - 1];
++    else if (selectedIndex == 1 && !SETTINGS.readestAutoSync) {
++      // The row represents effective sleep sync, including the master gate.
++      // An explicit tap enables both. Never turn either on just by upgrading.
++      o.sleep = true;
++      if (!READEST_STORE.saveToFile()) { o = old; notice = tr(STR_RDS_FAILED); requestUpdate(); return; }
++      if (!READEST_STORE.hasCredentials()) {
++        enableAutoSyncAfterCredentials = true;
++        askEmail();
++        return;
++      }
++      SETTINGS.readestAutoSync = 1;
++      if (!SETTINGS.saveToFile()) {
++        SETTINGS.readestAutoSync = 0;
++        o = old;
++        READEST_STORE.saveToFile();
++        notice = tr(STR_RDS_FAILED);
++      } else notice.clear();
++      requestUpdate();
++      return;
++    } else *flags[selectedIndex - 1] = !*flags[selectedIndex - 1];
 +  } else if (page == Page::What) {
 +    readest::Mode* modes[] = {&o.position, &o.adds, &o.edits, &o.deletes};
 +    auto& mode = *modes[selectedIndex];
 +    mode = static_cast<readest::Mode>((static_cast<int>(mode) + 1) % 3);
-+    if (selectedIndex == 3 && mode == readest::Mode::Automatic) mode = readest::Mode::Review;
 +  } else if (!selectedIndex) o.direction = static_cast<readest::Direction>((static_cast<int>(o.direction) + 1) % 3);
 +  else if (selectedIndex == 1) o.battery = o.battery >= 50 ? 0 : o.battery + 10;
 +  else o.seconds = o.seconds == 30 ? 60 : o.seconds == 60 ? 120 : o.seconds == 120 ? 15 : 30;
@@ -5118,7 +5140,7 @@ index 0000000000000000000000000000000000000000..626b6cc34f40cbc63b0799d6c89cb7b6
 +    values[ROW_LAST] = dateLabel(journal.lastSuccess);
 +    unsigned pending = 0;
 +    for (const auto& row : journal.history)
-+      if (journal.latest(row.path) == &row && row.status != readest::Status::Synced)
++      if (journal.pendingEntry(row.path) == &row)
 +        pending += std::max(1U, static_cast<unsigned>(row.pending));
 +    values[ROW_PENDING] = std::to_string(pending);
 +  } else if (page == Page::When) {
@@ -5130,6 +5152,7 @@ index 0000000000000000000000000000000000000000..626b6cc34f40cbc63b0799d6c89cb7b6
 +    const char* modes[] = {tr(STR_RDS_AUTO),tr(STR_RDS_REVIEW),tr(STR_OFF)};
 +    const readest::Mode fields[] = {o.position, o.adds, o.edits, o.deletes};
 +    for (int i = 0; i < n; ++i) values[i] = modes[static_cast<int>(fields[i])];
++    if (o.deletes == readest::Mode::Automatic) values[3] += " (<7)";
 +  } else if (page == Page::More) {
 +    labels = moreRows;
 +    const char* directions[] = {tr(STR_RDS_BIDIRECTIONAL),tr(STR_RDS_PULL),tr(STR_RDS_PUSH)};
@@ -5150,7 +5173,8 @@ index 0000000000000000000000000000000000000000..626b6cc34f40cbc63b0799d6c89cb7b6
 +    } else if (page == Page::When && i > 0) {
 +      const bool flags[] = {o.sleep, o.wake, o.open, o.close};
 +      item.toggle = true;
-+      item.toggleChecked = flags[i - 1];
++      item.toggleChecked = flags[i - 1] && (i != 1 || SETTINGS.readestAutoSync);
++      if (i == 1 && !SETTINGS.readestAutoSync && notice.empty()) item.subtitle = tr(STR_RDS_MASTEROFF);
 +    }
 +    item.actionValue = static_cast<int16_t>(i);
 +  }
@@ -5356,10 +5380,10 @@ index efe31be18e3c5e576378830ade7493a7f63ef739..b795460d2eb9aacb62430594d0a7baef
    renderer.drawRect(boxX, boxY, touchStatusIconSize, touchStatusIconSize, !darkMode);
 diff --git a/src/readest/ReadestAutomation.cpp b/src/readest/ReadestAutomation.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..c23bd2a514edab8a8fb990c801c595b20233b006
+index 0000000000000000000000000000000000000000..c5f802f1060c00cdec4c53bdd6c13facd8385d0c
 --- /dev/null
 +++ b/src/readest/ReadestAutomation.cpp
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,146 @@
 +#include "ReadestAutomation.h"
 +#include <Arduino.h>
 +#include <Logging.h>
@@ -5417,12 +5441,17 @@ index 0000000000000000000000000000000000000000..c23bd2a514edab8a8fb990c801c595b2
 +
 +bool eligible(const std::string& path, Event event) {
 +  if (path.empty() || !FsHelpers::hasEpubExtension(path)) return false;
++  // An intentional opt-out is not a failed sync. Avoid opening the book,
++  // rewriting the journal or displacing a pending review on every sleep.
++  if (event == Event::Sleep && !SETTINGS.readestAutoSync) return false;
 +  const auto skip = [&](Status why) {
 +    if (event == Event::Sleep) record(path, why, 0, true);
 +    return false;
 +  };
 +  const bool account = READEST_STORE.hasCredentials();
-+  if (!SETTINGS.readestAutoSync) return account && skip(Status::MasterOff);
++  if (!SETTINGS.readestAutoSync) return false;
++  // hasCredentials() above loads the persisted options on a cold boot.
++  if (event == Event::Sleep && !READEST_STORE.options.sleep) return false;
 +  if (!account) return skip(Status::NoAccount);
 +  if (!Storage.exists(path.c_str()) || RecentBookProgress::hasResetEpubProgress(path)) return skip(Status::Unavailable);
 +  const auto& opt = READEST_STORE.options;
@@ -5455,7 +5484,9 @@ index 0000000000000000000000000000000000000000..c23bd2a514edab8a8fb990c801c595b2
 +  return result;
 +}
 +const LogEntry* Journal::latest(const std::string& path) const {
-+  for (const auto& entry : history) if (entry.path == path) return &entry;
++  for (const auto& entry : history) {
++    if (entry.path == path && entry.status != Status::MasterOff && entry.status != Status::SleepOff) return &entry;
++  }
 +  return nullptr;
 +}
 +const char* Journal::badge(const std::string& path) const {
@@ -5471,7 +5502,8 @@ index 0000000000000000000000000000000000000000..c23bd2a514edab8a8fb990c801c595b2
 +  const auto now = std::time(nullptr);
 +  const uint32_t stamp = now > 1600000000 ? static_cast<uint32_t>(now) : 0;
 +  if (!log.history.empty() && log.history.front().path == path && log.history.front().status == Status::Running) {
-+    sleep |= log.history.front().sleep;
++    // A new attempt after an interrupted sleep must keep its own trigger.
++    if (status != Status::Running) sleep |= log.history.front().sleep;
 +    log.history.erase(log.history.begin());
 +  }
 +  log.history.insert(log.history.begin(), {path, status, stamp, pending, sleep});
@@ -5500,10 +5532,10 @@ index 0000000000000000000000000000000000000000..c23bd2a514edab8a8fb990c801c595b2
 +}  // namespace readest
 diff --git a/src/readest/ReadestAutomation.h b/src/readest/ReadestAutomation.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..66c283ec02c39b51ab6aa80f02fe9349f2b2c038
+index 0000000000000000000000000000000000000000..7bebd1be5eef8ea013c0e4793581e6a3c135c3e8
 --- /dev/null
 +++ b/src/readest/ReadestAutomation.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,84 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -5522,7 +5554,7 @@ index 0000000000000000000000000000000000000000..66c283ec02c39b51ab6aa80f02fe9349
 +struct Options {
 +  Initial initial = Initial::DownloadOrOpen;
 +  bool sleep = true, close = true, open = false, wake = false;
-+  Mode position = Mode::Automatic, adds = Mode::Automatic, edits = Mode::Automatic, deletes = Mode::Review;
++  Mode position = Mode::Automatic, adds = Mode::Automatic, edits = Mode::Automatic, deletes = Mode::Automatic;
 +  Direction direction = Direction::Both;
 +  uint8_t battery = 20, seconds = 30;
 +
@@ -5548,10 +5580,10 @@ index 0000000000000000000000000000000000000000..66c283ec02c39b51ab6aa80f02fe9349
 +      default: return edits;
 +    }
 +  }
-+  // Never authorize a delete from an unattended run, even with bad settings.
-+  bool mayApply(Change kind, bool uncertain) const {
-+    return kind != Change::DeleteOnDevice && kind != Change::DeleteOnReadest &&
-+           !uncertain && mode(kind) == Mode::Automatic;
++  static constexpr size_t BulkDelete = 7;
++  bool mayApply(Change kind, bool uncertain, size_t deletionCount = BulkDelete) const {
++    if (groupFor(kind) == ReviewGroup::Delete && (!deletionCount || deletionCount >= BulkDelete)) return false;
++    return !uncertain && mode(kind) == Mode::Automatic;
 +  }
 +  bool hasAnnotations() const { return adds != Mode::Off || edits != Mode::Off || deletes != Mode::Off; }
 +};
@@ -5564,14 +5596,15 @@ index 0000000000000000000000000000000000000000..66c283ec02c39b51ab6aa80f02fe9349
 +};
 +struct Journal {
 +  std::vector<LogEntry> history;
-+  bool needsReview(const std::string& path) const {
++  const LogEntry* pendingEntry(const std::string& path) const {
 +    for (const auto& entry : history) {
 +      if (entry.path != path) continue;
-+      if (entry.status == Status::Synced) return false;
-+      if (entry.status == Status::Review || entry.status == Status::Choose || entry.pending) return true;
++      if (entry.status == Status::Synced) break;
++      if (entry.status == Status::Review || entry.status == Status::Choose || entry.pending) return &entry;
 +    }
-+    return false;
++    return nullptr;
 +  }
++  bool needsReview(const std::string& path) const { return pendingEntry(path) != nullptr; }
 +  uint32_t lastSuccess = 0;
 +  static Journal load();
 +  const LogEntry* latest(const std::string& path) const;
@@ -6810,10 +6843,10 @@ index 0000000000000000000000000000000000000000..677685c62a6db5239fc201cfafb020ca
 +}  // namespace ReadestPositionResolver
 diff --git a/src/readest/ReadestStore.cpp b/src/readest/ReadestStore.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7da26c7d183f044e29b793fe65a0d345feaf1eaf
+index 0000000000000000000000000000000000000000..4ac08c36a6d414b8fb09cd68892f69e2ff04f143
 --- /dev/null
 +++ b/src/readest/ReadestStore.cpp
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,114 @@
 +#include "ReadestStore.h"
 +
 +#include <Logging.h>
@@ -6821,6 +6854,7 @@ index 0000000000000000000000000000000000000000..7da26c7d183f044e29b793fe65a0d345
 +
 +void ReadestStore::toJson(JsonDocument& doc) const {
 +  // Fields directly: getters lazy-load and saveToFile() already holds the store mutex.
++  doc["bulkDeletePolicy"] = 1;
 +  doc["generation"] = generation;
 +  doc["initial"] = static_cast<uint8_t>(options.initial);
 +  doc["position"] = static_cast<uint8_t>(options.position);
@@ -6868,7 +6902,11 @@ index 0000000000000000000000000000000000000000..7da26c7d183f044e29b793fe65a0d345
 +    options.battery = static_cast<decltype(options.battery)>(doc["battery"].as<unsigned>());
 +  if (doc["seconds"].is<unsigned>() && doc["seconds"].as<unsigned>() <= 120)
 +    options.seconds = static_cast<decltype(options.seconds)>(doc["seconds"].as<unsigned>());
-+  if (options.deletes == readest::Mode::Automatic) options.deletes = readest::Mode::Review;
++  // Older builds forced Review. Preserve explicit Off and all new choices.
++  if ((doc["bulkDeletePolicy"] | 0) == 0) {
++    for (auto* mode : {&options.position, &options.adds, &options.edits, &options.deletes})
++      if (*mode == readest::Mode::Review) *mode = readest::Mode::Automatic;
++  }
 +  if (options.seconds < 10) options.seconds = 30;
 +  email = doc["email"] | "";
 +  password = obfuscation::deobfuscateFromBase64(doc["password_obf"] | "");
@@ -8052,10 +8090,10 @@ index 0000000000000000000000000000000000000000..df5c91080842144103b4897cc452ab88
 +    source[source.index("void ReadestSyncActivity::applyAutomatic()"):source.index("void ReadestSyncActivity::finishPositionSync(")])
 diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..5968bd3242ead53cc7533f9293f746f369794e4c
+index 0000000000000000000000000000000000000000..354369076a8b36a9abc43a72b44209898685bce8
 --- /dev/null
 +++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,476 @@
 +#include "ReadestClient.h"
 +#include "ReadestAutomation.h"
 +#include "ReadestHighlightColor.h"
@@ -8244,7 +8282,7 @@ index 0000000000000000000000000000000000000000..5968bd3242ead53cc7533f9293f746f3
 +  void finishPositionSync(std::string) { state = DONE; }
 +  void requestUpdate(bool) {}
 +  void applyReview() {
-+    assert(applyingAutomatically && !review.selectedDeletions());
++    assert(applyingAutomatically && review.selectedDeletions() < 7);
 +    applied += review.selected();
 +    if (!reviewAfterApply) state = DONE;
 +  }
@@ -8293,10 +8331,20 @@ index 0000000000000000000000000000000000000000..5968bd3242ead53cc7533f9293f746f3
 +      sync.review.add(Change::DeleteOnReadest, 1, 0, 0, "destructive");
 +      sync.review.add(Change::AddToDevice, 2, 0, 0, "safe import");
 +      sync.applyAutomatic();
-+      assert(sync.applied == 1 && sync.pendingCount == 2);
-+      if (mode == 2) assert(sync.state == sync.DONE && sync.sleepMode);
-+      else assert(sync.state == sync.REVIEWING && !sync.sleepMode && sync.review.size() == 2 &&
-+                  sync.review.selected() == 1 && !sync.review.selectedDeletions());
++      assert(sync.applied == 3 && !sync.pendingCount && sync.state == sync.DONE);
++      for (size_t n : {1U, 2U, 6U, 7U, 8U}) {
++        ReadestSyncActivity batch;
++        batch.sleepMode = mode != 0;
++        batch.opening = mode == 1;
++        for (size_t i = 0; i < n; ++i)
++          batch.review.add(i % 2 ? Change::DeleteOnReadest : Change::DeleteOnDevice, i, i, 0, "linked");
++        batch.review.add(Change::AddToDevice, 12, 12, 0, "safe import");
++        batch.applyAutomatic();
++        assert(batch.applied == (n < 7 ? n + 1 : 1));
++        assert(batch.pendingCount == (n < 7 ? 0 : n));
++        if (n >= 7 && mode != 2) assert(batch.state == batch.REVIEWING && !batch.review.selectedDeletions());
++        else assert(batch.state == batch.DONE);
++      }
 +    }
 +    ReadestSyncActivity manual;
 +    manual.review.add(Change::AddToReadest, 0, 0, 0, "safe upload");
@@ -8313,6 +8361,9 @@ index 0000000000000000000000000000000000000000..5968bd3242ead53cc7533f9293f746f3
 +    assert(log.needsReview("/A.epub") && !log.needsReview("/B.epub") && !log.needsReview("/C.epub"));
 +    log.history.insert(log.history.begin(), {"/A.epub", Status::NoWifi});
 +    assert(log.needsReview("/A.epub"));
++    log.history.insert(log.history.begin(), {{"/A.epub", Status::MasterOff}, {"/B.epub", Status::SleepOff}});
++    assert(log.pendingEntry("/A.epub")->status == Status::Review);
++    assert(!log.pendingEntry("/B.epub"));
 +    log.history.insert(log.history.begin(), {"/A.epub", Status::Synced});
 +    assert(!log.needsReview("/A.epub"));
 +    SyncReview plan;
@@ -8329,7 +8380,7 @@ index 0000000000000000000000000000000000000000..5968bd3242ead53cc7533f9293f746f3
 +    assert(o.wants(Event::Download, false) && !o.wants(Event::Download, true));
 +    assert(o.wants(Event::Open, false) && !o.wants(Event::Open, true));
 +    assert(o.wants(Event::Sleep, true) && o.wants(Event::Close, true) && !o.wants(Event::Wake, false));
-+    assert(o.mode(Change::DeleteOnReadest) == Mode::Review && o.mode(Change::DeleteOnDevice) == Mode::Review);
++    assert(o.mode(Change::DeleteOnReadest) == Mode::Automatic && o.mode(Change::DeleteOnDevice) == Mode::Automatic);
 +    assert(o.mayApply(Change::AddToDevice, false) && !o.mayApply(Change::AddToDevice, true));
 +    assert(!o.mayApply(Change::PositionToDevice, true) && !o.mayApply(Change::RecolorOnReadest, true));
 +    o.deletes = Mode::Automatic;

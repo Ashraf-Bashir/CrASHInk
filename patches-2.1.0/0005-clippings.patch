@@ -6256,10 +6256,10 @@ index 0000000000000000000000000000000000000000..4868527f0379abe151c85e3b0ae64569
 +}
 diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0879beb97aba55434e07ea032f99ae40021bcf46
+index 0000000000000000000000000000000000000000..5bb851a02e88a83c1e26a3cd8ac7eb5fcfd84560
 --- /dev/null
 +++ b/src/activities/reader/OnPageHighlightActivity.cpp
-@@ -0,0 +1,1138 @@
+@@ -0,0 +1,1203 @@
 +#include "clippings/HighlightMerge.h"
 +#include "clippings/HighlightWriteTask.h"
 +#include "OnPageHighlightActivity.h"
@@ -6392,9 +6392,30 @@ index 0000000000000000000000000000000000000000..0879beb97aba55434e07ea032f99ae40
 +      readerContext(readerContext),
 +      pageLoader(pageLoader) {}
 +
++#if FREEINK_DEVICE_X4PRO
++void OnPageHighlightActivity::useResume(Resume& slot, bool reuse) {
++  resumeSlot = &slot;
++  if (!reuse) return;
++  page = std::move(slot.page);
++  words = std::move(slot.words);
++  wordCount = slot.count;
++  original = slot.location;
++  originalChapterLength = original.total;
++  range = saved = {original.start, original.end};
++  draftSourceStart = slot.start;
++  draftSourceEnd = slot.end;
++  firstTextY.store(slot.top);
++  lastTextBottom.store(slot.bottom);
++  visibleColor = slot.color;
++  spine = CLIPPINGS.clippingAt(index)->spineIndex;
++  ready = true;
++}
++#endif
++
 +void OnPageHighlightActivity::onEnter() {
 +  Activity::onEnter();
 +#if FREEINK_DEVICE_X4PRO
++  if (ready) { requestUpdate(); return; }
 +  if (provisional) {
 +    if (provisional->existing && provisional->ticket == 0) {
 +      // The selected quote is already on disk. Prepare verified draggable
@@ -6855,6 +6876,14 @@ index 0000000000000000000000000000000000000000..0879beb97aba55434e07ea032f99ae40
 +  if (rangeChanged())
 +    response.draftRange = HighlightPageAction::DraftRange{
 +        range.start, range.end, original.total, original.loose, original.ambiguous, draftSourceStart, draftSourceEnd};
++  if (resumeSlot && ready && page && words && wordCount) {
++    auto location = original;
++    location.start = range.start;
++    location.end = range.end;
++    *resumeSlot = Resume{std::move(page), std::move(words), wordCount, index, draftSourceStart, draftSourceEnd,
++                         static_cast<uint32_t>(millis()), location, color, firstTextY.load(), lastTextBottom.load()};
++    closeAfterAdjustment = true;
++  }
 +  setResult(response);
 +  finish();
 +}
@@ -6873,9 +6902,9 @@ index 0000000000000000000000000000000000000000..0879beb97aba55434e07ea032f99ae40
 +#if FREEINK_DEVICE_X4PRO
 +    // A plain dismissal keeps the current shade. Hand the adjusted range
 +    // to the reader now, just like a color tap. Sharing needs durable text.
-+    if (!share && !highlightWrite::busy()) {
++    if (!share && (!highlightWrite::busy() || visibleColor)) {
 +      if (const auto* clip = CLIPPINGS.clippingAt(index)) {
-+        returnPreview(color.value_or(clip->color));
++        returnPreview(color.value_or(visibleColor.value_or(clip->color)));
 +        return;
 +      }
 +    }
@@ -6899,6 +6928,34 @@ index 0000000000000000000000000000000000000000..0879beb97aba55434e07ea032f99ae40
 +void OnPageHighlightActivity::loop() {
 +#if FREEINK_DEVICE_X4PRO
 +  if (provisional && processProvisional()) return;
++  // A merge may relocate the edited record. Resolve identity before any
++  // follow-up command, including sharing or deleting.
++  if (visibleColor && resumeSlot && resumeSlot->ticket) {
++    if (const auto done = highlightWrite::publishedResult(resumeSlot->ticket)) {
++      if (done->status != ClippingStore::AddResult::Added) { finish(); return; }
++      RenderLock lock(*this);
++      index = done->index;
++      resumeSlot->ticket = 0;
++      if (CLIPPINGS.clippingCount() != resumeSlot->records) {
++        dragging.store(false);
++        releasePending = false;
++        activeEdge = -1;
++        ready = false;
++        wordCount = 0;
++        words.reset();
++        loadSavedRange();
++        return;
++      }
++    }
++  }
++  if (afterWrite) {
++    if (!highlightWrite::busy()) {
++      const auto action = *afterWrite;
++      afterWrite.reset();
++      applyToolbarAction(action);
++    }
++    return;
++  }
 +  if (highlightWriteTicket) {
 +    if (const auto result = highlightWrite::takeResult(highlightWriteTicket)) {
 +      const bool share = std::exchange(shareAfterSave, false);
@@ -7043,6 +7100,13 @@ index 0000000000000000000000000000000000000000..0879beb97aba55434e07ea032f99ae40
 +}
 +
 +void OnPageHighlightActivity::applyToolbarAction(const HighlightToolbar::Action action) {
++#if FREEINK_DEVICE_X4PRO
++  if (visibleColor && highlightWrite::busy() &&
++      (action == HighlightToolbar::Action::Delete || action == HighlightToolbar::Action::Share)) {
++    afterWrite = action;
++    return;
++  }
++#endif
 +  switch (action) {
 +    case HighlightToolbar::Action::LightGrey:
 +    case HighlightToolbar::Action::DarkGrey:
@@ -7342,7 +7406,7 @@ index 0000000000000000000000000000000000000000..0879beb97aba55434e07ea032f99ae40
 +    // extendable word would be obscured. Render below clears the old card.
 +    bool canUndo = false;
 +#if FREEINK_DEVICE_X4PRO
-+    canUndo = CLIPPINGS.hasHighlightUndo() && (!provisional || provisional->ticket == 0);
++    canUndo = (!visibleColor || !resumeSlot->ticket) && CLIPPINGS.hasHighlightUndo() && (!provisional || provisional->ticket == 0);
 +#endif
 +    if (previousToolbar.count == HighlightToolbar::Actions.size() + (canUndo ? 1 : 0) &&
 +        !HighlightToolbar::overlaps(old, quote) &&
@@ -7366,6 +7430,7 @@ index 0000000000000000000000000000000000000000..0879beb97aba55434e07ea032f99ae40
 +      const auto* selected = CLIPPINGS.clippingAt(index);
 +      int selectionColor = selected ? static_cast<int>(selected->color) : -1;
 +#if FREEINK_DEVICE_X4PRO
++      if (visibleColor) selectionColor = static_cast<int>(*visibleColor);
 +      if (draft) {
 +        selectionColor = draft->color;
 +        if (queuedProvisionalAction && *queuedProvisionalAction <= HighlightToolbar::Action::Green)
@@ -7400,10 +7465,10 @@ index 0000000000000000000000000000000000000000..0879beb97aba55434e07ea032f99ae40
 +}
 diff --git a/src/activities/reader/OnPageHighlightActivity.h b/src/activities/reader/OnPageHighlightActivity.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..12a9bf820e4a390fa747f0c765a78a11d9d78886
+index 0000000000000000000000000000000000000000..197639d9afb06f3eed6066a134e07328d8be94ee
 --- /dev/null
 +++ b/src/activities/reader/OnPageHighlightActivity.h
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,149 @@
 +#pragma once
 +#include <Epub.h>
 +#include <Memory.h>
@@ -7456,6 +7521,26 @@ index 0000000000000000000000000000000000000000..12a9bf820e4a390fa747f0c765a78a11
 +    uint32_t sourceStart = UINT32_MAX, sourceEnd = UINT32_MAX;
 +#endif
 +  };
++#if FREEINK_DEVICE_X4PRO
++ public:
++  // Move, never copy, one verified page of geometry back to its reader.
++  struct Resume {
++    std::unique_ptr<Page> page;
++    std::unique_ptr<Word[]> words;
++    size_t count = 0, index = SIZE_MAX;
++    uint32_t start = 0, end = 0, at = 0;
++    XPathTextLocation location{};
++    ClippingColor color{};
++    int top = 0, bottom = 0;
++    uint32_t ticket = 0;
++    size_t records = 0;
++  };
++  void useResume(Resume& slot, bool reuse);
++ private:
++  Resume* resumeSlot = nullptr;
++  std::optional<ClippingColor> visibleColor;
++  std::optional<HighlightToolbar::Action> afterWrite;
++#endif
 +  std::shared_ptr<Epub> book;
 +  std::unique_ptr<Page> page;
 +  std::unique_ptr<Word[]> words;
@@ -9161,10 +9246,10 @@ index 0000000000000000000000000000000000000000..5eb926a89261354afaa794a331ae40f0
 +}  // namespace HighlightWordEdit
 diff --git a/src/clippings/HighlightWriteTask.cpp b/src/clippings/HighlightWriteTask.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..f27f7004df54f85e0b91d094ab79e325b0b4a3a8
+index 0000000000000000000000000000000000000000..56f1da5b197a63ade087be78ca9bf2ea1bbe36a2
 --- /dev/null
 +++ b/src/clippings/HighlightWriteTask.cpp
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,253 @@
 +#include "HighlightWriteTask.h"
 +
 +#if FREEINK_DEVICE_X4PRO
@@ -9215,7 +9300,7 @@ index 0000000000000000000000000000000000000000..f27f7004df54f85e0b91d094ab79e325
 +std::atomic<uint32_t> previewTicket{0};
 +std::atomic<uint32_t> previewRevision{0};
 +std::atomic<uint32_t> presentedAt{0};  // millis + 1; zero means not presented
-+constexpr uint32_t PresentationQuietMs = 100;
++constexpr uint32_t PresentationQuietMs = 450;
 +constexpr uint32_t MissingFrameFallbackMs = 1200;
 +
 +uint32_t nextWriteTicket() {
@@ -9317,7 +9402,12 @@ index 0000000000000000000000000000000000000000..f27f7004df54f85e0b91d094ab79e325
 +}
 +
 +uint32_t submitColorAfterPresentation(size_t index, ClippingColor color, std::optional<XPathTextLocation> draftRange) {
-+  if ((busy() && (draftRange || !colorCanSupersede(index))) ||
++  // Only a full replacement may supersede a resize. A bare color must
++  // never remove an unsaved endpoint or target a different clipping.
++  const bool replaceRange = draftRange && (!deferredColor || deferredColor->index == index) &&
++      (!job || ((job->request.kind == Kind::Color || job->request.kind == Kind::AdjustOnPage) &&
++                job->request.index == index));
++  if ((busy() && !replaceRange && !colorCanSupersede(index)) ||
 +      !CLIPPINGS.clippingAt(index) || color > ClippingColor::Green) return 0;
 +  const auto ticket = nextWriteTicket();
 +  deferredColor = DeferredColor{index, color, CLIPPINGS.contentRevision(), static_cast<uint32_t>(millis()), ticket,
@@ -9365,14 +9455,18 @@ index 0000000000000000000000000000000000000000..f27f7004df54f85e0b91d094ab79e325
 +    RenderLock lock(RenderLock::Mode::Try);
 +    if (!lock.ownsLock()) return;
 +    const auto revision = CLIPPINGS.contentRevision();
++    const auto count = CLIPPINGS.clippingCount();
 +    if (job->result.status != Status::Added) {
 +      CLIPPINGS.discardBackgroundWrite(job->snapshot);
 +    } else if (!CLIPPINGS.commitBackgroundWrite(job->snapshot)) {
 +      job->result.status = Status::SaveFailed;
 +    } else if (deferredColor && deferredColor->revision == revision &&
-+               job->request.kind == Kind::Color && deferredColor->index == job->request.index) {
-+      // Only a published color-only write for this same record keeps the
-+      // index and geometry valid. Do not paper over unrelated store changes.
++               deferredColor->index == job->request.index && job->result.index == job->request.index &&
++               (job->request.kind == Kind::Color ||
++                (job->request.kind == Kind::AdjustOnPage && deferredColor->draftRange &&
++                 count == CLIPPINGS.clippingCount()))) {
++      // A merge changes record identity. Leave the old revision in that
++      // case so the next poll rejects the stale write and reports failure.
 +      deferredColor->revision = CLIPPINGS.contentRevision();
 +      previewRevision.store(deferredColor->revision, std::memory_order_release);
 +    }
@@ -15664,7 +15758,7 @@ index 0000000000000000000000000000000000000000..04cc88bfd69fa9b722259ac9634a214f
 +}
 diff --git a/test/highlight_word_edit/OnPageHighlightActionsTest.cpp b/test/highlight_word_edit/OnPageHighlightActionsTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..a46c484126cb4a10c972d48486b60528b781540f
+index 0000000000000000000000000000000000000000..639265b44ac6a2781f29b636a9115e26550cdb44
 --- /dev/null
 +++ b/test/highlight_word_edit/OnPageHighlightActionsTest.cpp
 @@ -0,0 +1,254 @@
@@ -15818,7 +15912,7 @@ index 0000000000000000000000000000000000000000..a46c484126cb4a10c972d48486b60528
 +   paging.dragPaging.begin(100,200);
 +   paging.mappedInput={100,direction>0?780:20,false,true,false,false,0};
 +   nowMs=10;RenderLock::busy=true;paging.loop();
-+   nowMs=210;paging.loop();assert(paging.turnAttempts==0);
++   nowMs=10+(direction>0?HighlightForwardPaging::holdMs:200U);paging.loop();assert(paging.turnAttempts==0);
 +   RenderLock::busy=false;paging.loop();
 +   assert(paging.turnAttempts==1&&paging.lastTurnDirection==direction);
 +   nowMs=1000;paging.loop();assert(paging.turnAttempts==1);
@@ -15924,10 +16018,10 @@ index 0000000000000000000000000000000000000000..a46c484126cb4a10c972d48486b60528
 +}
 diff --git a/test/highlight_word_edit/OnPageMappingTest.cpp b/test/highlight_word_edit/OnPageMappingTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7afe547a95956bb225489cbcbc6aa7efa1cba03d
+index 0000000000000000000000000000000000000000..47035f9f8e339b3ba9199a05b6e5e74ae917ffb9
 --- /dev/null
 +++ b/test/highlight_word_edit/OnPageMappingTest.cpp
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,99 @@
 +#include <algorithm>
 +#include <atomic>
 +#include <cassert>
@@ -15981,6 +16075,7 @@ index 0000000000000000000000000000000000000000..7afe547a95956bb225489cbcbc6aa7ef
 + struct Renderer{int getLineHeight(int){return 20;}int getFontInkHeight(int){return 20;}int getTextAdvanceX(int,const char* t,EpdFontFamily::Style){return std::string(t).size()*5;}}renderer;
 + std::shared_ptr<Epub> book;std::unique_ptr<Page> page=std::make_unique<Page>();std::unique_ptr<Word[]> words;
 + uint16_t spine=0,buildRow=0,buildToken=0;size_t wordCount=0,index=0;int left=0,top=0;float hint=.5f;
++ XPathStrictCache chapter{}; bool locateStrict(const std::string&,float,XPathTextLocation&);
 + XPathTextLocation original;OnPageHighlightRange range,saved;
 + bool ready=false,failed=false,mapLines=false,fallback=false;uint32_t originalChapterLength=0;
 + std::atomic<bool>dragging{false};std::atomic<int>firstTextY{0},lastTextBottom{0};
@@ -16119,10 +16214,10 @@ index 0000000000000000000000000000000000000000..8044015996d361f3e280d90a1a974081
 +}
 diff --git a/test/highlight_word_edit/OnPageRenderTest.cpp b/test/highlight_word_edit/OnPageRenderTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..6ce8fd255c8ca0c628ae2d8b03c17f64dca494f0
+index 0000000000000000000000000000000000000000..44173a5f6632e94f8a010fb337e037d9d9c852d5
 --- /dev/null
 +++ b/test/highlight_word_edit/OnPageRenderTest.cpp
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,167 @@
 +#include <utility>
 +#include <algorithm>
 +#include <array>
@@ -16144,7 +16239,8 @@ index 0000000000000000000000000000000000000000..6ce8fd255c8ca0c628ae2d8b03c17f64
 +namespace HalDisplay {constexpr int FAST_REFRESH=0,HALF_REFRESH=1;}
 +constexpr int UI_10_FONT_ID=0,SMALL_FONT_ID=0;
 +#define tr(...) ""
-+struct {int invertImagesDark=0;int screenInverted=0;int getReaderFontId() const {return 0;}int textWeightOffset() const {return 0;}} SETTINGS;
++#include "clippings/HighlightStyles.h"
++struct {HighlightStyles::Presets highlightStyles=HighlightStyles::defaults;int invertImagesDark=0;int screenInverted=0;int getReaderFontId() const {return 0;}int textWeightOffset() const {return 0;}} SETTINGS;
 +struct RenderLock {};
 +struct TestClip { int color=0; };
 +struct {TestClip clip;const TestClip* clippingAt(size_t) const {return &clip;}} CLIPPINGS;
@@ -16152,6 +16248,7 @@ index 0000000000000000000000000000000000000000..6ce8fd255c8ca0c628ae2d8b03c17f64
 +struct Cache {Scope createPrewarmScope() {return {};}};
 +struct GfxRenderer {
 + bool dark=false;
++ bool isPixelBlack(int x,int y) const {return x>=0&&x<240&&y>=0&&y<320&&pixels[y*240+x];}
 + void preserveImagePolarity(int x,int y,int w,int h) const {if(dark) invertRect(x,y,w,h);}
 + mutable std::vector<uint8_t> pixels=std::vector<uint8_t>(240*320);
 + mutable std::vector<std::string> labels;
@@ -16209,6 +16306,8 @@ index 0000000000000000000000000000000000000000..6ce8fd255c8ca0c628ae2d8b03c17f64
 + void updateDrag() {}
 + void render(RenderLock&&);
 +};
++namespace HighlightUndoIcon { constexpr int Size=24; void draw(const GfxRenderer&,int,int) {} }
++namespace ReaderUtils { void displayTextSelection(GfxRenderer& r) {r.displayBuffer(HalDisplay::FAST_REFRESH);} }
 +#include "OnPageRender.inc"
 +int main() {
 + for (int shade = 0; shade < 3; ++shade) {
