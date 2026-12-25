@@ -21,3 +21,9 @@
 
 - Stop borrowed Wi-Fi before flushing storage. Retry a failed card flush three times, including after Readest sleep sync. If the card still cannot save, return to Home with an error and keep the card powered.
 - Use light sleep when Power remains pressed. Clear temporary wake sources before arming the power button, restart on wake setup failure and shut down the frontlight on isolated startup screens.
+
+### Home > Power
+
+- Select an hour, a range of hours or an entire local day to see the battery graph and ranked estimates. Use the date arrows to review earlier days.
+- Attribute observed battery loss to the foreground activity. Show charging and Wi-Fi time separately. Divide sleep readings across hours by duration without waking the reader, and skip discontinuities such as unexpected resets.
+- Battery Logging controls the history. Up to two 32 KiB files are stored locally without book titles. Power occupies an unused slot on existing Home screens.
