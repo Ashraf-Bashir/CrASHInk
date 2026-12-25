@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Preserve CSS strikethrough with EPUB styling on or off. Rebuild cached pages automatically.
+
 - Respect Sync on open when reopening an EPUB, even after a cancelled first sync or a pending review. Manual sync remains available.
 - Add Battery to the shared bottom bar and keep the chart and paging controls above it.
 
