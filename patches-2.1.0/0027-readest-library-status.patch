@@ -1,0 +1,264 @@
+diff --git a/src/activities/library/LibraryActivity.cpp b/src/activities/library/LibraryActivity.cpp
+index 9e90810..3cea3bd 100644
+--- a/src/activities/library/LibraryActivity.cpp
++++ b/src/activities/library/LibraryActivity.cpp
+@@ -230,7 +230,7 @@ void LibraryActivity::stopBackgroundScan() {
+ 
+ void LibraryActivity::onEnter() {
+   READEST_STORE.ensureLoaded();
+-  if (READEST_STORE.hasCredentials()) readestLog = readest::Journal::load();
++  reloadReadestLog();
+   const unsigned long openedAt = millis();
+   pendingInput.clear();
+   inputOverflow = false;
+@@ -1063,7 +1063,13 @@ bool LibraryActivity::isPullRefreshStart(const int x, const int y) const {
+          y >= header.y + header.height;
+ }
+ 
++void LibraryActivity::reloadReadestLog() {
++  readestRevision = readest::Journal::revision();
++  readestLog = READEST_STORE.hasCredentials() ? readest::Journal::load() : readest::Journal{};
++}
++
+ void LibraryActivity::refreshLibrary() {
++  reloadReadestLog();
+   const bool keepVisible = uiReady && rowCount() > 0;
+   pendingOpenRow = -1;
+   // Explicit Refresh always visits the card. Do not reuse a probe result or
+@@ -1451,6 +1457,10 @@ void LibraryActivity::loop() {
+   RenderLock lock(RenderLock::Mode::Try);
+   if (!lock.ownsLock()) return;
+   inputOverflow = false;
++  if (readestRevision != readest::Journal::revision()) {
++    reloadReadestLog();
++    requestUpdate();
++  }
+   if (!openingBookPath.empty() && !activityManager.isPreparingBook()) {
+     openingBookPath.clear();
+     bookOpenFailed = true;
+@@ -2178,15 +2188,15 @@ bool LibraryActivity::paintGridCover(fui::DrawTarget& target, const fui::Rect re
+   }
+   target.stroke(rect, ink, 1, 0);
+   if (!selectingBooks && available) {
+-    const auto* status = readestLog.latest(rowScratch.path);
+-    if (status) {
+-      const fui::Rect corner{static_cast<int16_t>(rect.x + 3), static_cast<int16_t>(rect.y + 3), 24, 24};
++    const char* label = readestLog.badge(rowScratch.path, true);
++    if (*label) {
++      const fui::Rect corner{static_cast<int16_t>(rect.x + 3), static_cast<int16_t>(rect.y + 3),
++                             static_cast<int16_t>(std::min<int>(rect.width - 6, 90)), 26};
+       target.fill(corner, fui::Paint::solid(fui::Color::White), 2);
+       auto style = placeholderText;
+       style.align = fui::TextAlign::Center;
+       style.maxLines = 1;
+-      target.text(corner, status->status == readest::Status::Synced ? "+" :
+-                           status->status == readest::Status::Running ? "~" : "!", style);
++      target.text(corner, label, style);
+     }
+   }
+   if (selectingBooks && available) {
+diff --git a/src/activities/library/LibraryActivity.h b/src/activities/library/LibraryActivity.h
+index 63e1690..5920126 100644
+--- a/src/activities/library/LibraryActivity.h
++++ b/src/activities/library/LibraryActivity.h
+@@ -275,6 +275,8 @@ class LibraryActivity final : public Activity {
+   freeink::ui::Rect batchApplyRect() const;
+   PrioritySort prioritySort = PrioritySort::Manual;
+   readest::Journal readestLog;
++  uint32_t readestRevision = 0;
++  void reloadReadestLog();
+   std::string priorityTitleScratch;
+   void loadPriority();
+   void applyPriorityFilter();
+diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
+index 8083a1d..1e09bb0 100644
+--- a/src/activities/reader/ReadestSyncActivity.cpp
++++ b/src/activities/reader/ReadestSyncActivity.cpp
+@@ -580,7 +580,7 @@ void ReadestSyncActivity::applyAutomatic() {
+     const auto& row = review.at(i);
+     if (row.checked == (groupFor(row.kind) == ReviewGroup::Delete)) review.toggle(i);
+   }
+-  record(epubPath, Status::Review, pendingCount);
++  record(epubPath, Status::Review, pendingCount, false, true);
+   {
+     RenderLock lock(*this);
+     sleepMode = false;
+@@ -609,11 +609,14 @@ void ReadestSyncActivity::finishPositionSync(std::string position) {
+   {
+     RenderLock lock(*this);
+     state = positionSyncFailed ? FAILED : DONE;
+-    statusMessage = positionSyncFailed ? tr(STR_READEST_SYNC_FAILED) : tr(STR_READEST_SYNC_DONE);
++    statusMessage = positionSyncFailed ? tr(STR_READEST_SYNC_FAILED) :
++                    pendingCount ? tr(STR_RDS_PENDING) : tr(STR_READEST_SYNC_DONE);
+     detailMessage = std::move(detail);
+     autoReturnAt = positionSyncFailed ? 0 : millis() + AUTO_RETURN_DELAY_MS;
+   }
+   if (sleepMode && positionPreviewPending) {
++    publishStatus();
++    readest::endBudget();
+     positionPreviewPending = false;
+     CLIPPINGS.unload();
+     readestEpub.reset();
+diff --git a/src/readest/ReadestAutomation.cpp b/src/readest/ReadestAutomation.cpp
+index 68869bd..9c8e25d 100644
+--- a/src/readest/ReadestAutomation.cpp
++++ b/src/readest/ReadestAutomation.cpp
+@@ -19,6 +19,7 @@
+ namespace readest {
+ namespace {
+ constexpr char journalPath[] = "/.crashink/.readest/sync-log.json";
++std::atomic<uint32_t> journalRevision{0};
+ std::atomic<bool> stopDownload{false};
+ uint32_t started = 0, budget = 0;
+ std::string marker(const std::string& hash) {
+@@ -108,24 +109,18 @@ Journal Journal::load() {
+     if (result.history.size() == 32) break;
+     const auto status = row["s"] | 0U;
+     if (status > static_cast<unsigned>(Status::NoContent)) continue;
+-    result.history.push_back({row["p"] | "", static_cast<Status>(status), row["t"] | 0U, row["n"] | 0U, row["sleep"] | false});
++    result.history.push_back({row["p"] | "", static_cast<Status>(status), row["t"] | 0U, row["n"] | 0U, row["sleep"] | false, row["approval"] | false});
+   }
+   return result;
+ }
+ const LogEntry* Journal::latest(const std::string& path) const {
+   for (const auto& entry : history) {
+-    if (entry.path == path && entry.status != Status::MasterOff && entry.status != Status::SleepOff) return &entry;
++    if (sameBook(entry.path, path) && entry.status != Status::MasterOff && entry.status != Status::SleepOff) return &entry;
+   }
+   return nullptr;
+ }
+-const char* Journal::badge(const std::string& path) const {
+-  const auto* entry = latest(path);
+-  if (!entry) return "";
+-  if (entry->status == Status::Synced) return "[+] ";
+-  if (entry->status == Status::Running) return "[~] ";
+-  return "[!] ";
+-}
+-void record(const std::string& path, Status status, uint32_t pending, bool sleep) {
++uint32_t Journal::revision() { return journalRevision.load(); }
++void record(const std::string& path, Status status, uint32_t pending, bool sleep, bool approval) {
+   if (path.empty()) return;
+   auto log = Journal::load();
+   const auto now = std::time(nullptr);
+@@ -135,7 +130,7 @@ void record(const std::string& path, Status status, uint32_t pending, bool sleep
+     if (status != Status::Running) sleep |= log.history.front().sleep;
+     log.history.erase(log.history.begin());
+   }
+-  log.history.insert(log.history.begin(), {path, status, stamp, pending, sleep});
++  log.history.insert(log.history.begin(), {path, status, stamp, pending, sleep, approval});
+   JsonDocument doc;
+   doc["generation"] = READEST_STORE.generation;
+   doc["last"] = status == Status::Synced && stamp ? stamp : log.lastSuccess;
+@@ -147,15 +142,20 @@ void record(const std::string& path, Status status, uint32_t pending, bool sleep
+     row["s"] = static_cast<uint8_t>(event.status);
+     row["t"] = event.timestamp;
+     row["n"] = event.pending;
++    if (event.approval) row["approval"] = true;
+     if (event.sleep) row["sleep"] = true;
+   }
+-  if (!PersistableStoreBase::writeDocToFile(journalPath, doc))
++  if (!PersistableStoreBase::writeDocToFile(journalPath, doc)) {
+     LOG_ERR("RDS", "Failed to write Readest history");
++  } else {
++    ++journalRevision;
++  }
+ }
+ void resetMatches() {
+   ReadestCopies::clearAll();
+   ReadestBookMap::clearAll();
+   ++READEST_STORE.generation;
++  ++journalRevision;
+   READEST_STORE.saveToFile();
+ }
+ }  // namespace readest
+diff --git a/src/readest/ReadestAutomation.h b/src/readest/ReadestAutomation.h
+index 6355e3c..6433693 100644
+--- a/src/readest/ReadestAutomation.h
++++ b/src/readest/ReadestAutomation.h
+@@ -2,6 +2,7 @@
+ 
+ #include <cstdint>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ #include "ReadestSyncReview.h"
+ 
+@@ -57,12 +58,19 @@ struct LogEntry {
+   Status status = Status::Unknown;
+   uint32_t timestamp = 0, pending = 0;
+   bool sleep = false;
++  bool approval = false;
+ };
+ struct Journal {
+   std::vector<LogEntry> history;
++  static uint32_t revision();
++  static bool sameBook(std::string_view a, std::string_view b) {
++    if (!a.empty() && a.front() == '/') a.remove_prefix(1);
++    if (!b.empty() && b.front() == '/') b.remove_prefix(1);
++    return a == b;
++  }
+   const LogEntry* pendingEntry(const std::string& path) const {
+     for (const auto& entry : history) {
+-      if (entry.path != path) continue;
++      if (!sameBook(entry.path, path)) continue;
+       if (entry.status == Status::Synced) break;
+       if (entry.status == Status::Review || entry.status == Status::Choose || entry.pending) return &entry;
+     }
+@@ -72,9 +80,19 @@ struct Journal {
+   uint32_t lastSuccess = 0;
+   static Journal load();
+   const LogEntry* latest(const std::string& path) const;
+-  const char* badge(const std::string& path) const;
++  // Legacy Review records include unplaceable annotations. Only a real
++  // decision screen can set approval. Leave diagnostics in sync history.
++  const char* badge(const std::string& path, bool grid = false) const {
++    for (const auto& entry : history) {
++      if (!sameBook(entry.path, path)) continue;
++      if (entry.status == Status::Choose) return grid ? "Match" : "[Match] ";
++      if (entry.status == Status::Review && entry.approval) return grid ? "Review" : "[Review] ";
++      if (entry.status == Status::Synced || entry.status == Status::Review) break;
++    }
++    return "";
++  }
+ };
+-void record(const std::string& path, Status status, uint32_t pending = 0, bool sleep = false);
++void record(const std::string& path, Status status, uint32_t pending = 0, bool sleep = false, bool approval = false);
+ bool initialized(const std::string& path);
+ bool markInitialized(const std::string& hash);
+ void resetMatches();
+diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
+index fc694ff..d3471ad 100644
+--- a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
++++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
+@@ -15,7 +15,8 @@ struct { int orientation = 0; } SETTINGS;
+ namespace ReaderUtils { void applyOrientation(int, int) {} }
+ namespace readest {
+ void endBudget() {}
+-void record(const std::string& path, Status status, uint32_t, bool) {
++void record(const std::string& path, Status status, uint32_t, bool, bool approval) {
++  assert(approval);
+   assert(path == "/test.epub" && status == Status::Review);
+ }
+ }
+@@ -297,6 +298,21 @@ int main() {
+     assert(!log.pendingEntry("/B.epub"));
+     log.history.insert(log.history.begin(), {"/A.epub", Status::Synced});
+     assert(!log.needsReview("/A.epub"));
++    for (const auto status : {Status::Review, Status::Retry, Status::NoWifi, Status::TimedOut,
++                              Status::NotSaved, Status::Cancelled, Status::LowBattery, Status::NoContent}) {
++      log.history = {{"/A.epub", status, 0, 3}};
++      assert(!*log.badge("/A.epub") && !*log.badge("/A.epub", true));
++      assert(log.needsReview("/A.epub"));
++    }
++    log.history = {{"/A.epub", Status::Review, 0, 8, false, true}, {"/B.epub", Status::Choose}};
++    assert(std::string(log.badge("A.epub", true)) == "Review");
++    assert(std::string(log.badge("/B.epub")) == "[Match] ");
++    log.history.insert(log.history.begin(), {"/A.epub", Status::NoWifi});
++    assert(*log.badge("A.epub"));
++    log.history.insert(log.history.begin(), {"A.epub", Status::Synced});
++    assert(!*log.badge("/A.epub") && !log.needsReview("/A.epub") && *log.badge("/B.epub"));
++    log.history.insert(log.history.begin(), {"/B.epub", Status::Review, 0, 1});
++    assert(!*log.badge("/B.epub") && log.needsReview("/B.epub"));
+     SyncReview plan;
+     assert(plan.init());
+     plan.add(Change::AddToReadest, 0, 0, 0, "safe");

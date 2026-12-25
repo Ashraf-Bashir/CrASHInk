@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Show Match or Review on book covers only for explicit Readest decisions. Keep skipped and unavailable changes in history, refresh the Library when results change, and save the outcome after a position preview.
+
 - Tap the top-bar battery icon or percentage to open Battery Analysis. Back returns to the previous screen. Remove the Battery tile and bottom shortcut while preserving existing app positions.
 
 - Keep color taps on the selected highlight during repaint and background saves. A missing word map no longer launches Edit when a save completes.
