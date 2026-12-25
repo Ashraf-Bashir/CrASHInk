@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Preserve strike spans when a stylesheet is missing, keep the line through nested emphasis, center the stroke in headings and rebuild previously cached pages.
+
 - Show Match or Review on book covers only for explicit Readest decisions. Keep skipped and unavailable changes in history, refresh the Library when results change, and save the outcome after a position preview.
 
 - Tap the top-bar battery icon or percentage to open Battery Analysis. Back returns to the previous screen. Remove the Battery tile and bottom shortcut while preserving existing app positions.
