@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Keep color taps on the selected highlight during repaint and background saves. A missing word map no longer launches Edit when a save completes.
+
 - Preserve CSS strikethrough with EPUB styling on or off. Rebuild cached pages automatically.
 
 - Respect Sync on open when reopening an EPUB, even after a cancelled first sync or a pending review. Manual sync remains available.

@@ -1,0 +1,236 @@
+diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
+index 5bb851a..e931794 100644
+--- a/src/activities/reader/OnPageHighlightActivity.cpp
++++ b/src/activities/reader/OnPageHighlightActivity.cpp
+@@ -210,7 +210,7 @@ void OnPageHighlightActivity::loadSavedRange(bool openFallbackEditor) {
+   text.shrink_to_fit();
+   ready = ready && buildWords();
+   if (!ready) {
+-    LOG_ERR("CLIP", "Cannot safely map highlight %u on page; opening text editor", static_cast<unsigned>(index));
++    LOG_ERR("CLIP", "Cannot safely map highlight %u on page", static_cast<unsigned>(index));
+     if (openFallbackEditor) returnAction(true);
+     return;
+   }
+@@ -609,8 +609,11 @@ void OnPageHighlightActivity::saveRange(const std::optional<ClippingColor> color
+ 
+ #if FREEINK_DEVICE_X4PRO
+ void OnPageHighlightActivity::returnPreview(ClippingColor color) {
+-  HighlightPageAction response{false, static_cast<uint16_t>(index), 0, 0, pageOffset, false, true,
+-                               static_cast<uint8_t>(color)};
++  HighlightPageAction response{};
++  response.clippingIndex = static_cast<uint16_t>(index);
++  response.pageOffset = pageOffset;
++  response.recolor = true;
++  response.requestedColor = static_cast<uint8_t>(color);
+   if (rangeChanged())
+     response.draftRange = HighlightPageAction::DraftRange{
+         range.start, range.end, original.total, original.loose, original.ambiguous, draftSourceStart, draftSourceEnd};
+@@ -620,8 +623,9 @@ void OnPageHighlightActivity::returnPreview(ClippingColor color) {
+     location.end = range.end;
+     *resumeSlot = Resume{std::move(page), std::move(words), wordCount, index, draftSourceStart, draftSourceEnd,
+                          static_cast<uint32_t>(millis()), location, color, firstTextY.load(), lastTextBottom.load()};
+-    closeAfterAdjustment = true;
+   }
++  closeAfterAdjustment = true;
++  mappedInput.suppressCurrentTouchContact();
+   setResult(response);
+   finish();
+ }
+@@ -681,7 +685,7 @@ void OnPageHighlightActivity::loop() {
+         ready = false;
+         wordCount = 0;
+         words.reset();
+-        loadSavedRange();
++        reloadToolbar(lastQuote);
+         return;
+       }
+     }
+@@ -780,6 +784,21 @@ void OnPageHighlightActivity::loop() {
+ #endif
+     return;
+   }
++  // A release lasts one input frame. Resolve it once against the painted
++  // toolbar, even when a repaint still owns the render lock.
++  if (mappedInput.wasScreenTapped(x, y)) {
++    if (std::exchange(ignoreOpeningRelease, false)) return;
++    std::optional<HighlightToolbar::Action> hit;
++    {
++      RenderLock lock(*this);
++      if (const auto cell = toolbar.indexAt(x, y)) hit = toolbar.actionAt(*cell);
++      else if (contains(firstHandle, x, y, 14) || contains(lastHandle, x, y, 14)) return;
++    }
++    if (hit) applyToolbarAction(*hit);
++    else closePopup();
++    return;
++  }
++  ignoreOpeningRelease = false;
+   if (RenderLock::peek()) return;
+   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+     closePopup();
+@@ -824,17 +843,6 @@ void OnPageHighlightActivity::loop() {
+     else returnAction(false, x, y);
+     return;
+   }
+-  if (mappedInput.wasScreenTapped(x, y)) {
+-    if (ignoreOpeningRelease) {
+-      ignoreOpeningRelease = false;
+-      return;
+-    }
+-    if (const auto item = toolbar.indexAt(x, y)) {
+-      applyToolbarAction(toolbar.actionAt(*item));
+-    } else if (!contains(firstHandle, x, y, 14) && !contains(lastHandle, x, y, 14))
+-      closePopup();
+-  } else
+-    ignoreOpeningRelease = false;
+ }
+ 
+ void OnPageHighlightActivity::applyToolbarAction(const HighlightToolbar::Action action) {
+@@ -934,9 +942,26 @@ void OnPageHighlightActivity::applyToolbarAction(const HighlightToolbar::Action
+ }
+ 
+ #if FREEINK_DEVICE_X4PRO
++// A background save can finish between touch-down and release. A missing
++// word map disables handles only. Color changes need just the saved index.
++void OnPageHighlightActivity::reloadToolbar(HighlightToolbar::Bounds bounds) {
++  const auto* clip = CLIPPINGS.clippingAt(index);
++  if (!clip) { finish(); return; }
++  const auto color = static_cast<uint8_t>(clip->color);
++  wordCount = 0;
++  words.reset();
++  loadSavedRange(false);
++  if (ready) return;
++  page.reset();
++  words.reset();
++  wordCount = 0;
++  provisional = ProvisionalClipping{0, bounds, color, true};
++  requestUpdate();
++}
++
+ bool OnPageHighlightActivity::processProvisional() {
+   const bool fastExisting = provisional->existing && provisional->ticket == 0;
+-  const auto quickBounds = fastExisting ? provisional : std::nullopt;
++  const auto bounds = provisional->bounds;
+   const auto published = fastExisting ? std::optional<highlightWrite::Result>{}
+                                       : highlightWrite::publishedResult(provisional->ticket);
+   if (!provisional->existing && published && published->status != ClippingStore::AddResult::Added) {
+@@ -951,8 +976,13 @@ bool OnPageHighlightActivity::processProvisional() {
+     return true;
+   }
+   if (mappedInput.wasScreenTapped(x, y)) {
+-    if (const auto slot = toolbar.indexAt(x, y)) {
+-      const auto action = toolbar.actionAt(*slot);
++    std::optional<HighlightToolbar::Action> hit;
++    {
++      RenderLock lock(*this);
++      if (const auto slot = toolbar.indexAt(x, y)) hit = toolbar.actionAt(*slot);
++    }
++    if (hit) {
++      const auto action = *hit;
+       if (!provisional->existing && action <= HighlightToolbar::Action::Green) {
+         // The parent binds this choice by creation ticket, not a guessed
+         // clipping index (Add may merge the quote into an existing one).
+@@ -960,6 +990,7 @@ bool OnPageHighlightActivity::processProvisional() {
+         response.recolor = true;
+         response.requestedColor = static_cast<uint8_t>(action);
+         response.creationTicket = provisional->ticket;
++        mappedInput.suppressCurrentTouchContact();
+         setResult(response);
+         finish();
+         return true;
+@@ -980,6 +1011,9 @@ bool OnPageHighlightActivity::processProvisional() {
+       return true;
+     }
+   }
++  // Keep the displayed color cells fixed until this contact resolves.
++  if (!queuedProvisionalAction &&
++      (mappedInput.wasScreenTouchDown(x, y) || mappedInput.isScreenTouchHeld(x, y))) return true;
+   if (fastExisting) {
+     // Already attempted the exact mapping before the first paint. Only
+     // retry it on an explicit boundary action; normal quick actions need none.
+@@ -987,32 +1021,19 @@ bool OnPageHighlightActivity::processProvisional() {
+   } else if (!published || ((provisional->existing || queuedProvisionalAction) && highlightWrite::busy())) {
+     return true;
+   }
+-  if (!provisional->existing) index = published->index;
++  std::optional<HighlightToolbar::Action> action;
+   {
+     RenderLock lock(*this);
++    action = std::exchange(queuedProvisionalAction, std::nullopt);
++    if (!provisional->existing) index = published->index;
+     provisional.reset();
+-    if ((!queuedProvisionalAction || HighlightToolbar::boundary(*queuedProvisionalAction)) &&
+-        pageLoader && readerContext) page = pageLoader(readerContext, 0, hint);
+-  }
+-  if (const auto action = std::exchange(queuedProvisionalAction, std::nullopt)) {
+-    if (HighlightToolbar::boundary(*action)) {
+-      {
+-        RenderLock lock(*this);
+-        loadSavedRange(!fastExisting);
+-        if (fastExisting && !ready) {
+-          page.reset();
+-          provisional = quickBounds;
+-          requestUpdate();
+-        }
+-      }
+-      if (ready) applyToolbarAction(*action);
+-    } else {
+-      applyToolbarAction(*action);
++    if (!action || HighlightToolbar::boundary(*action)) {
++      if (pageLoader && readerContext) page = pageLoader(readerContext, 0, hint);
++      reloadToolbar(bounds);
++      if (!ready) return true;
+     }
+-  } else {
+-    RenderLock lock(*this);
+-    loadSavedRange();
+   }
++  if (action) applyToolbarAction(*action);
+   return true;
+ }
+ #endif
+@@ -1135,6 +1156,9 @@ void OnPageHighlightActivity::render(RenderLock&&) {
+       return HighlightToolbar::Bounds{r.x, r.y, r.width, r.height};
+     };
+     const HighlightToolbar::Bounds quote{selection.x, selection.y, selection.width, selection.height};
++#if FREEINK_DEVICE_X4PRO
++    lastQuote = quote;
++#endif
+     const HighlightToolbar::Bounds first{firstHandle.x, firstHandle.y, firstHandle.width, firstHandle.height};
+     const HighlightToolbar::Bounds last{lastHandle.x, lastHandle.y, lastHandle.width, lastHandle.height};
+     const auto before = neighbor(HighlightToolbar::Action::ExtendStart);
+diff --git a/src/activities/reader/OnPageHighlightActivity.h b/src/activities/reader/OnPageHighlightActivity.h
+index 197639d..241b337 100644
+--- a/src/activities/reader/OnPageHighlightActivity.h
++++ b/src/activities/reader/OnPageHighlightActivity.h
+@@ -116,6 +116,8 @@ class OnPageHighlightActivity final : public Activity {
+   bool pendingRangeSave = false, saveFailed = false;
+   std::optional<ProvisionalClipping> provisional;
+   std::optional<HighlightToolbar::Action> queuedProvisionalAction;
++  HighlightToolbar::Bounds lastQuote{};
++  void reloadToolbar(HighlightToolbar::Bounds bounds);
+   bool processProvisional();
+   uint32_t draftSourceStart = UINT32_MAX, draftSourceEnd = UINT32_MAX;
+   void rememberDraftSourceEdge(bool first, const Word& word);
+diff --git a/test/highlight_word_edit/OnPageHighlightActionsTest.cpp b/test/highlight_word_edit/OnPageHighlightActionsTest.cpp
+index 639265b..e297e2c 100644
+--- a/test/highlight_word_edit/OnPageHighlightActionsTest.cpp
++++ b/test/highlight_word_edit/OnPageHighlightActionsTest.cpp
+@@ -250,5 +250,18 @@ int main() {
+    OnPageHighlightActivity palette;palette.touchAction(action);palette.loop();
+    assert(palette.finished && static_cast<int>(CLIPPINGS.color)==static_cast<int>(action));
+  }
++ // Saved green -> blue while the toolbar is repainting, with and without Undo.
++ for (size_t count : {HighlightToolbar::Actions.size(), HighlightToolbar::Actions.size() + 1}) {
++   OnPageHighlightActivity popup;
++   popup.toolbar = HighlightToolbar::Layout::place(16, 100, 448, count);
++   CLIPPINGS.color = ClippingColor::Green;
++   const auto blue = popup.toolbar.button(3);
++   popup.mappedInput = {blue.x + blue.width / 2, blue.y + blue.height / 2, false, false, true};
++   RenderLock::busy = true;
++   popup.loop();
++   RenderLock::busy = false;
++   assert(popup.finished && !popup.action.editor && CLIPPINGS.color == ClippingColor::Solid);
++   assert(!popup.rangeChanged());
++ }
+  std::cout<<"Actual on-page handlers: live drag, one release write, inline draft, combined color, dictionary and failure rollback passed\n";
+ }
