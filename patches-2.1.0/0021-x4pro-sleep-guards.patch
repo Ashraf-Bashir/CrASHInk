@@ -1,0 +1,149 @@
+diff --git a/freeink-sdk/libs/hardware/PowerManager/src/PowerManager.cpp b/freeink-sdk/libs/hardware/PowerManager/src/PowerManager.cpp
+index 6f3f0db..5f0b575 100644
+--- a/freeink-sdk/libs/hardware/PowerManager/src/PowerManager.cpp
++++ b/freeink-sdk/libs/hardware/PowerManager/src/PowerManager.cpp
+@@ -47,7 +47,13 @@ void PowerManager::armWakeOnPins(uint64_t gpioMask, bool wakeLow) {
+ #else
+   const esp_sleep_ext1_wakeup_mode_t lowMode = ESP_EXT1_WAKEUP_ANY_LOW;
+ #endif
++#if FREEINK_DEVICE_X4PRO
++  // Never enter an unwakeable sleep if the power pin cannot be armed.
++  if (esp_sleep_enable_ext1_wakeup(gpioMask, wakeLow ? lowMode : ESP_EXT1_WAKEUP_ANY_HIGH) != ESP_OK)
++    esp_restart();
++#else
+   esp_sleep_enable_ext1_wakeup(gpioMask, wakeLow ? lowMode : ESP_EXT1_WAKEUP_ANY_HIGH);
++#endif
+   // ext1 hands each pad to the RTC domain for sleep, where the digital pull from
+   // pinMode() does not apply and esp_sleep_config_gpio_isolate() floats the pad.
+   // Set the idle-level pull in the RTC domain and keep that domain powered so it
+@@ -95,11 +101,24 @@ void PowerManager::waitForPowerButtonRelease() {
+ #if FREEINK_DEVICE_X4PRO
+   // EXT1 is level triggered. A single high sample during release bounce
+   // can immediately wake the reader, even with no new button press.
++  // A trapped button must not run the CPU at full speed or cause an
++  // immediate EXT1 boot loop. After two seconds, sample in light sleep
++  // until release. Remove the temporary timer before arming deep sleep.
++  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
++  const unsigned long began = millis();
+   unsigned idleSamples = 0;
+   while (idleSamples < 5) {
+-    delay(10);
++    if (!idleSamples && millis() - began >= 2000 &&
++        esp_sleep_enable_timer_wakeup(500000ULL) == ESP_OK) {
++      const auto result = esp_light_sleep_start();
++      esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
++      if (result != ESP_OK) delay(100);
++    } else {
++      delay(10);
++    }
+     idleSamples = digitalRead(pin) == pressedLevel ? 0 : idleSamples + 1;
+   }
++  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+ #else
+   while (digitalRead(pin) == pressedLevel) {
+     delay(50);
+diff --git a/lib/hal/HalPowerManager.cpp b/lib/hal/HalPowerManager.cpp
+index cbd50a6..49450ff 100644
+--- a/lib/hal/HalPowerManager.cpp
++++ b/lib/hal/HalPowerManager.cpp
+@@ -5,6 +5,7 @@
+ #include <PowerManager.h>
+ #include <WiFi.h>
+ #include <esp_sleep.h>
++#include <esp_system.h>
+ #include <soc/soc_caps.h>
+ 
+ #include <cassert>
+@@ -217,9 +218,18 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
+   // and arm the board-configured power pin immediately before sleeping.
+   freeink::PowerManager::waitForPowerButtonRelease();
+   esp_sleep_config_gpio_isolate();
++#if FREEINK_DEVICE_X4PRO
++  if (!freeink::PowerManager::armPowerButtonWakeup()) esp_restart();
++#else
+   freeink::PowerManager::armPowerButtonWakeup();
++#endif
+   gpio_deep_sleep_hold_en();
+   esp_deep_sleep_start();
++#if FREEINK_DEVICE_X4PRO
++  // Hardware sleep never returns. Do not resume a loop with the SD and
++  // display rails held off if the platform rejects this transition.
++  esp_restart();
++#endif
+ }
+ 
+ #if FREEINK_DEVICE_PICCO
+diff --git a/src/main.cpp b/src/main.cpp
+index 9b88d7f..75c4704 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -446,6 +446,15 @@ static bool stopStorageForSleep() {
+   if (!syncStorageBeforeTransition()) return false;
+   Storage.shutdown();
+   return true;
++#elif FREEINK_DEVICE_X4PRO
++  // SDMMC leaves the volume mounted if sync fails. Only retry that safe
++  // failure, never power off a volume with an outstanding write.
++  for (unsigned attempt = 0; attempt < 4; ++attempt) {
++    if (attempt) delay(100U << (attempt - 1));
++    if (Storage.shutdown()) return true;
++    LOG_ERR("SLP", "SD shutdown failed on attempt %u", attempt + 1);
++  }
++  return false;
+ #else
+   return Storage.shutdown();
+ #endif
+@@ -1505,6 +1514,11 @@ static void sleepWithChargingPreparation(SleepRequest request) {
+     readest::record(checkedReadestPath, readest::Status::Running, 0, true);
+     silentRestartToReadestAutoSync(ReadestAutoSync::Sleep, checkedReadestPath, isQuickResumeSleep);
+   }
++#endif
++#if FREEINK_DEVICE_X4PRO && !defined(SIMULATOR)
++  // Sync may have borrowed an existing connection, including an AP.
++  // Stop it before the SD flush, even if an error cancels power-down.
++  if (WiFi.getMode() != WIFI_OFF) WiFi.mode(WIFI_OFF);
+ #endif
+   // All sleep-time file writes are complete. Stop SDMMC before the power path
+   // cuts peripheral rails and isolates the bus pads; SPI boards are a no-op.
+@@ -1591,7 +1605,22 @@ void enterDeepSleepAfterReadestSync(const bool keepSleepFrame) {
+   deepSleepInProgress = true;
+   // The saved sleep screen stays on the card: the wake-up sync draws its popup over it.
+   static_cast<void>(keepSleepFrame);
++#if FREEINK_DEVICE_X4PRO && !defined(SIMULATOR)
++  if (WiFi.getMode() != WIFI_OFF) WiFi.mode(WIFI_OFF);
++  if (!stopStorageForSleep()) {
++    // The network activity has finished. Do not retry the sync or leave
++    // the retained sleep image visible over a running application.
++    readestSleepSyncBoot = false;
++    deepSleepInProgress = false;
++    gpio.startButtonCapture();
++    Frontlight.setOutputSuspended(false);
++    queueStorageSaveAlert();
++    activityManager.goHome();
++    return;
++  }
++#else
+   Storage.shutdown();
++#endif
+   putTiltSensorToSleepForDeepSleep();
+   display.deepSleep();
+   mirrorWakeShortPressToNvs();
+@@ -1862,7 +1891,7 @@ void setup() {
+       if (deviceSupportsChargePreparation() && Storage.begin()) {
+         cablePreparation = APP_STATE.loadFromFile() && !APP_STATE.chargePreparationFolder.empty();
+         if (cablePreparation) break;
+-        if (!Storage.shutdown()) {
++        if (!stopStorageForSleep()) {
+           LOG_ERR("BOOT", "USB sleep storage shutdown failed");
+           break;
+         }
+@@ -2400,6 +2429,9 @@ static void loopIsolatedBoot() {
+       Frontlight.setOutputSuspended(true);
+       putTiltSensorToSleepForDeepSleep();
+       display.deepSleep();
++#if FREEINK_DEVICE_X4PRO && !defined(SIMULATOR)
++      Frontlight.prepareForDeepSleep();
++#endif
+       powerManager.startDeepSleep(gpio);
+     } else {
+       LOG_ERR("BOOT", "Could not stop storage for sleep");

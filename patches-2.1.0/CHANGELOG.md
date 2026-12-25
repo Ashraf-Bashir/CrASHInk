@@ -16,3 +16,8 @@
 - Reconcile card changes automatically on Library entry. Refresh walks the card and rebuilds the visible list. Opening an EPUB from Browse also flags the catalogue for reconciliation.
 - Include zero-progress books in Recently Opened. Recheck reading status for Finished and Unfinished, and hide missing or finished entries in Priority.
 - Use matching filenames when generating and displaying EPUB thumbnails. Retry older missing-cover markers.
+
+### X4 Pro sleep
+
+- Stop borrowed Wi-Fi before flushing storage. Retry a failed card flush three times, including after Readest sleep sync. If the card still cannot save, return to Home with an error and keep the card powered.
+- Use light sleep when Power remains pressed. Clear temporary wake sources before arming the power button, restart on wake setup failure and shut down the frontlight on isolated startup screens.
