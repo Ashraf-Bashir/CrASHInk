@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Tap the top-bar battery icon or percentage to open Battery Analysis. Back returns to the previous screen. Remove the Battery tile and bottom shortcut while preserving existing app positions.
+
 - Keep color taps on the selected highlight during repaint and background saves. A missing word map no longer launches Edit when a save completes.
 
 - Preserve CSS strikethrough with EPUB styling on or off. Rebuild cached pages automatically.
