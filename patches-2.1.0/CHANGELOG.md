@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Respect Sync on open when reopening an EPUB, even after a cancelled first sync or a pending review. Manual sync remains available.
+- Add Battery to the shared bottom bar and keep the chart and paging controls above it.
+
 - X4 Pro now waits for a stable power-button release before arming wake and holds touchscreen reset low when cutting touch power.
 
 ### Changed
