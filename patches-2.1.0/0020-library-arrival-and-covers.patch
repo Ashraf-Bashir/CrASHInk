@@ -1,0 +1,405 @@
+diff --git a/lib/Epub/Epub.cpp b/lib/Epub/Epub.cpp
+index eb6231293e33be21c059379d7188f5f385ff655a..476f71b0cf192ab4ab6e99eeb27d7656b9826ea4 100644
+--- a/lib/Epub/Epub.cpp
++++ b/lib/Epub/Epub.cpp
+@@ -1764,7 +1764,7 @@ bool Epub::generateThumbBmpFromSource(int height, const GfxRenderer* renderer, c
+ bool Epub::generateThumbBmpFromSource(int width, int height, const GfxRenderer* renderer, const int readerFontId, bool* missingCover) {
+   if (missingCover) *missingCover = false;
+   normalizeThumbDimensions(width, height);
+-  const std::string thumbPath = coverGridThumbnailPath(getThumbBmpPathForDimensions(cachePath, width, height));
++  const std::string thumbPath = getThumbBmpPathForDimensions(cachePath, width, height);
+   if (cachedBmpMatchesDimensions(thumbPath, width, height)) return true;
+ 
+   const auto selected = selectedCoverHref();
+@@ -1851,7 +1851,7 @@ bool Epub::generateThumbBmpInternal(int width, int height, const bool adaptiveCo
+   normalizeThumbDimensions(width, height);
+   std::string thumbPath = adaptiveContain ? getAdaptiveThumbBmpPathForDimensions(cachePath, width, height)
+                                           : getThumbBmpPathForDimensions(cachePath, width, height);
+-  if (monoDither == MonoDither::PreserveTones) thumbPath = coverGridThumbnailPath(std::move(thumbPath));
++  // Home and Library both read EpubThumbnailPath::fixed. Dithering affects pixels only.
+ 
+   // Already generated with matching dimensions, return true
+   if (cachedBmpMatchesDimensions(thumbPath, width, height, adaptiveContain)) {
+diff --git a/lib/Epub/EpubCoverChoice.h b/lib/Epub/EpubCoverChoice.h
+index 0a9fb83b74923eedbce31f8df64e229528ce1ee1..93034a571e99a6ecdf03c786faec0ed75db9a6bd 100644
+--- a/lib/Epub/EpubCoverChoice.h
++++ b/lib/Epub/EpubCoverChoice.h
+@@ -6,7 +6,7 @@
+ #include <string_view>
+ 
+ namespace EpubCoverChoice {
+-inline constexpr char MissingMarker[] = "/library-cover-missing-v2";
++inline constexpr char MissingMarker[] = "/library-cover-missing-v3";
+ constexpr size_t MaxHrefBytes = 512;
+ constexpr size_t MaxImageBytes = 16 * 1024 * 1024;
+ constexpr unsigned Window = 8;
+diff --git a/lib/LibraryIndex/LibraryBuilder.cpp b/lib/LibraryIndex/LibraryBuilder.cpp
+index f00b1e66f6c32d9ea635d0222f114f4a0cf7ba3d..26602325ec38700778a99359249ba1383cb0781b 100644
+--- a/lib/LibraryIndex/LibraryBuilder.cpp
++++ b/lib/LibraryIndex/LibraryBuilder.cpp
+@@ -1459,13 +1459,8 @@ bool emitIndex(const char* folderStagePath, WalkState& st, BuildStats& stats) {
+ 
+   // --- arrival order -------------------------------------------------------
+   //
+-  // Primary key is the file's creation time. firstSeen breaks ties and orders
+-  // books without a timestamp. It comes from the PREVIOUS index, so it is no longer a
+-  // dense sequence in walk order — a rebuild reuses each book's original number
+-  // and only hands out new ones for books it has never seen. The arrival order
+-  // has to be SORTED rather than assumed, or "Recent" silently degrades into
+-  // "the order the card enumerates in" — exactly the bug reconciliation exists
+-  // to prevent. Title position completes the key, so it never needs refining.
++  // A transfer can preserve a years-old timestamp. Discovery order survives
++  // rebuilds and renames. Only equal arrival numbers use the FAT timestamp.
+   if (!permutation(sortConfig(), false, [&](const uint16_t t, const uint16_t s, uint16_t, SortEntry& key) {
+         uint32_t creationTime = 0;
+         uint16_t firstSeen = 0;
+@@ -1473,8 +1468,8 @@ bool emitIndex(const char* folderStagePath, WalkState& st, BuildStats& stats) {
+             !stage.read(stageOffset(s) + offsetof(StagedEntry, record) + offsetof(ClixRecord, firstSeen), &firstSeen,
+                         sizeof(firstSeen)))
+           return false;
+-        putBigEndian(key.key, creationTime, sizeof(creationTime));
+-        putBigEndian(key.key + 4, firstSeen, sizeof(firstSeen));
++        putBigEndian(key.key, firstSeen, sizeof(firstSeen));
++        putBigEndian(key.key + sizeof(firstSeen), creationTime, sizeof(creationTime));
+         putBigEndian(key.key + 6, t, sizeof(t));
+         key.source = s;
+         return true;
+diff --git a/lib/LibraryIndex/LibraryFormat.h b/lib/LibraryIndex/LibraryFormat.h
+index d445332fad0fe1ded7beb146fc6db05c757a01ab..a5c232bd907939810d3b5a9aab4957d33d756bfa 100644
+--- a/lib/LibraryIndex/LibraryFormat.h
++++ b/lib/LibraryIndex/LibraryFormat.h
+@@ -35,7 +35,7 @@ inline constexpr uint32_t CLIX_UNKNOWN_SERIES_POSITION = 0xFFFFFFFFu;
+ // Bump when the fold or a permutation's sort key changes.
+ // Forces fold and ranks to be rebuilt while firstSeen values are preserved, so
+ // arrival history survives.
+-inline constexpr uint8_t CLIX_FOLD_VERSION = 3;
++inline constexpr uint8_t CLIX_FOLD_VERSION = 4;  // Arrival is ordered by first discovery, then file time.
+ 
+ inline constexpr uint32_t CLIX_ALIGN = 512;
+ inline constexpr size_t CLIX_FOLD_BYTES = 96;
+diff --git a/src/RecentBooksStore.cpp b/src/RecentBooksStore.cpp
+index 98ed9786e2ebb5592ae0d806149ff057fc41a431..3cdfbdf5d3cf19a9cd2b9909a3158dfcb10197d6 100644
+--- a/src/RecentBooksStore.cpp
++++ b/src/RecentBooksStore.cpp
+@@ -3,6 +3,7 @@
+ #include <Epub.h>
+ #include <FsHelpers.h>
+ #include <HalStorage.h>
++#include <LibraryBuilder.h>
+ #include <Logging.h>
+ #include <OpenedBooks.h>
+ #include <Serialization.h>
+@@ -96,6 +97,9 @@ void RecentBooksStore::addOrUpdateBook(const std::string& path, const std::strin
+       changed = true;
+     }
+   } else {
++    // Files opened through Browse can predate any transfer notification.
++    // Reconcile on the next Library visit, outside the reader open path.
++    if (FsHelpers::hasEpubExtension(path)) library::invalidateLibraryIndex(true);
+     recentBooks.insert(recentBooks.begin(), {path, title, author, coverBmpPath, coverState});
+     changed = true;
+     if (recentBooks.size() > MAX_RECENT_BOOKS) {
+diff --git a/src/activities/library/LibraryActivity.cpp b/src/activities/library/LibraryActivity.cpp
+index 9d2d193e95b481cf7095d8b13869f3636a7c410c..9e90810a620006c8131cc8602f617d4b35475c76 100644
+--- a/src/activities/library/LibraryActivity.cpp
++++ b/src/activities/library/LibraryActivity.cpp
+@@ -106,7 +106,6 @@ struct LibraryActivity::Scan {
+   std::atomic<bool> snapshotReady{false};
+   bool keepVisible = false, snapshotValid = false, snapshotOpened = false;
+ 
+-  bool probeIndex = false;
+   bool prepareMembership = true;
+   Sort viewSort = Sort::DateAdded;
+   bool descending = true;
+@@ -203,10 +202,8 @@ struct LibraryActivity::Scan {
+       if (!scan.snapshotValid && !scan.cancel.load()) LOG_ERR("LIB", "Cannot retain visible catalog during update");
+       scan.snapshotReady.store(true, std::memory_order_release);
+     }
+-    library::LibraryChangeProbe probe;
+-    scan.succeeded = library::buildLibraryIndex("/", scan.stats, scan.readMetadata, &callbacks,
+-                                              scan.probeIndex ? &probe : nullptr);
+-    if (scan.succeeded && scan.stats.indexReplaced) {
++    scan.succeeded = library::buildLibraryIndex("/", scan.stats, scan.readMetadata, &callbacks, nullptr);
++    if (scan.succeeded && (scan.stats.indexReplaced || scan.refresh)) {
+       scan.percent.store(80);
+       scan.prepareView();
+     }
+@@ -258,7 +255,10 @@ void LibraryActivity::onEnter() {
+     seriesScratch.reserve(128);
+     genreScratch.reserve(128);
+     subtitleScratch.reserve(448);
+-    sort = SETTINGS.librarySortMethod == static_cast<uint8_t>(Sort::DateAdded) ? Sort::DateAdded : Sort::RecentlyRead;
++    // A normal visit starts with every indexed arrival. The user can still
++    // switch to opening history or return to an in-progress sync view.
++    sort = Sort::DateAdded;
++    libraryCheckedThisBoot = libraryChangedThisBoot = false;
+     priorityOnly = SETTINGS.libraryPriorityReadingSelected != 0;
+     descending = true;
+     if (restoreSync) {
+@@ -298,12 +298,12 @@ void LibraryActivity::onExit() {
+ }
+ 
+ void LibraryActivity::refreshIndexIfNeeded() {
+-  explicitRefreshProbe = false;
+   changeProbe.reset();
+   changeCheckStarted = false;
+   refreshCheckFailed = false;
+   refreshSuggested = library::libraryIndexNeedsRefresh();
+   if (priorityOnly) {
++    priorityLoaded = false;
+     applyFilter();
+     return;
+   }
+@@ -346,7 +346,6 @@ void LibraryActivity::rebuildIndex(const bool refresh, const bool keepVisible) {
+     queuedKeepVisible |= keepVisible;
+     return;
+   }
+-  explicitRefreshProbe = false;
+   changeProbe.reset();
+   changeCheckStarted = false;
+   refreshSuggested = false;
+@@ -360,9 +359,8 @@ void LibraryActivity::rebuildIndex(const bool refresh, const bool keepVisible) {
+     scan->refresh = refresh;
+     scan->keepVisible = keepVisible;
+     scan->viewSort = sort; scan->descending = descending; scan->hideFinished = SETTINGS.libraryHideFinishedBooks;
+-    // In a Recently Opened view there is no UI index handle, so the worker may probe it safely.
+-    scan->probeIndex = refresh && sort == Sort::RecentlyRead;
+-    scan->prepareMembership = !priorityPicking && !priorityOnly;
++    // Completion filters are evaluated from the live stats during handoff.
++    scan->prepareMembership = !priorityPicking && !priorityOnly && !scan->hideFinished;
+     scan->query = query; scan->order = indexOrder();
+     activeScan = scan;
+     if (xTaskCreate(&Scan::run, "LibraryScan", 12288, scan.get(), tskIDLE_PRIORITY, nullptr) == pdPASS) {
+@@ -463,13 +461,13 @@ void LibraryActivity::finishScan(const Scan& finished) {
+     if (recentsChanged) RECENT_BOOKS.saveToFile();
+   }
+   // Same catalog (or a failed/cancelled update) keeps the live filter, viewport, cover pixels and clocks.
+-  if (!(reveal && !scanFailed) && finished.keepVisible && (sort == Sort::RecentlyRead ? !recentsChanged : !stats.indexReplaced)) {
++  if (!refresh && finished.keepVisible && (sort == Sort::RecentlyRead ? !recentsChanged : !stats.indexReplaced)) {
+     requestUpdate();
+     return;
+   }
+   warmedCoverView = 0;
+   applyFilter();
+-  if ((reveal && !scanFailed) || (stats.added && sort == Sort::DateAdded && !priorityOnly) ||
++  if ((refresh && !scanFailed && !priorityOnly) || (stats.added && sort == Sort::DateAdded && !priorityOnly) ||
+       (!finished.keepVisible && (stats.indexReplaced || !refresh))) resetViewport();
+   else if (gridPageStart >= rowCount() && !filterWork) resetViewport();
+   requestUpdate();
+@@ -531,7 +529,7 @@ void LibraryActivity::advanceRecentFilter() {
+       library::foldInto(filterWork->combined, filterWork->folded);
+       include = library::matchesQuery(filterWork->folded, filterWork->needle);
+     }
+-    if (include) include = RecentBookProgress::loadCachedEpubPercent(book) >= 0.5f;
++    // Opening the book is sufficient, even before its first page turn.
+     if (include && SETTINGS.libraryHideFinishedBooks) include = !BookActions::isBookCompletedForList(book.path);
+     if (include) recentRows[recentCount++] = static_cast<uint16_t>(row);
+   }
+@@ -654,7 +652,7 @@ uint64_t LibraryActivity::viewCacheKey(const bool recent) const {
+                                  SETTINGS.libraryUseMetadata};
+   add(preferences, sizeof(preferences));
+   if (recent) {
+-    constexpr uint8_t progressFilterVersion = 1;
++    constexpr uint8_t progressFilterVersion = 2;
+     add(&progressFilterVersion, sizeof(progressFilterVersion));
+     for (const auto& book : RECENT_BOOKS.getBooks()) {
+       add(book.path.data(), book.path.size());
+@@ -764,7 +762,13 @@ void LibraryActivity::applyFilter() {
+     filterFailed = true;
+     return;
+   }
+-  if (!priorityPicking && restoreFilterCache() && filterProcessedCount == filterSourceCount) return;
++  // Completion can change independently of the catalogue (for example via
++  // a reader or sync). Only cache membership independent of reading state.
++  if (!priorityPicking && bookStatusFilter() == CrossPointSettings::LIBRARY_BOOKS_BOTH) {
++    if (restoreFilterCache() && filterProcessedCount == filterSourceCount) return;
++  } else {
++    cachedViewKey = viewCacheKey(false);
++  }
+   warmedCoverView = 0;
+   // One bounded scratch object (~2 KiB of reused strings plus optional 512-byte
+   // folder checkpoints), released on completion/cancel instead of per-book churn.
+@@ -1062,24 +1066,12 @@ bool LibraryActivity::isPullRefreshStart(const int x, const int y) const {
+ void LibraryActivity::refreshLibrary() {
+   const bool keepVisible = uiReady && rowCount() > 0;
+   pendingOpenRow = -1;
+-  if (explicitRefreshProbe) return;
+-  // History cannot contain unopened files. Switch only after a successful
+-  // explicit refresh, including when another task already indexed the upload.
++  // Explicit Refresh always visits the card. Do not reuse a probe result or
++  // stale membership if the set of paths happens to be unchanged.
+   revealCatalogAfterRefresh = !priorityOnly && !priorityPicking && sort == Sort::RecentlyRead;
+   paintedScanProgress = UINT32_MAX;
+-  if (!scan && !scanQueued && !backgroundScanActive() && !activityManager.isPreparingBook() &&
+-      sort != Sort::RecentlyRead && !library::libraryIndexNeedsRefresh() &&
+-      library::libraryIndexCanProbe(index, SETTINGS.libraryUseMetadata != 0)) {
+-    // SdFat cannot open this file twice. Probe on the UI's current handle and
+-    // leave the live membership and covers intact until a real change is known.
+-    changeProbe.begin(index, true);
+-    explicitRefreshProbe = true;
+-    refreshSuggested = false;
+-    refreshCheckFailed = false;
+-    scanCancelledThisVisit = false;
+-  } else {
+-    rebuildIndex(true, keepVisible);
+-  }
++  library::invalidateViewCache();
++  rebuildIndex(true, keepVisible);
+   requestUpdate();
+ }
+ 
+@@ -1097,6 +1089,9 @@ void LibraryActivity::applyPriorityFilter() {
+   const auto needle = library::fold(query);
+   std::string combined, folded;
+   for (size_t i = 0; i < entries.size(); ++i) {
++    // Older builds and remote completion can leave stale saved entries.
++    // Keep an unreadable card from causing a destructive queue rewrite.
++    if (!Storage.exists(entries[i].path.c_str()) || BookActions::isBookCompletedForList(entries[i].path)) continue;
+     if (!needle.empty()) {
+       combined = entries[i].title;
+       combined += ' ';
+@@ -1157,6 +1152,8 @@ void LibraryActivity::togglePriorityPickStatus(const uint8_t status) {
+ void LibraryActivity::beginPriorityPick() {
+   prioritySaveFailed = priorityFull = false;
+   priorityPicking = selectingBooks = true;
++  // Always include newly discovered books when opening the picker.
++  SETTINGS.libraryPriorityAddStatus |= CrossPointSettings::LIBRARY_BOOKS_UNREAD;
+   priorityPicks.clear();
+   priorityPicksBytes = 0;
+   priorityOriginalSort = sort;
+@@ -1166,6 +1163,7 @@ void LibraryActivity::beginPriorityPick() {
+   sort = Sort::DateAdded;
+   descending = true;
+   priorityOnly = false;
++  libraryCheckedThisBoot = libraryChangedThisBoot = false;
+   refreshIndexIfNeeded();
+   resetViewport();
+   requestUpdate();
+@@ -1193,7 +1191,6 @@ void LibraryActivity::finishPriorityPick(const bool apply) {
+   else query = std::move(priorityOriginalQuery);
+   priorityOriginalQuery.clear();
+   changeProbe.reset();
+-  explicitRefreshProbe = false;
+   changeCheckStarted = false;
+   applyFilter();
+   resetViewport();
+@@ -1228,7 +1225,6 @@ void LibraryActivity::openLibraryFilter() {
+       SETTINGS.libraryPriorityReadingSelected = 1;
+       if (!SETTINGS.saveToFile()) LOG_ERR("LIB", "Cannot save the Priority Reading view");
+       changeProbe.reset();
+-      explicitRefreshProbe = false;
+       changeCheckStarted = false;
+       applyFilter();
+     } else {
+@@ -1488,34 +1484,10 @@ void LibraryActivity::pollLibraryChanges() {
+   // Start after the first library paint. All access shares this activity's render
+   // lock and index handle (SdFat permits only one reader per path).
+   if (!uiReady || scan || scanQueued || backgroundScanActive() || scanCancelledThisVisit) return;
+-  if (explicitRefreshProbe) {
+-    auto status = library::LibraryChangeProbe::State::Changed;
+-    if (!library::libraryIndexNeedsRefresh()) {
+-      const auto started = millis();
+-      for (unsigned item = 0; item < 16; ++item) {
+-        status = changeProbe.step(index);
+-        if ((status != library::LibraryChangeProbe::State::ReadingIndex &&
+-             status != library::LibraryChangeProbe::State::Walking) || millis() - started >= 6) break;
+-      }
+-      if (status == library::LibraryChangeProbe::State::ReadingIndex ||
+-          status == library::LibraryChangeProbe::State::Walking) return;
+-    }
+-    explicitRefreshProbe = false;
+-    changeProbe.reset();
+-    changeCheckStarted = true;
+-    if (status == library::LibraryChangeProbe::State::Unchanged) {
+-      libraryCheckedThisBoot = true;
+-      libraryChangedThisBoot = refreshSuggested = refreshCheckFailed = false;
+-      requestUpdate();
+-      return;
+-    }
+-    // Only the changed case copies the old index and installs a new one.
+-    rebuildIndex(true, rowCount() > 0);
+-    return;
+-  }
+   // The Priority list has its own paths. Only an explicit refresh should
+   // check the full catalog while this list's covers and badges are loading.
+   if (priorityOnly) return;
++  if (scanFailed) return;  // A failed SD operation requires an explicit retry.
+   if (library::libraryIndexNeedsRefresh()) {
+     changeProbe.reset();
+     rebuildIndex(true, true);
+@@ -1541,8 +1513,13 @@ void LibraryActivity::pollLibraryChanges() {
+   if (libraryCheckedThisBoot) return;
+   const auto status = changeProbe.step(index);
+   if (status == library::LibraryChangeProbe::State::Unchanged) libraryCheckedThisBoot = true;
+-  if (status == library::LibraryChangeProbe::State::Changed ||
+-      status == library::LibraryChangeProbe::State::Unavailable) {
++  if (status == library::LibraryChangeProbe::State::Changed) {
++    changeProbe.reset();
++    rebuildIndex(true, rowCount() > 0);
++    requestUpdate();
++    return;
++  }
++  if (status == library::LibraryChangeProbe::State::Unavailable) {
+     libraryCheckedThisBoot = true;
+     libraryChangedThisBoot = true;
+     refreshSuggested = true;
+@@ -1723,7 +1700,7 @@ void LibraryActivity::provideRow(void* user, const uint16_t row, fui::ListItem&
+   item.label = self->rowScratch.title.c_str();
+   if (!self->rowScratch.author.empty()) item.subtitle = self->rowScratch.author.c_str();
+   if (self->priorityOnly && self->prioritySort == PrioritySort::Manual) {
+-    self->priorityTitleScratch = std::to_string(self->priorityRows[row] + 1);
++    self->priorityTitleScratch = std::to_string(row + 1);
+     self->priorityTitleScratch += ". ";
+     self->priorityTitleScratch += self->rowScratch.title;
+     item.label = self->priorityTitleScratch.c_str();
+@@ -1758,7 +1735,7 @@ void LibraryActivity::provideRow(void* user, const uint16_t row, fui::ListItem&
+   if (self->priorityPicking) {
+     const auto& path = self->rowScratch.path;
+     const bool alreadyQueued = self->priority.find(path) >= 0;
+-    item.enabled = !alreadyQueued;
++    item.enabled = !alreadyQueued && !BookActions::isBookCompletedForList(path);
+     item.toggleChecked = alreadyQueued || self->isPriorityPicked(path);
+     return;
+   }
+@@ -2437,7 +2414,7 @@ void LibraryActivity::toggleSelectedBook(int row) {
+   RecentBook book;
+   if (!readBook(row, book)) return;
+   if (priorityPicking) {
+-    if (priority.find(book.path) >= 0) return;
++    if (priority.find(book.path) >= 0 || BookActions::isBookCompletedForList(book.path)) return;
+     const auto picked = std::find_if(priorityPicks.begin(), priorityPicks.end(),
+                                     [&book](const auto& entry) { return entry.path == book.path; });
+     if (picked != priorityPicks.end()) {
+@@ -2607,9 +2584,9 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+     });
+     items.insert(position, {FileBrowserAction::ChooseCover, StrId::STR_CHOOSE_BOOK_COVER});
+   }
+-  if (priorityPosition < 0) {
++  if (priorityPosition < 0 && !BookActions::isBookCompletedForList(book.path)) {
+     items.insert(items.begin(), {FileBrowserAction::AddPriorityReading, StrId::STR_PRIORITY_READING_ADD});
+-  } else {
++  } else if (priorityPosition >= 0) {
+     items.insert(items.begin(), {FileBrowserAction::RemovePriorityReading, StrId::STR_PRIORITY_READING_REMOVE});
+     if (priorityOnly && prioritySort == PrioritySort::Manual && query.empty()) {
+       auto position = items.begin() + 1;
+diff --git a/src/activities/library/LibraryActivity.h b/src/activities/library/LibraryActivity.h
+index 068662f1838f843a55e62fa73c32b376dd334978..63e1690cac7c116855afe2e001eb19e9cfa6036f 100644
+--- a/src/activities/library/LibraryActivity.h
++++ b/src/activities/library/LibraryActivity.h
+@@ -72,7 +72,7 @@ class LibraryActivity final : public Activity {
+     resetViewport();
+   }
+   void simulatorRefresh() { refreshLibrary(); }
+-  bool simulatorRefreshing() const { return explicitRefreshProbe || scan || scanQueued; }
++  bool simulatorRefreshing() const { return scan || scanQueued; }
+   bool simulatorBuildingCatalog() const { return scan || scanQueued; }
+   bool simulatorFiltered() const { return !filterWork && !filterFailed; }
+   uint16_t simulatorCoverWidth() const { return gridCoverWidth; }
+@@ -103,7 +103,6 @@ class LibraryActivity final : public Activity {
+   library::LibraryIndexFile index;
+   library::LibraryChangeProbe changeProbe;
+   bool changeCheckStarted = false;
+-  bool explicitRefreshProbe = false;
+   bool revealCatalogAfterRefresh = false;
+   bool refreshSuggested = false;
+   bool refreshCheckFailed = false;
