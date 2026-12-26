@@ -1,0 +1,416 @@
+diff --git a/src/activities/library/LibraryActivity.cpp b/src/activities/library/LibraryActivity.cpp
+index aa57a5556c5cd7a0a2f2151cd720ad383181bd05..351f9125a5a50782c6558837a271f4a094731b52 100644
+--- a/src/activities/library/LibraryActivity.cpp
++++ b/src/activities/library/LibraryActivity.cpp
+@@ -1,4 +1,5 @@
+ #include "LibraryActivity.h"
++#include "ShelfSnapshot.h"
+ #include "readest/ReadestStore.h"
+ 
+ #include "EpubCoverPickerActivity.h"
+@@ -301,6 +302,8 @@ void LibraryActivity::onEnter() {
+ 
+ void LibraryActivity::onExit() {
+   rememberShelf(true);
++  historyReader.close();
++  shelf::catalog().historyRow=0;
+   pendingOpenRow = -1;
+   if (scan) scan->cancel.store(true, std::memory_order_relaxed);
+   saveViewProgress();
+@@ -438,7 +441,12 @@ void LibraryActivity::finishScan(const Scan& finished) {
+   const bool refresh = finished.refresh;
+   indexReads=stats.parsed;
+   indexReused=stats.metadataReused+stats.metadataCached;
+-  if (stats.indexReplaced){shelf::catalog().ready=false;shelfPending=false;}
++  if (stats.indexReplaced){
++    auto& c=shelf::catalog();
++    c.ready=c.filling=shelfPending=false;
++    c.attempted=true;
++    Storage.remove(shelf::snapshotPath);
++  }
+   scanFailed = !finished.succeeded;
+   scanFailureText = stats.failure == library::BuildFailure::Cancelled      ? StrId::STR_LIBRARY_SCAN_CANCELLED
+                     : stats.failure == library::BuildFailure::TooManyBooks ? StrId::STR_LIBRARY_TOO_MANY_BOOKS
+@@ -1527,7 +1535,11 @@ void LibraryActivity::loop() {
+   if (!lock.ownsLock()) return;
+   inputOverflow = false;
+   if (readestRevision != readest::Journal::revision()) {
+-    if(shelfActive && !scan && !shelfPending){ refreshAllStats=true;beginShelf(); }
++    if(shelfActive && !scan && !shelfPending){
++      auto& c=shelf::catalog();
++      for(auto& row:c.rows)row.needsStats=row.valid;
++      c.pendingStats=true;c.statsCursor=0;
++    }
+     reloadReadestLog();
+     requestUpdate();
+   }
+@@ -1551,7 +1563,10 @@ void LibraryActivity::loop() {
+   if (touchTracking || panel!=Panel::None || activityManager.isPreparingBook()) return;
+   pollScan();
+   if(shelfActive && !scan && !scanQueued && !backgroundScanActive()){
+-    if(shelfPending) loadShelfRow();
++    if(shelfPending){
++      const auto start=millis();
++      for(unsigned n=0;n<32 && shelfPending && millis()-start<12;++n)loadShelfRow();
++    }
+     else if(shelf::catalog().states!=shelf::revision())beginShelf();
+   }
+   // One metadata entry per idle input cycle; no ZIP parsing or automatic rebuild.
+@@ -1561,6 +1576,8 @@ void LibraryActivity::loop() {
+   // Keep the book opener and SD scan from competing for the same EPUB.
+   if (!activityManager.isPreparingBook() && !scanQueued && !backgroundScanActive()) {
+     loadGridPageCovers();
++    if(shelfActive && !shelfPending && !scan && uiReady && index.isOpen() &&
++       !coverWorker.busy() && !mappedInput.hasPendingActivity())idleShelfStats();
+   }
+ }
+ 
+@@ -2386,7 +2403,7 @@ void LibraryActivity::loadGridPageCovers() {
+     }
+   }
+   // Visible covers remain interactive; off-screen prefetch waits for membership work.
+-  if (filterWork || shelfPending) return;
++  if (filterWork || shelfPending || (shelfActive && shelf::catalog().pendingStats)) return;
+   // Alternate adjacent pages, one job at a time. Never wrap or prefetch
+   // a visible slot, and don't spin if both neighbours are already warm.
+   if(prefetchFinished || !visible)return;
+@@ -2990,6 +3007,7 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+ // happen under the same render lock as input, after visible interactions.
+ void LibraryActivity::updateShelfRow(shelf::Entry& e) {
+   const auto& path=e.book.path;
++  e.needsStats=false;
+   auto state=shelf::read(path);
+   unsigned rank=0;
+   for(const auto& recent:RECENT_BOOKS.getBooks()){
+@@ -3013,12 +3031,27 @@ void LibraryActivity::beginShelf(){
+   auto& c=shelf::catalog();
+   const auto revision=library::libraryPathRevision();
+   const auto states=shelf::revision();
++  if(!c.attempted && index.isOpen()){
++    c.attempted=true;
++    if(!library::libraryIndexNeedsRefresh() && shelf::restoreSnapshot(c,index.header())){
++      c.ready=true;c.paths=revision;c.states=states;
++      c.pendingStats=true;c.statsCursor=0;
++      c.prepare();
++      LOG_INF("LIB","Restored %u shelf rows from SD",unsigned(c.rows.size()));
++    }
++  }
+   if(c.ready && c.paths==revision && c.rows.size()==index.bookCount() && !refreshAllStats){
+     if(c.states!=states){
+       for(auto& row:c.rows){
+         if(!row.valid)continue;
+         if(!shelf::changedSince(c.states,row.key))continue;
+-        updateShelfRow(row);
++        if(states-c.states==1 && !restoreShelf){
++          updateShelfRow(row);
++          c.dirty=true;
++        }else{
++          row.needsStats=true;
++          c.pendingStats=true;c.statsCursor=0;
++        }
+       }
+       unsigned recentRank=0;
+       for(const auto& recent:RECENT_BOOKS.getBooks()){
+@@ -3035,22 +3068,27 @@ void LibraryActivity::beginShelf(){
+     return;
+   }
+   if(!index.isOpen()){shelfActive=false;shelfPending=false;applyPriorityFilter();return;}
+-  if(!shelfPending || c.paths!=revision || c.rows.size()!=index.bookCount()){
++  if(c.filling && c.paths==revision && c.rows.size()==index.bookCount()){
++    shelfPending=true;
++    return;
++  }
++  {
++    c.filling=true;
+     c.previous=std::move(c.rows);
+     c.lookup.clear();
+     for(uint16_t i=0;i<c.previous.size();++i)
+       if(c.previous[i].valid)c.lookup[c.previous[i].key]=i;
+     c.rows.clear();c.rows.resize(index.bookCount());
+     c.cursor=0;c.ready=false;c.paths=revision;
+-    refreshAllStats|=c.states!=states;
++    c.previousStates=c.states;
+     c.states=states;
++    c.stride=0;
++    if(!index.buildFolderCheckpoints(c.offsets.data(),c.stride))c.stride=0;
+     c.opened.clear();
+-    library::OpenedBooks history;
+-    if(history.open()){
+-      std::string path;
+-      for(uint32_t i=0;i<std::min<uint32_t>(history.count(),2048);i++)
+-        if(history.read(i,path))c.opened.emplace(library::clixPathHash(path.data(),path.size()),i);
+-      history.close();
++    uint32_t rank=0;
++    for(const auto& recent:RECENT_BOOKS.getBooks()){
++      const auto& path=recent.path;
++      c.opened.emplace(library::clixPathHash(path.data(),path.size()),rank++);
+     }
+     visibleRows.clear();
+     counts.fill(0);
+@@ -3066,7 +3104,8 @@ void LibraryActivity::loadShelfRow(){
+     const uint16_t i=c.cursor++;
+     auto& e=c.rows[i];
+     library::ClixRecord r{};
+-    if(!index.readRecord(i,r)||!index.readPath(r,e.book.path)){
++    if(!index.readRecord(i,r)||!(c.stride?index.readPath(r,e.book.path,c.offsets.data(),c.stride)
++                                           :index.readPath(r,e.book.path))){
+       filterFailed=true;
+       return;
+     }
+@@ -3088,14 +3127,12 @@ void LibraryActivity::loadShelfRow(){
+     e.valid=true;e.ordinal=i;e.arrival=r.firstSeen;e.size=r.fileSize;e.modified=r.modificationTime;
+     auto opened=c.opened.find(e.key);
+     e.openedRank=opened==c.opened.end()?UINT32_MAX:opened->second;
+-    if(!reuse||refreshAllStats)updateShelfRow(e);
+-    if(c.cursor<c.rows.size()){
+-      if(c.cursor==12 && prefs.status==0 && !priorityOnly && !prefs.view().top && prefs.view().sort==shelf::Title && !prefs.view().reverse){
+-        c.prepare();shelfPending=false;filterShelf();shelfPending=true;
+-      }
+-      return;
+-    }
++    e.needsStats=e.needsStats||!reuse||refreshAllStats||shelf::changedSince(c.previousStates,e.key);
++    if(c.cursor<c.rows.size())return;
+   }
++  historyReader.close();
++  c.historyPending=true;c.historyRow=0;
++  c.filling=false;c.pendingStats=true;c.statsCursor=0;c.dirty=true;
+   c.previous.clear();c.previous.shrink_to_fit();c.lookup.clear();c.opened.clear();
+   c.prepare();
+   c.ready=!filterFailed;
+@@ -3105,6 +3142,85 @@ void LibraryActivity::loadShelfRow(){
+   requestUpdate();
+ }
+ 
++// Defer per-book SD probes until after first paint. Never wait for all
++// books before opening a page. Refresh visible badges before offscreen data.
++void LibraryActivity::idleShelfStats(){
++  auto& c=shelf::catalog();
++  if(c.ready && c.dirty && c.paths==library::libraryPathRevision() && !c.savedOnce){
++    c.savedOnce=true;
++    c.dirty=false;
++    shelf::saveSnapshot(c,index.header());
++    return;
++  }
++  if(!c.pendingStats){
++    if(c.ready && c.dirty && c.paths==library::libraryPathRevision()){
++      c.dirty=false;
++      shelf::saveSnapshot(c,index.header());
++    }
++    return;
++  }
++  const int first=gridEnabled()?gridPageStart:topIndex;
++  int id=-1;
++  for(int i=std::max(0,first);i<std::min(rowCount(),first+shelfPageRows);++i){
++    if(c.rows[visibleRows[i]].needsStats){id=visibleRows[i];break;}
++  }
++  const bool visible=id>=0;
++  if(!visible && c.historyPending){
++    if(!c.historyRow && !historyReader.open()){c.historyPending=false;return;}
++    std::string path;
++    for(int i=0;i<8 && c.historyRow<std::min<uint32_t>(historyReader.count(),2048);++i){
++      if(historyReader.read(c.historyRow,path)){
++        const auto key=library::clixPathHash(path.data(),path.size());
++        for(auto& row:c.rows)if(row.valid && row.key==key && row.book.path==path){
++          row.opened=true;
++          row.openedRank=c.historyRow;
++          break;
++        }
++      }
++      ++c.historyRow;
++    }
++    if(c.historyRow>=std::min<uint32_t>(historyReader.count(),2048)){
++      historyReader.close();c.historyPending=false;c.dirty=true;c.prepare();
++      if(prefs.view().sort==shelf::LastOpen)filterShelf();
++    }
++    return;
++  }
++  while(id<0 && c.statsCursor<c.rows.size()){
++    const int next=c.statsCursor++;
++    if(c.rows[next].valid && c.rows[next].needsStats)id=next;
++  }
++  if(id<0){
++    c.pendingStats=false;
++    return;
++  }
++  auto& e=c.rows[id];
++  const auto status=e.status, progress=e.progress;
++  const auto left=e.left,done=e.completed,rank=e.openedRank;
++  const auto clips=e.clips;
++  const bool hidden=e.hidden,opened=e.opened;
++  auto groups=e.groups;
++  updateShelfRow(e);
++  const bool membership=status!=e.status || hidden!=e.hidden || groups!=e.groups ||
++                        (prefs.duration && left!=e.left);
++  const bool order=progress!=e.progress || done!=e.completed || rank!=e.openedRank;
++  const bool badge=opened!=e.opened || clips!=e.clips || left!=e.left || progress!=e.progress;
++  if(!membership && !order && !badge)return;
++  c.dirty=true;
++  if(membership || order)c.prepare();
++  if(membership && !prefs.status && !prefs.duration && prefs.collection.empty() && hidden==e.hidden){
++    if(status!=e.status && std::find(visibleRows.begin(),visibleRows.end(),id)!=visibleRows.end()){
++      if(counts[status])--counts[status];
++      ++counts[e.status];
++    }
++    if(visible || status!=e.status)requestUpdate();
++    if(!order)return;
++  }
++  if(membership || (order && (prefs.view().sort==shelf::Progress ||
++     prefs.view().sort==shelf::Completion || prefs.view().sort==shelf::LastOpen))){
++    filterShelf();
++  }else if(visible && badge){fastFrame=true;requestUpdate();}
++}
++
+ void LibraryActivity::filterShelf(bool restore){
+   if(shelfPending)return;
+   auto& c=shelf::catalog();
+diff --git a/src/activities/library/LibraryActivity.h b/src/activities/library/LibraryActivity.h
+index 07f48cef05185272861a9daf6f4e64d09e705be1..437f77d3b374747f4f8b4ff4972ff3bcb1cbfcf6 100644
+--- a/src/activities/library/LibraryActivity.h
++++ b/src/activities/library/LibraryActivity.h
+@@ -4,6 +4,7 @@
+ #include <FreeInkApp.h>
+ #include <FreeInkUIGfxRenderer.h>
+ #include <LibraryBuilder.h>
++#include <OpenedBooks.h>
+ #include <LibraryChangeProbe.h>
+ #include <LibraryIndexFile.h>
+ 
+@@ -28,7 +29,7 @@ class LibraryActivity final : public Activity {
+   LibraryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput);
+   void onEnter() override;
+   void onExit() override;
+-  void onBeforeSleep() override { rememberShelf(true); coverWorker.stop(); }
++  void onBeforeSleep() override { rememberShelf(true); historyReader.close(); shelf::catalog().historyRow=0; coverWorker.stop(); }
+   static bool backgroundScanActive();
+   static void cancelBackgroundScan();
+   static void stopBackgroundScan();
+@@ -92,6 +93,7 @@ class LibraryActivity final : public Activity {
+ #endif
+ 
+  private:
++  library::OpenedBooks historyReader;
+   shelf::Options prefs;
+   bool shelfActive=false, hiddenOnly=false, duplicatesOnly=false, fastFrame=false, restoreShelf=false;
+   bool shelfPending=false, shelfModified=false, refreshAllStats=false;
+@@ -108,6 +110,7 @@ class LibraryActivity final : public Activity {
+   std::vector<std::string> choices;
+   void beginShelf();
+   void loadShelfRow();
++  void idleShelfStats();
+   void updateShelfRow(shelf::Entry& entry);
+   void filterShelf(bool restore=false);
+   void rememberShelf(bool persist=false);
+diff --git a/src/activities/library/ShelfCatalog.h b/src/activities/library/ShelfCatalog.h
+index 9317674c23738a3e0b32b35b9ede609592096b37..2b62a933a4bbecbaafc73064171a2e34fb581c60 100644
+--- a/src/activities/library/ShelfCatalog.h
++++ b/src/activities/library/ShelfCatalog.h
+@@ -17,6 +17,7 @@ struct Entry {
+   uint32_t size=0, modified=0, left=0, completed=0, openedRank=UINT32_MAX;
+   uint16_t ordinal=UINT16_MAX, arrival=0, clips=0;
+   uint8_t status=Unread, progress=0;
++  bool needsStats=true;
+   bool opened=false,hidden=false,duplicate=false,valid=false;
+   bool matches(const Options& opt,const std::string& needle,bool showHidden,bool duplicates) const {
+     return valid && hidden==showHidden && (!duplicates||duplicate) &&
+@@ -33,7 +34,13 @@ struct Catalog {
+   std::set<std::string> groups;
+   uint32_t paths=UINT32_MAX,states=0;
+   uint16_t cursor=0;
+-  bool ready=false;
++  bool ready=false, dirty=false, attempted=false, filling=false;
++  uint16_t statsCursor=0;
++  bool pendingStats=false, savedOnce=false, historyPending=false;
++  uint32_t historyRow=0;
++  uint32_t previousStates=0;
++  std::array<uint32_t,library::LibraryIndexFile::FOLDER_CHECKPOINT_COUNT> offsets{};
++  uint16_t stride=0;
+   uint32_t hits=0, misses=0;
+   void prepare(){
+     groups.clear();
+diff --git a/src/activities/library/ShelfSnapshot.h b/src/activities/library/ShelfSnapshot.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0eb904ca199db4e7b4e3f601241b24bf145703c
+--- /dev/null
++++ b/src/activities/library/ShelfSnapshot.h
+@@ -0,0 +1,81 @@
++#pragma once
++#include "ShelfCatalog.h"
++#include <HalStorage.h>
++#include <cstring>
++
++namespace shelf {
++// Disposable projection. Never used to write book state or to modify files.
++constexpr char snapshotPath[]="/.crosspoint/shelf-v1.bin";
++constexpr char snapshotTemp[]="/.crosspoint/shelf-v1.tmp";
++struct SnapshotStream {
++  FsFile file;
++  bool saving;
++  uint32_t hash=2166136261u;
++  bool bytes(void* p,size_t n){
++    auto* b=static_cast<uint8_t*>(p);
++    if(!n)return true;
++    if(saving ? file.write(b,n)!=n : file.read(b,n)!=int(n))return false;
++    for(size_t i=0;i<n;++i)hash=(hash^b[i])*16777619u;
++    return true;
++  }
++  template<class T> bool field(T& v){return bytes(&v,sizeof(v));}
++  bool str(std::string& value,size_t limit=512){
++    uint16_t n=value.size();
++    if(value.size()>limit||!field(n)||n>limit)return false;
++    if(!saving)value.resize(n);
++    return bytes(value.data(),n);
++  }
++  bool row(Entry& e){
++    uint8_t flags=e.valid|(e.opened<<1)|(e.hidden<<2);
++    if(!field(flags)||flags>7)return false;
++    if(!saving){e.valid=flags&1;e.opened=flags&2;e.hidden=flags&4;}
++    if(!e.valid)return true;
++    if(!str(e.book.path)||e.book.path.empty()||e.book.path[0]!='/'||
++       !str(e.book.title)||!str(e.book.author)||!str(e.series)||
++       !field(e.size)||!field(e.modified)||!field(e.left)||!field(e.completed)||
++       !field(e.openedRank)||!field(e.arrival)||!field(e.clips)||!field(e.status)||
++       !field(e.progress)||e.progress>100||e.status<Unread||e.status>Finished)return false;
++    uint8_t n=e.groups.size();
++    if(!field(n)||n>32)return false;
++    if(!saving)e.groups.resize(n);
++    for(auto& g:e.groups)if(!str(g,96))return false;
++    if(!saving){
++      e.key=library::clixPathHash(e.book.path.data(),e.book.path.size());
++      e.titleKey=library::fold(e.book.title);
++      e.authorKey=library::fold(e.book.author);
++      e.search=e.titleKey+" "+e.authorKey+" "+library::fold(e.series);
++    }
++    return true;
++  }
++  bool transfer(Catalog& c,const library::ClixHeader& header){
++    auto h=header;
++    if(!field(h)||std::memcmp(&h,&header,sizeof(h))||h.bookCount>1500)return false;
++    if(!saving)c.rows.resize(h.bookCount);
++    if(c.rows.size()!=h.bookCount)return false;
++    for(uint16_t i=0;i<h.bookCount;++i){
++      auto& e=c.rows[i];
++      if(!row(e))return false;
++      if(!saving)e.ordinal=i;
++    }
++    const auto expected=hash;
++    auto digest=expected;
++    return field(digest)&&digest==expected;
++  }
++};
++inline bool restoreSnapshot(Catalog& c,const library::ClixHeader& h){
++  SnapshotStream stream;
++  stream.saving=false;
++  if(!Storage.openFileForRead("LIB",snapshotPath,stream.file))return false;
++  if(stream.file.fileSize()>1024*1024 || !stream.transfer(c,h)){c.rows.clear();return false;}
++  return true;
++}
++inline void saveSnapshot(Catalog& c,const library::ClixHeader& h){
++  SnapshotStream stream;
++  stream.saving=true;
++  if(!Storage.openFileForWrite("LIB",snapshotTemp,stream.file)||
++     !stream.transfer(c,h)||!stream.file.sync())return;
++  stream.file.close();
++  Storage.remove(snapshotPath);
++  Storage.rename(snapshotTemp,snapshotPath);
++}
++}

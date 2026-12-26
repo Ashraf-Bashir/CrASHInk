@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Restore Library from a checked SD snapshot. Defer history and per-book badge reads until after first paint, resume interrupted catalog loads, and keep the list visible during Readest updates.
 - Reuse the Library check and visible cover pixels across visits. Opening an indexed book for the first time no longer requests a catalog rebuild.
 - Keep highlight controls in place while saving, changing color and resizing. Remove the highlight toolbar Undo button.
 
