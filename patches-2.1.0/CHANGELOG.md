@@ -2,6 +2,10 @@
 
 ## 2026-12-26
 
+### Maintenance
+
+- Fold 21 follow-up patches into their feature owners. The 18 firmware patches and three SDK patches reproduce the same source files as c3aa817.
+
 ### Changed
 
 - Hide Plugins from Home and skip its tile during navigation when plugins are disabled.

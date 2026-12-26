@@ -1376,3 +1376,531 @@ index d480d1dea26b1c193d6ce53ba84676fd0b0e5252..f555bf165e4eb30d5b463d8960a3de8f
      def test_unknown_decoder_source_fails_without_rewriting_it(self):
          source = self.library() / "src" / "gif.inl"
          source.write_text("unknown upstream implementation")
+diff --git a/freeink-sdk/libs/hardware/PowerManager/src/PowerManager.cpp b/freeink-sdk/libs/hardware/PowerManager/src/PowerManager.cpp
+index 0f55ee1d79ab6f773d1718a7bc8ec24828587bef..5f0b5757366ef5160f2b5ff7bb546a531041c367 100644
+--- a/freeink-sdk/libs/hardware/PowerManager/src/PowerManager.cpp
++++ b/freeink-sdk/libs/hardware/PowerManager/src/PowerManager.cpp
+@@ -47,7 +47,13 @@ void PowerManager::armWakeOnPins(uint64_t gpioMask, bool wakeLow) {
+ #else
+   const esp_sleep_ext1_wakeup_mode_t lowMode = ESP_EXT1_WAKEUP_ANY_LOW;
+ #endif
++#if FREEINK_DEVICE_X4PRO
++  // Never enter an unwakeable sleep if the power pin cannot be armed.
++  if (esp_sleep_enable_ext1_wakeup(gpioMask, wakeLow ? lowMode : ESP_EXT1_WAKEUP_ANY_HIGH) != ESP_OK)
++    esp_restart();
++#else
+   esp_sleep_enable_ext1_wakeup(gpioMask, wakeLow ? lowMode : ESP_EXT1_WAKEUP_ANY_HIGH);
++#endif
+   // ext1 hands each pad to the RTC domain for sleep, where the digital pull from
+   // pinMode() does not apply and esp_sleep_config_gpio_isolate() floats the pad.
+   // Set the idle-level pull in the RTC domain and keep that domain powered so it
+@@ -92,9 +98,32 @@ void PowerManager::waitForPowerButtonRelease() {
+ 
+   pinMode(pin, activeHigh ? INPUT_PULLDOWN : INPUT_PULLUP);
+   const int pressedLevel = activeHigh ? HIGH : LOW;
++#if FREEINK_DEVICE_X4PRO
++  // EXT1 is level triggered. A single high sample during release bounce
++  // can immediately wake the reader, even with no new button press.
++  // A trapped button must not run the CPU at full speed or cause an
++  // immediate EXT1 boot loop. After two seconds, sample in light sleep
++  // until release. Remove the temporary timer before arming deep sleep.
++  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
++  const unsigned long began = millis();
++  unsigned idleSamples = 0;
++  while (idleSamples < 5) {
++    if (!idleSamples && millis() - began >= 2000 &&
++        esp_sleep_enable_timer_wakeup(500000ULL) == ESP_OK) {
++      const auto result = esp_light_sleep_start();
++      esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
++      if (result != ESP_OK) delay(100);
++    } else {
++      delay(10);
++    }
++    idleSamples = digitalRead(pin) == pressedLevel ? 0 : idleSamples + 1;
++  }
++  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
++#else
+   while (digitalRead(pin) == pressedLevel) {
+     delay(50);
+   }
++#endif
+ }
+ 
+ namespace {
+@@ -162,6 +191,11 @@ void PowerManager::powerDownRailsForSleep() {
+   // SD enable OFF = the inactive level: LOW for active-high enables, HIGH for the
+   // active-low ones (e.g. X4 Pro's GPIO5, which powers the card while held LOW).
+   holdRailOff(b.sd.powerEnable, b.sd.powerActiveHigh ? LOW : HIGH);
++#if FREEINK_DEVICE_X4PRO
++  // GT911 RESET normally remains HIGH. Stop driving it high before
++  // cutting the touch rail to avoid feeding the unpowered controller.
++  if (b.touch.powerEnable >= 0) holdRailOff(b.touch.reset, LOW);
++#endif
+   holdRailOff(b.touch.powerEnable, b.touch.powerEnableActiveHigh ? LOW : HIGH);
+   // The mic enable also carries a polarity flag; OFF is the inactive level.
+   holdRailOff(b.mic.enable, b.mic.enableActiveHigh ? LOW : HIGH);
+diff --git a/lib/hal/HalPowerManager.cpp b/lib/hal/HalPowerManager.cpp
+index 6881d7f59c15e4b2206733c3dc425a69629f8549..74633925fe28a45bec041e9756e5237c0e786d8e 100644
+--- a/lib/hal/HalPowerManager.cpp
++++ b/lib/hal/HalPowerManager.cpp
+@@ -5,6 +5,7 @@
+ #include <PowerManager.h>
+ #include <WiFi.h>
+ #include <esp_sleep.h>
++#include <esp_system.h>
+ #include <soc/soc_caps.h>
+ 
+ #include <cassert>
+@@ -217,9 +218,18 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
+   // and arm the board-configured power pin immediately before sleeping.
+   freeink::PowerManager::waitForPowerButtonRelease();
+   esp_sleep_config_gpio_isolate();
++#if FREEINK_DEVICE_X4PRO
++  if (!freeink::PowerManager::armPowerButtonWakeup()) esp_restart();
++#else
+   freeink::PowerManager::armPowerButtonWakeup();
++#endif
+   gpio_deep_sleep_hold_en();
+   esp_deep_sleep_start();
++#if FREEINK_DEVICE_X4PRO
++  // Hardware sleep never returns. Do not resume a loop with the SD and
++  // display rails held off if the platform rejects this transition.
++  esp_restart();
++#endif
+ }
+ 
+ #if FREEINK_DEVICE_PICCO
+diff --git a/src/activities/home/PowerActivity.cpp b/src/activities/home/PowerActivity.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..946acb752f71a16d30b7c46819a50b8bc11b749b
+--- /dev/null
++++ b/src/activities/home/PowerActivity.cpp
+@@ -0,0 +1,169 @@
++#include "PowerActivity.h"
++#include "util/BatteryDiagnosticLog.h"
++#include "fontIds.h"
++#include "components/UITheme.h"
++#include <Arduino.h>
++#include <cstdio>
++#include <new>
++
++namespace {
++int contentHeight(const GfxRenderer& renderer) {
++  int top, right, bottom, left;
++  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
++  return renderer.getScreenHeight() - bottom - AppNavigation::Height;
++}
++void dateLabel(uint32_t start,char* s,size_t len) {
++  unsigned days=start/86400,year=2000,month=1;
++  while(days>=365u+(year%4==0)) {days-=365u+(year%4==0);++year;}
++  const unsigned lengths[]={31u,year%4==0?29u:28u,31u,30u,31u,30u,31u,31u,30u,31u,30u,31u};
++  while(month<12 && days>=lengths[month-1]) {days-=lengths[month-1];++month;}
++  snprintf(s,len,"%02u/%02u/%04u",days+1,month,year);
++}
++}
++void PowerActivity::reload(uint32_t date) {
++  day.~Day();
++  new (&day) PowerHistory::Day();
++  day.start=date;
++  PowerHistory::load(day);
++  refreshed=millis();
++}
++void PowerActivity::onEnter() {
++  Activity::onEnter();
++  mappedInput.suppressCurrentTouchContact();
++  const auto t=PowerHistory::now();
++  today=t-t%86400;
++  first=last=(t/3600)%24;
++  PowerHistory::sample(PowerHistory::Dashboard,0,true);
++  reload(today);
++  requestUpdate();
++}
++void PowerActivity::loop() {
++  using B=MappedInputManager::Button;
++  const int w=renderer.getScreenWidth(), h=contentHeight(renderer);
++  int x=0,y=0;
++  const bool tap=mappedInput.wasScreenTapped(x,y);
++  if (tap && y >= h) return;
++  const int pos=y*800/h;
++  if(mappedInput.wasReleased(B::Back) || (tap && pos<64 && x<w/4)) {
++    mappedInput.suppressCurrentTouchContact();
++    finish(); return;
++  }
++  const int dir=(mappedInput.wasReleased(B::Right)||mappedInput.wasReleased(B::Down))-
++                (mappedInput.wasReleased(B::Left)||mappedInput.wasReleased(B::Up));
++  const bool confirm=mappedInput.wasReleased(B::Confirm);
++  const bool refresh=millis()-refreshed>=120000UL;
++  if(!tap && !dir && !confirm && !refresh) return;
++  RenderLock lock(*this);
++  if(refresh || (tap && pos<64)) {
++    if(tap && pos<64) PowerHistory::sample(PowerHistory::Dashboard,0,true);
++    const auto t=PowerHistory::now();
++    const auto newToday=t-t%86400;
++    const bool live=day.start==today;
++    if(newToday!=today && live && mode==0) first=last=(t/3600)%24;
++    today=newToday;
++    reload(live?today:day.start);
++  }
++  if(tap && pos>=64 && pos<128) {
++    if(x<w/3 && day.start>=86400u) reload(day.start-86400u);
++    else if(x>2*w/3 && day.start<today) reload(day.start+86400u);
++    else if(x>=w/3 && x<=2*w/3) reload(today);
++    page=0; picking=false;
++  } else if(tap && pos>=128 && pos<332) {
++    const int hour=std::clamp((x-62)*24/(w-82),0,23);
++    if(mode==1 && picking) {last=std::max(first,hour);first=std::min(first,hour);picking=false;}
++    else { if(mode==2) mode=0; first=last=hour; picking=mode==1; }
++    page=0;
++  } else if(confirm || (tap && pos>=332 && pos<395)) {
++    mode=confirm?(mode+1)%3:std::clamp(x*3/w,0,2);
++    picking=false;last=first;page=0;
++  } else if(dir && mode!=2) {
++    if(mode==1) last=std::clamp(last+dir,first,23);
++    else first=last=(first+dir+24)%24;
++    page=0;
++  } else if(dir || (tap && pos>=730)) page+=dir?dir:(x<w/2?-1:1);
++  requestUpdate();
++}
++void PowerActivity::render(RenderLock&&) {
++  const int w=renderer.getScreenWidth(), h=contentHeight(renderer);
++  const auto Y=[&](int v){return v*h/800;};
++  char s[96];
++  auto text=[&](int x,int y,const char* value,int align=0,bool strong=false,bool ink=true) {
++    const auto font=strong?UI_12_FONT_ID:UI_10_FONT_ID;
++    const auto style=strong?EpdFontFamily::BOLD:EpdFontFamily::REGULAR;
++    const int tw=renderer.getTextWidth(font,value,style);
++    renderer.drawText(font,x-align*tw/2,Y(y),value,ink,style);
++  };
++  auto rule=[&](int y){renderer.fillRect(16,Y(y),w-32,1,true);};
++  renderer.clearScreen();
++  text(18,16,"< Back");text(w/2,12,"Battery Analysis",1,true);text(w-18,16,"Refresh",2);
++  rule(62);
++  dateLabel(day.start,s,sizeof(s));
++  text(22,80,"< Prev");text(w/2,78,day.start==today?"Today":s,1,true);
++  if(day.start<today) text(w-22,80,"Next >",2);
++  if(!today || !BatteryDiagnosticLog::enabled()) {
++    text(w/2,240,!today?"Set the clock to track power":"Enable Battery Logging in Settings",1);
++    AppNavigation::draw(renderer, appNavigationView());
++  renderer.displayBuffer(HalDisplay::FAST_REFRESH);return;
++  }
++  const int a=mode==2?0:first,b=mode==2?23:last;
++  const auto X=[&](int i){return 62+(w-82)*i/24;};
++  const auto levelY=[&](float v){return Y(268)-int(v*Y(132)/100);};
++  for(int n:{0,50,100}) {
++    snprintf(s,sizeof(s),"%d",n);
++    text(52,255-132*n/100,s,2);
++    for(int x=62;x<w-20;x+=9) renderer.fillRect(x,levelY(n),3,1,true);
++  }
++  for(int i=0;i<=24;i+=6) {
++    snprintf(s,sizeof(s),"%02d",i);
++    text(X(i),290,s,1);
++  }
++  renderer.fillRect(X(a),Y(275),X(b+1)-X(a),Y(8),true);
++  for(int i=0;i<24;i++) {
++    const auto& u=day.hours[i];
++    if(u.first<0) continue;
++    const int x=X(i), x2=X(i+1);
++    if(!u.gap) renderer.drawLine(x,levelY(u.first),x2,levelY(u.last),i>=a&&i<=b?4:2,true);
++    renderer.fillRect(x-2,levelY(u.first)-2,5,5,true);
++    if(u.charging) text((x+x2)/2,101,"+",1);
++  }
++  const char* tabs[]={"Hour","Range","Day"};
++  for(int i=0;i<3;i++) {
++    if(mode==i) renderer.fillRoundedRect(i*w/3+6,Y(333),w/3-12,Y(55),10,Color::Black);
++    text((2*i+1)*w/6,344,tabs[i],1,true,i!=mode);
++  }
++  const auto u=day.range(a,b);
++  if(mode==2) snprintf(s,sizeof(s),"Whole day");
++  else snprintf(s,sizeof(s),"%02d:00 - %02d:00",a,b+1);
++  text(18,410,s,0,true);
++  if(u.first>=0) {
++    snprintf(s,sizeof(s),"%.1f%% to %.1f%%",u.first,u.last);
++    text(w-18,410,s,2,true);
++  }
++  if(mode==1 && picking) text(18,458,"Tap the last hour");
++  else if(mode==1 && a==b) text(18,458,"Tap the first and last hours");
++  else {
++    snprintf(s,sizeof(s),"%.1f pts lost   +%.1f gained   %lum USB",u.total,u.gain,(unsigned long)(u.charging/60));
++    text(18,458,s);
++  }
++  rule(501);
++  int order[PowerHistory::Count];
++  const int count=u.rank(order);
++  const int pages=std::max(1,(count+2)/3);
++  const int shown=(page%pages+pages)%pages;
++  if(!count) text(w/2,562,u.first<0?"No samples in this period":"No measured drop",1);
++  for(int row=0;row<3 && shown*3+row<count;row++) {
++    int k=order[shown*3+row], y=514+row*58;
++    text(18,y,PowerHistory::labels[k]);
++    snprintf(s,sizeof(s),"%.1f pts   %.0f%%",u.loss[k],100*u.loss[k]/u.total);
++    text(w-18,y,s,2);
++    renderer.fillRect(18,Y(y+36),std::max(1,int((w-36)*u.loss[k]/u.total)),Y(7),true);
++  }
++  text(w/2,695,u.gap?"Gaps excluded from estimates":u.split?"Estimated share, split across hours":"Estimated share of battery loss",1);
++  rule(734);
++  if(pages>1) {
++    snprintf(s,sizeof(s),"<    More apps    %d/%d    >",shown+1,pages);
++  } else snprintf(s,sizeof(s),"%lum tracked    %lum Wi-Fi",(unsigned long)(u.seconds/60),(unsigned long)(u.radio/60));
++  text(w/2,752,s,1);
++  AppNavigation::draw(renderer, appNavigationView());
++  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
++}
+diff --git a/src/activities/home/PowerActivity.h b/src/activities/home/PowerActivity.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..887973cd21c2840bb69292c72138b6f10d2c9065
+--- /dev/null
++++ b/src/activities/home/PowerActivity.h
+@@ -0,0 +1,19 @@
++#pragma once
++#include "activities/Activity.h"
++#include "components/AppNavigation.h"
++#include "util/PowerHistory.h"
++
++class PowerActivity final : public Activity {
++  PowerHistory::Day day;
++  int first=0, last=0, page=0, mode=0;
++  bool picking=false;
++  unsigned long refreshed=0;
++  uint32_t today=0;
++  void reload(uint32_t date);
++ public:
++  PowerActivity(GfxRenderer& r, MappedInputManager& input):Activity("Power",r,input){}
++  AppNavigation::View appNavigationView() const override { return AppNavigation::View::Battery; }
++  void onEnter() override;
++  void loop() override;
++  void render(RenderLock&&) override;
++};
+diff --git a/src/util/PowerHistory.cpp b/src/util/PowerHistory.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..90cba307948c00877ad75daa9c4807563cf5a0b9
+--- /dev/null
++++ b/src/util/PowerHistory.cpp
+@@ -0,0 +1,69 @@
++#include <Arduino.h>
++#include "PowerHistory.h"
++#include "BatteryDiagnosticLog.h"
++#include "activities/reader/ReadingStatsUtils.h"
++#include <HalStorage.h>
++#include <HalGPIO.h>
++#include <WiFi.h>
++namespace PowerHistory {
++constexpr char current[]="/.crashink/power-v1.bin", older[]="/.crashink/power-v1.prev";
++uint32_t now() {
++  ReadingStatsDateTime d;
++  if(!getCurrentLocalReadingStatsDateTime(d) || d.date.year<2000 || d.date.year>2099) return 0;
++  // Seconds in local calendar time from 2000-01-01. A backwards clock breaks a segment.
++  unsigned y=d.date.year-2000;
++  constexpr unsigned before[]={0,31,59,90,120,151,181,212,243,273,304,334};
++  if(d.date.month<1 || d.date.month>12) return 0;
++  unsigned days=y*365+(y+3)/4+before[d.date.month-1]+(y%4==0 && d.date.month>2)+d.date.day-1;
++  return days*86400u+d.hour*3600u+d.minute*60u+d.second;
++}
++void sample(Kind kind,uint8_t flags,bool force) {
++#if FREEINK_DEVICE_X4PRO && CROSSINK_BATTERY_DIAG_LOG && !defined(SIMULATOR)
++  static unsigned long last=0;
++  static Kind prior=Unknown;
++  static bool failed=false;
++  if(!BatteryDiagnosticLog::enabled()) { prior=Unknown; failed=true; return; }
++  const unsigned long tick=millis();
++  if(!force && tick-last < (prior==kind?120000UL:1500UL)) return;
++  last=tick;
++  prior=kind;
++  if(!Storage.ready()) {failed=true;return;}
++  HalPowerManager::BatteryDiagnostics b{};
++  const auto t=now();
++  if(!t || !powerManager.getBatteryDiagnostics(b) || !b.socKnown || b.soc>100) {failed=true;return;}
++  if((b.chargingKnown && b.charging) || gpio.isUsbConnectedCached()) flags|=Plugged;
++  if(WiFi.getMode()!=WIFI_OFF) flags|=Radio;
++  if(failed) flags|=Boot;
++  failed=true;
++  Point p{t,static_cast<uint8_t>(b.soc),kind,flags,0};
++  p.check=p.checksum();
++  if(!Storage.ensureDirectoryExists("/.crashink")) return;
++  auto f=Storage.open(current,O_WRONLY|O_CREAT|O_APPEND);
++  if(!f) return;
++  if(f.size()>=32768 || f.size()%sizeof(Point)) {
++    if(!f.close() || (Storage.exists(older) && !Storage.remove(older)) || !Storage.rename(current,older)) return;
++    f=Storage.open(current,O_WRONLY|O_CREAT|O_APPEND);
++    if(!f) return;
++  }
++  const bool ok=f.write(static_cast<const void*>(&p),sizeof(p))==sizeof(p);
++  failed=!f.close() || !ok;
++#endif
++}
++void load(Day& day) {
++  for(const char* path:{older,current}) {
++    if(!Storage.exists(path)) continue;
++    auto f=Storage.open(path,O_RDONLY);
++    if(!f) continue;
++    Point block[48];
++    size_t left=std::min<size_t>(32768,f.size());
++    while(left>=sizeof(Point)) {
++      const int n=f.read(block,std::min(left,sizeof(block)));
++      if(n<=0) break;
++      for(size_t i=0;i<size_t(n)/sizeof(Point);++i) day.feed(block[i]);
++      left-=n;
++      if(n%sizeof(Point)) break;
++    }
++    f.close();
++  }
++}
++} // namespace PowerHistory
+diff --git a/src/util/PowerHistory.h b/src/util/PowerHistory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f5a6a0c737e5e55b64a2a0ef5d423227367d99a
+--- /dev/null
++++ b/src/util/PowerHistory.h
+@@ -0,0 +1,118 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++
++namespace PowerHistory {
++enum Kind : uint8_t { Home, Reader, Library, Files, Readest, KOReader, Workflowy, Calendar, Transfer,
++                      Settings, Plugins, Dashboard, System, Preparing, Sleep, Unknown, Count };
++constexpr const char* labels[] = {"Home","Reading","Library","Folders","Readest","KOReader","Workflowy","Calendar",
++ "Transfer","Settings","Plugins","Power","Other","Sleep prep","Sleep","Unmeasured"};
++enum Flag : uint8_t { Plugged=1, Boot=2, Deep=4, Radio=8 };
++struct Point {
++  uint32_t time;
++  uint8_t level, kind, flags, check;
++  uint8_t checksum() const {
++    return 0xB6 ^ time ^ (time >> 8) ^ (time >> 16) ^ (time >> 24) ^ level ^ kind ^ flags;
++  }
++  bool valid() const { return time && level<=100 && kind<Count && check==checksum(); }
++};
++static_assert(sizeof(Point)==8);
++struct Usage {
++  float loss[Count]{};
++  float total=0, gain=0;
++  uint32_t seconds=0, charging=0, radio=0;
++  float first=-1,last=-1;
++  bool split=false, gap=false;
++  void add(int kind, float start, float end, unsigned duration, bool usb, bool wifi, bool divided) {
++    if(first<0) first=start;
++    last=end;
++    seconds+=duration;
++    split |= divided;
++    if(wifi) radio+=duration;
++    if(usb) charging+=duration;
++    if(end>start) gain+=end-start;
++    if(start>end) {
++      loss[usb?Unknown:kind]+=start-end;
++      total+=start-end;
++    }
++  }
++  int rank(int* order) const {
++    int n=0;
++    for(int k=0;k<Count;k++) if(loss[k]>0) order[n++]=k;
++    std::sort(order,order+n,[&](int a,int b){return loss[a]==loss[b]?a<b:loss[a]>loss[b];});
++    return n;
++  }
++};
++struct Day {
++  Usage hours[24]{};
++  uint32_t start=0;
++  Point prev{};
++  Usage range(int a,int b) const {
++    Usage u;
++    for(int i=a;i<=b;i++) {
++      const auto& v=hours[i];
++      if(v.first>=0) {
++        if(u.first<0) u.first=v.first;
++        u.last=v.last;
++      }
++      u.gap |= v.gap;
++      u.split |= v.split;
++      u.total+=v.total;u.gain+=v.gain;
++      u.seconds+=v.seconds;u.charging+=v.charging;u.radio+=v.radio;
++      for(int k=0;k<Count;k++) u.loss[k]+=v.loss[k];
++    }
++    return u;
++  }
++  void feed(Point p) {
++    Point a=prev;
++    prev=p.valid()?p:Point{};
++    if(!prev.time || !a.time || p.time<a.time || p.time<start || a.time>=start+86400) return;
++    const bool sleep=a.kind==Sleep && (p.flags&Deep);
++    const bool gap=(!sleep && ((p.flags&Boot) || a.kind==Sleep || p.time-a.time>600));
++    const bool usb=(p.flags|a.flags)&Plugged;
++    const auto t0=std::max(start,a.time), t1=std::min(start+86400u,p.time);
++    if(t0==t1 && p.time!=a.time) return;
++    uint32_t t=t0;
++    do {
++      const auto i=(t-start)/3600;
++      if(i>=24) break;
++      const auto end=std::min(t1,start+(i+1)*3600u);
++      auto level=[&](uint32_t x){return a.level+(p.level-a.level)*(float(x-a.time)/(p.time-a.time));};
++      const float begin=p.time==a.time?a.level:level(t);
++      const float finish=p.time==a.time?p.level:level(end);
++      if(gap) {
++        hours[i].gap=true;
++        if(t==a.time && hours[i].first<0) hours[i].first=hours[i].last=a.level;
++        if(end==p.time) {
++          if(hours[i].first<0) hours[i].first=p.level;
++          hours[i].last=p.level;
++        }
++      } else {
++        const bool divided=t!=a.time || end!=p.time;
++        hours[i].add(a.kind,begin,finish,end-t,usb,a.flags&Radio,divided);
++
++      }
++      t=end;
++    } while(t<t1);
++  }
++};
++inline Kind identify(const char* name,bool reader) {
++  if(reader) return Reader;
++  if(strstr(name,"WorkflowyCalendar") || strstr(name,"Calendar")) return Calendar;
++  if(strstr(name,"Settings")) return Settings;
++  if(strstr(name,"Readest")) return Readest;
++  if(strstr(name,"KOReader")||strstr(name,"KOSync")) return KOReader;
++  if(strstr(name,"Workflowy")||strstr(name,"WorkFlowy")) return Workflowy;
++  if(strstr(name,"Library")) return Library;
++  if(strstr(name,"Browser")||strstr(name,"Browse")||strstr(name,"Folder")) return Files;
++  if(strstr(name,"Transfer")||strstr(name,"WebServer")||strstr(name,"Calibre")||strstr(name,"Wifi")||strstr(name,"WiFi")||strstr(name,"WebDAV")) return Transfer;
++  if(strstr(name,"Plugin")) return Plugins;
++  if(!strcmp(name,"Power")) return Dashboard;
++  if(!strcmp(name,"Home")) return Home;
++  return System;
++}
++void sample(Kind kind, uint8_t flags=0, bool force=false);
++uint32_t now();
++void load(Day& day);
++} // namespace PowerHistory
+diff --git a/test/power_history/PowerHistoryTest.cpp b/test/power_history/PowerHistoryTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..90105777f0f1a7075e46e2c37584e1e1900b92f6
+--- /dev/null
++++ b/test/power_history/PowerHistoryTest.cpp
+@@ -0,0 +1,29 @@
++#include "util/PowerHistory.h"
++#include <gtest/gtest.h>
++#include <cassert>
++#include <cstdio>
++#include <cmath>
++using namespace PowerHistory;
++Point point(unsigned t,int level,int kind,int f=0) {
++  Point p{t,(uint8_t)level,(uint8_t)kind,(uint8_t)f,0};p.check=p.checksum();return p;
++}
++TEST(PowerHistoryTest, CountsOnlyObservedIntervalsAndSplitsAtMidnight){
++  Day d;d.start=86400;
++  d.feed(point(82800,88,Sleep));
++  d.feed(point(90000,80,Reader,Boot|Deep));
++  EXPECT_TRUE(d.hours[0].loss[Sleep]==4 && d.hours[0].split && d.hours[0].seconds==3600);
++  d.feed(point(90300,78,Readest,Radio));d.feed(point(90600,77,Library));
++  d.feed(point(90900,75,Home));d.feed(point(91200,78,Home,Plugged));
++  d.feed(point(91500,80,Reader));d.feed(point(91800,79,Reader));
++  auto u=d.range(0,23);int keys[Count];EXPECT_TRUE(u.total==10 && u.gain==5 && u.radio==300 && u.charging==600);
++  EXPECT_TRUE(u.rank(keys)==4 && keys[0]==Sleep && keys[1]==Reader);
++  EXPECT_TRUE(d.range(1,1).total==6 && d.range(0,1).total==10 && d.range(2,23).first<0);
++  d.feed(point(91900,70,Home,Boot)); EXPECT_TRUE(d.hours[1].gap && d.hours[1].total==6);
++  d.feed(point(92200,69,Preparing));d.feed(point(92200,68,Sleep));
++  d.feed(point(92300,55,Home));EXPECT_TRUE(d.hours[1].loss[Sleep]==0);
++  d.feed(point(93000,2,Home));EXPECT_TRUE(d.hours[1].total==8);
++  d.feed(Point{});d.feed(point(93060,1,Reader));EXPECT_TRUE(d.hours[1].total==8);
++  d.feed(point(92999,0,Home));EXPECT_TRUE(d.hours[1].total==8);
++  Day n;n.start=86400;n.feed(point(171000,55,Sleep));n.feed(point(178200,51,Home,Boot|Deep));EXPECT_TRUE(n.hours[23].total==1);
++  EXPECT_TRUE(identify("EpubReader",true)==Reader && identify("ReadestSync",false)==Readest);
++}
