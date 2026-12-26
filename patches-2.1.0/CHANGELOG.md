@@ -11,6 +11,8 @@
 
 ### Changed
 
+- Sort separately by percentage read or estimated time left. Each sort row has ascending and descending buttons. Unknown estimates stay last.
+
 - Start on Priority the first time, then restore the last view, status, page and sort. Finished books can stay in Priority.
 - Use one toolbar above larger covers and the existing bottom navigation. Tap a numbered ribbon, then a destination. Hold the star for collections, time filters, duplicates, hidden books, badges and diagnostics.
 - Reuse catalog rows and sort indexes across visits. Read changed metadata on refresh and prefetch covers on adjacent pages during idle time.
