@@ -1,0 +1,330 @@
+diff --git a/src/activities/library/LibraryActivity.cpp b/src/activities/library/LibraryActivity.cpp
+index 351f9125a5a50782c6558837a271f4a094731b52..34c4139941154905b1f7bdd20a24b808c3dda3a2 100644
+--- a/src/activities/library/LibraryActivity.cpp
++++ b/src/activities/library/LibraryActivity.cpp
+@@ -59,6 +59,7 @@ namespace {
+ // Results stay valid while this boot's SD/index snapshot is unchanged. Device
+ // transfers invalidate the index; explicit Refresh re-establishes the snapshot.
+ bool libraryCheckedThisBoot = false;
++uint32_t checkedRevision=UINT32_MAX;
+ bool libraryChangedThisBoot = false;
+ uint64_t warmedCoverView = 0;
+ constexpr fui::ActionId ACTION_ROW = 1;
+@@ -273,10 +274,7 @@ void LibraryActivity::onEnter() {
+     // independently and explicit Refresh still walks the card.
+     sort = Sort::DateAdded;
+     priorityOnly = prefs.priority;
+-    static uint32_t cachedRevision = library::libraryPathRevision();
+-    const auto revision = library::libraryPathRevision();
+-    if (cachedRevision != revision) paintedCovers.invalidate();
+-    cachedRevision = revision;
++    // A dirty hint is not a replacement. Keep the last complete page.
+     descending = true;
+     if (restoreSync) {
+       sort = Sort::DateAdded;
+@@ -323,6 +321,12 @@ void LibraryActivity::refreshIndexIfNeeded() {
+   changeCheckStarted = false;
+   refreshCheckFailed = false;
+   refreshSuggested = library::libraryIndexNeedsRefresh();
++  if(mappedInput.hasTouchHardware() && !priorityPicking && shelf::catalog().ready){
++    // Present the committed rows even when another task has the SD index open.
++    priorityLoaded=false;
++    beginShelf();
++    return;
++  }
+   if (priorityOnly && (!mappedInput.hasTouchHardware() || index.isOpen() || index.open(library::libraryIndexPath()))) {
+     if (!index.isOpen() && !scan && !backgroundScanActive()) index.open(library::libraryIndexPath());
+     priorityLoaded = false;
+@@ -403,7 +407,7 @@ void LibraryActivity::pollScan() {
+   if (scan) {
+     if (scan->keepVisible && !scan->snapshotOpened && scan->snapshotReady.load(std::memory_order_acquire)) {
+       scan->snapshotOpened = true;
+-      if (!scan->snapshotValid || !index.open(VISIBLE_INDEX)) {
++      if ((!scan->snapshotValid || !index.open(VISIBLE_INDEX)) && !shelfActive) {
+         pendingOpenRow = -1; // No stable old catalog remains to resolve this row.
+         scan->keepVisible = false;
+         applyFilter();
+@@ -483,6 +487,7 @@ void LibraryActivity::finishScan(const Scan& finished) {
+   if (stats.indexReplaced && stats.added==0 && stats.removed==0) paintedCovers.invalidate();
+   refreshSuggested = scanFailed || library::libraryIndexNeedsRefresh();
+   libraryCheckedThisBoot = !scanFailed;
++  if(!scanFailed)checkedRevision=library::libraryPathRevision();
+   libraryChangedThisBoot = refreshSuggested;
+   coverWorker.start();
+   if (finished.snapshotOpened) Storage.remove(VISIBLE_INDEX);
+@@ -496,9 +501,13 @@ void LibraryActivity::finishScan(const Scan& finished) {
+     requestUpdate();
+     return;
+   }
+-  if(shelfActive&&!stats.indexReplaced&&!refreshAllStats){requestUpdate();return;}
++  if(shelfActive && !stats.indexReplaced){
++    if(!scanFailed)shelf::catalog().paths=library::libraryPathRevision();
++    requestUpdate();return;
++  }
+   warmedCoverView = 0;
+   applyFilter();
++  if(shelfActive && shelfPending){requestUpdate();return;}
+   if ((refresh && !scanFailed && !priorityOnly) || (stats.added && sort == Sort::DateAdded && !priorityOnly) ||
+       (!finished.keepVisible && (stats.indexReplaced || !refresh))) resetViewport();
+   else if (gridPageStart >= rowCount() && !filterWork) resetViewport();
+@@ -775,7 +784,7 @@ void LibraryActivity::applyFilter() {
+   filterRanks.reset();
+   filterSourceCount = 0;
+   if(mappedInput.hasTouchHardware() && !priorityPicking && !scan &&
+-      (index.isOpen() || priorityOnly) && index.bookCount()<=1500) {
++      (shelf::catalog().ready || index.isOpen() || priorityOnly) && index.bookCount()<=1500) {
+     beginShelf();
+     return;
+   }
+@@ -1589,11 +1598,23 @@ void LibraryActivity::pollLibraryChanges() {
+   // check the full catalog while this list's covers and badges are loading.
+   if (shelfPending || (priorityOnly && !shelfActive && !library::libraryIndexNeedsRefresh())) return;
+   if (scanFailed) return;  // A failed SD operation requires an explicit retry.
+-  if (library::libraryIndexNeedsRefresh()) {
++  // Probe at most once per file revision. A persistent dirty flag (e.g.
++  // degraded sort ranks) must never launch a rebuild per UI event.
++  const auto revision=library::libraryPathRevision();
++  if(shelfActive){
++    if(!index.isOpen() && !index.open(library::libraryIndexPath())){
++      refreshSuggested=true;scanCancelledThisVisit=true;return;
++    }
++    if(checkedRevision==revision && libraryCheckedThisBoot)return;
++    if(checkedRevision!=revision){
++      checkedRevision=revision;
++      changeProbe.reset();
++      changeCheckStarted=false;
++      libraryCheckedThisBoot=false;
++    }
++  }else if(library::libraryIndexNeedsRefresh()){
+     changeProbe.reset();
+-    rebuildIndex(true, true);
+-    requestUpdate();
+-    return;
++    rebuildIndex(true,true);requestUpdate();return;
+   }
+   if (!changeCheckStarted) {
+     changeCheckStarted = true;
+@@ -1613,8 +1634,14 @@ void LibraryActivity::pollLibraryChanges() {
+   }
+   if (libraryCheckedThisBoot) return;
+   const auto status = changeProbe.step(index);
+-  if (status == library::LibraryChangeProbe::State::Unchanged) libraryCheckedThisBoot = true;
++  if (status == library::LibraryChangeProbe::State::Unchanged) {
++    libraryCheckedThisBoot=true;libraryChangedThisBoot=false;
++    if(shelfActive)shelf::catalog().paths=revision;
++    if(refreshSuggested){refreshSuggested=false;requestUpdate();}
++  }
+   if (status == library::LibraryChangeProbe::State::Changed) {
++    libraryCheckedThisBoot=true;
++    libraryChangedThisBoot=true;
+     changeProbe.reset();
+     rebuildIndex(true, rowCount() > 0);
+     requestUpdate();
+@@ -1633,7 +1660,7 @@ void LibraryActivity::handleInput(const LibraryInputBuffer::Event& input) {
+   syncReturnSelection = -1; // A deliberate new gesture takes precedence over a delayed sync return.
+   using Type = LibraryInputBuffer::Type;
+   if (mappedInput.hasTouchHardware() && shelfInput(input))return;
+-  if (input.type == Type::SwipeDown && isPullRefreshStart(input.x, input.y)) {
++  if (!shelfActive && input.type == Type::SwipeDown && isPullRefreshStart(input.x, input.y)) {
+     pendingInput.clear();
+     if (!queuedRefresh) refreshLibrary();
+     return;
+@@ -2472,7 +2499,7 @@ void LibraryActivity::render(RenderLock&&) {
+   }
+   // Keep the last complete page on the panel while the worker copies its
+   // disk snapshot; never replace existing covers with unavailable placeholders.
+-  if (scan && scan->keepVisible && sort != Sort::RecentlyRead && !index.isOpen()) return;
++  if (!shelfActive && scan && scan->keepVisible && sort != Sort::RecentlyRead && !index.isOpen()) return;
+   app.setDevice(uiTarget.deviceContext());
+   uiReady = false;
+   const auto header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+@@ -3033,14 +3060,14 @@ void LibraryActivity::beginShelf(){
+   const auto states=shelf::revision();
+   if(!c.attempted && index.isOpen()){
+     c.attempted=true;
+-    if(!library::libraryIndexNeedsRefresh() && shelf::restoreSnapshot(c,index.header())){
++    if(shelf::restoreSnapshot(c,index.header())){
+       c.ready=true;c.paths=revision;c.states=states;
+       c.pendingStats=true;c.statsCursor=0;
+       c.prepare();
+       LOG_INF("LIB","Restored %u shelf rows from SD",unsigned(c.rows.size()));
+     }
+   }
+-  if(c.ready && c.paths==revision && c.rows.size()==index.bookCount() && !refreshAllStats){
++  if(c.ready){
+     if(c.states!=states){
+       for(auto& row:c.rows){
+         if(!row.valid)continue;
+@@ -3068,17 +3095,18 @@ void LibraryActivity::beginShelf(){
+     return;
+   }
+   if(!index.isOpen()){shelfActive=false;shelfPending=false;applyPriorityFilter();return;}
+-  if(c.filling && c.paths==revision && c.rows.size()==index.bookCount()){
++  if(c.filling && c.incoming.size()==index.bookCount()){
+     shelfPending=true;
++    if(!c.rows.empty())filterShelf(restoreShelf);
+     return;
+   }
+   {
+     c.filling=true;
+-    c.previous=std::move(c.rows);
++    c.loadError=false;
+     c.lookup.clear();
+-    for(uint16_t i=0;i<c.previous.size();++i)
+-      if(c.previous[i].valid)c.lookup[c.previous[i].key]=i;
+-    c.rows.clear();c.rows.resize(index.bookCount());
++    for(uint16_t i=0;i<c.rows.size();++i)
++      if(c.rows[i].valid)c.lookup[c.rows[i].key]=i;
++    c.incoming.clear();c.incoming.resize(index.bookCount());
+     c.cursor=0;c.ready=false;c.paths=revision;
+     c.previousStates=c.states;
+     c.states=states;
+@@ -3090,35 +3118,33 @@ void LibraryActivity::beginShelf(){
+       const auto& path=recent.path;
+       c.opened.emplace(library::clixPathHash(path.data(),path.size()),rank++);
+     }
+-    visibleRows.clear();
+-    counts.fill(0);
+     shelfPending=true;
+-    paintedGridPageStart=-1;
++    if(!c.rows.empty())filterShelf(restoreShelf);
+   }
+ }
+ 
+ void LibraryActivity::loadShelfRow(){
+   auto& c=shelf::catalog();
+   if(!index.isOpen())return;
+-  if(c.cursor<c.rows.size()){
++  if(c.cursor<c.incoming.size()){
+     const uint16_t i=c.cursor++;
+-    auto& e=c.rows[i];
++    auto& e=c.incoming[i];
+     library::ClixRecord r{};
+     if(!index.readRecord(i,r)||!(c.stride?index.readPath(r,e.book.path,c.offsets.data(),c.stride)
+                                            :index.readPath(r,e.book.path))){
+-      filterFailed=true;
++      c.loadError=true;
+       return;
+     }
+     if(!FsHelpers::hasEpubExtension(e.book.path))return;
+     e.key=library::clixPathHash(e.book.path.data(),e.book.path.size());
+     const auto old=c.lookup.find(e.key);
+-    const bool reuse=old!=c.lookup.end() && c.previous[old->second].book.path==e.book.path &&
+-      c.previous[old->second].size==r.fileSize && c.previous[old->second].modified==r.modificationTime;
++    const bool reuse=old!=c.lookup.end() && c.rows[old->second].book.path==e.book.path &&
++      c.rows[old->second].size==r.fileSize && c.rows[old->second].modified==r.modificationTime;
+     if(reuse){
+-      e=std::move(c.previous[old->second]);++c.hits;
++      e=c.rows[old->second];++c.hits;
+     }else{
+       ++c.misses;
+-      if(!index.readDisplayText(r,e.book.title,e.book.author)){filterFailed=true;return;}
++      if(!index.readDisplayText(r,e.book.title,e.book.author)){c.loadError=true;return;}
+       index.readSeries(r,e.series);
+       e.titleKey=library::fold(e.book.title);
+       e.authorKey=library::fold(e.book.author);
+@@ -3128,14 +3154,22 @@ void LibraryActivity::loadShelfRow(){
+     auto opened=c.opened.find(e.key);
+     e.openedRank=opened==c.opened.end()?UINT32_MAX:opened->second;
+     e.needsStats=e.needsStats||!reuse||refreshAllStats||shelf::changedSince(c.previousStates,e.key);
+-    if(c.cursor<c.rows.size())return;
++    if(c.cursor<c.incoming.size())return;
++  }
++  if(c.loadError && !c.rows.empty()){
++    c.incoming.clear();c.filling=shelfPending=false;c.ready=true;
++    c.lookup.clear();c.opened.clear();refreshSuggested=true;
++    filterShelf(restoreShelf);restoreShelf=false;
++    return;
+   }
++  c.rows.swap(c.incoming);
+   historyReader.close();
+   c.historyPending=true;c.historyRow=0;
+   c.filling=false;c.pendingStats=true;c.statsCursor=0;c.dirty=true;
+-  c.previous.clear();c.previous.shrink_to_fit();c.lookup.clear();c.opened.clear();
++  c.incoming.clear();c.incoming.shrink_to_fit();c.lookup.clear();c.opened.clear();
+   c.prepare();
+-  c.ready=!filterFailed;
++  c.ready=true;
++  if(c.loadError){c.dirty=false;refreshSuggested=true;}
+   shelfPending=false;refreshAllStats=false;
+   filterShelf(restoreShelf);
+   restoreShelf=false;
+@@ -3146,14 +3180,14 @@ void LibraryActivity::loadShelfRow(){
+ // books before opening a page. Refresh visible badges before offscreen data.
+ void LibraryActivity::idleShelfStats(){
+   auto& c=shelf::catalog();
+-  if(c.ready && c.dirty && c.paths==library::libraryPathRevision() && !c.savedOnce){
++  if(c.ready && !c.loadError && c.dirty && c.paths==library::libraryPathRevision() && !c.savedOnce){
+     c.savedOnce=true;
+     c.dirty=false;
+     shelf::saveSnapshot(c,index.header());
+     return;
+   }
+   if(!c.pendingStats){
+-    if(c.ready && c.dirty && c.paths==library::libraryPathRevision()){
++    if(c.ready && !c.loadError && c.dirty && c.paths==library::libraryPathRevision()){
+       c.dirty=false;
+       shelf::saveSnapshot(c,index.header());
+     }
+@@ -3222,9 +3256,10 @@ void LibraryActivity::idleShelfStats(){
+ }
+ 
+ void LibraryActivity::filterShelf(bool restore){
+-  if(shelfPending)return;
+   auto& c=shelf::catalog();
++  if(shelfPending && c.rows.empty())return;
+   auto& view=prefs.view();
++  auto previous=std::move(visibleRows);
+   visibleRows.clear();counts.fill(0);
+   const auto needle=library::fold(query);
+   for(auto id:c.orders[view.sort]){
+@@ -3245,6 +3280,10 @@ void LibraryActivity::filterShelf(bool restore){
+   listNav.selected=at;selection=CONTROL_COUNT+at;
+   listNav.followOnBuild=false;
+   if(restore&&syncReturnSelection<0){syncReturnSelection=selection;syncReturnTop=at;}
++  if(previous==visibleRows && paintedGridPageStart==gridPageStart){
++    requestUpdate();
++    return;
++  }
+   paintedGridPageStart=loadedGridPageStart=nextGridCoverRow=prefetchCoverRow=-1;
+   prefetchFinished=false;gridProgressLoaded=0;
+   failedCoverSlots=0;
+@@ -3266,7 +3305,7 @@ void LibraryActivity::switchShelf(bool queue,uint8_t status){
+   prefs.priority=priorityOnly=queue;
+   prefs.status=status;
+   movingBook.clear();shelfModified=true;
+-  if(!index.isOpen()&&!scan){refreshIndexIfNeeded();return;}
++  // Switching views only changes membership in the live catalog.
+   filterShelf(true);
+ }
+ static constexpr uint32_t shelfIcons[][24]={
+@@ -3570,7 +3609,8 @@ bool LibraryActivity::shelfInput(const LibraryInputBuffer::Event& input){
+   if(!tap&&input.type!=T::TouchPress)return false;
+   if(x<0||y<0)return false;
+   if(y<shelfHeader){
+-    if(!tap||scan||scanQueued)return true;
++    if(!tap)return true;
++    if((scan||scanQueued||shelfPending)&&x>=shelfLeft+8*shelfWidth/9)return true;
+     if(y<shelfHeader-52){
+       if(std::abs(x-shelfLeft-shelfWidth/2)<shelfWidth/4){
+         if(held)showPanel(Panel::Tools);else jumpPage();
+diff --git a/src/activities/library/ShelfCatalog.h b/src/activities/library/ShelfCatalog.h
+index 2b62a933a4bbecbaafc73064171a2e34fb581c60..47f0f563bf2efded26170f59bcfb47a900f31353 100644
+--- a/src/activities/library/ShelfCatalog.h
++++ b/src/activities/library/ShelfCatalog.h
+@@ -27,13 +27,14 @@ struct Entry {
+   }
+ };
+ struct Catalog {
+-  std::vector<Entry> rows,previous;
++  std::vector<Entry> rows,incoming;
+   std::array<std::vector<uint16_t>,7> orders;
+   std::map<uint64_t,uint16_t> lookup;
+   std::map<uint64_t,uint32_t> opened;
+   std::set<std::string> groups;
+   uint32_t paths=UINT32_MAX,states=0;
+   uint16_t cursor=0;
++  bool loadError=false;
+   bool ready=false, dirty=false, attempted=false, filling=false;
+   uint16_t statsCursor=0;
+   bool pendingStats=false, savedOnce=false, historyPending=false;
