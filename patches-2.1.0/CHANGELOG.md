@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Release the Library catalog, sort tables and decoded cover buffer when leaving Library. Resume from SD and retain only a small revision stamp for cache validation.
 - Keep committed rows available across Home, Reader and filter changes. Check for actual file changes before automatic scans and swap in replacement rows together.
 - Restore Library from a checked SD snapshot. Defer history and per-book badge reads until after first paint, resume interrupted catalog loads, and keep the list visible during Readest updates.
 - Reuse the Library check and visible cover pixels across visits. Opening an indexed book for the first time no longer requests a catalog rebuild.
