@@ -1,5 +1,16 @@
 # crASHink 2.1.0
 
+## 2026-12-26
+
+### Fixed
+
+- Reuse the Library check and visible cover pixels across visits. Opening an indexed book for the first time no longer requests a catalog rebuild.
+- Keep highlight controls in place while saving, changing color and enabling Undo.
+
+### Changed
+
+- Open Library on Priority and mark queued books with a star ribbon on other Library grids.
+
 ## 2026-12-25
 
 ### Fixed

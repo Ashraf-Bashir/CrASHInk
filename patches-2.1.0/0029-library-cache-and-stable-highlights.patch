@@ -1,0 +1,358 @@
+diff --git a/src/RecentBooksStore.cpp b/src/RecentBooksStore.cpp
+index 3cdfbdf..770795e 100644
+--- a/src/RecentBooksStore.cpp
++++ b/src/RecentBooksStore.cpp
+@@ -69,10 +69,23 @@ bool RecentBooksStore::saveToFile() const {
+   return PersistableStoreBase::writeDocToFileAtomically(getFilePath(), doc);
+ }
+ 
++void RecentBooksStore::noteLibraryOpen(const std::string& path) {
++  std::lock_guard<std::mutex> lock(storeMutex);
++  libraryOpenPath = path;
++}
++
+ void RecentBooksStore::addOrUpdateBook(const std::string& path, const std::string& title, const std::string& author,
+                                        const std::string& coverBmpPath, const RecentBook::CoverState coverState) {
+   ensureLoaded();
+ 
++  // Only a new history entry from outside Library can signal an unindexed
++  // file. Consume the hint once without clearing a real transfer notification.
++  bool fromLibrary;
++  {
++    std::lock_guard<std::mutex> lock(storeMutex);
++    fromLibrary = !path.empty() && libraryOpenPath == path;
++    libraryOpenPath.clear();
++  }
+   if (!library::OpenedBooks::touch(path)) LOG_ERR("RBS", "Cannot save opened-book order");
+ 
+   // No-op write suppression adapted from Sichroteph/YACP commit
+@@ -99,7 +112,7 @@ void RecentBooksStore::addOrUpdateBook(const std::string& path, const std::strin
+   } else {
+     // Files opened through Browse can predate any transfer notification.
+     // Reconcile on the next Library visit, outside the reader open path.
+-    if (FsHelpers::hasEpubExtension(path)) library::invalidateLibraryIndex(true);
++    if (!fromLibrary && FsHelpers::hasEpubExtension(path)) library::invalidateLibraryIndex(true);
+     recentBooks.insert(recentBooks.begin(), {path, title, author, coverBmpPath, coverState});
+     changed = true;
+     if (recentBooks.size() > MAX_RECENT_BOOKS) {
+diff --git a/src/RecentBooksStore.h b/src/RecentBooksStore.h
+index f86ffd7..a404ffd 100644
+--- a/src/RecentBooksStore.h
++++ b/src/RecentBooksStore.h
+@@ -21,6 +21,7 @@ struct RecentBook {
+ class RecentBooksStore : public PersistableStore<RecentBooksStore> {
+  private:
+   std::vector<RecentBook> recentBooks;
++  std::string libraryOpenPath;
+ 
+   RecentBooksStore() = default;
+   ~RecentBooksStore() = default;
+@@ -38,6 +39,7 @@ class RecentBooksStore : public PersistableStore<RecentBooksStore> {
+   bool saveToFile() const;
+   bool loadFromFile();
+ 
++  void noteLibraryOpen(const std::string& path);
+   // Add a new book to the front, or refresh an existing entry and promote it
+   // to the front.
+   void addOrUpdateBook(const std::string& path, const std::string& title, const std::string& author,
+diff --git a/src/activities/library/LibraryActivity.cpp b/src/activities/library/LibraryActivity.cpp
+index 3cea3bd..6d6a7cf 100644
+--- a/src/activities/library/LibraryActivity.cpp
++++ b/src/activities/library/LibraryActivity.cpp
+@@ -91,11 +91,18 @@ int headerControlRightInset() {
+ }
+ }  // namespace
+ 
++// The app renderer lives for the boot. Keep only one screen of decoded
++// pixels in PSRAM, never a book handle or a copy of the full catalogue.
++static HomeCoverCache& libraryCovers(GfxRenderer& renderer) {
++  static HomeCoverCache page(renderer);
++  return page;
++}
++
+ LibraryActivity::LibraryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
+     : Activity("Library", renderer, mappedInput),
+       uiTarget(makeUiTarget(renderer)),
+       app(uiTarget, uiTarget.deviceContext()),
+-      paintedCovers(renderer) {}
++      paintedCovers(libraryCovers(renderer)) {}
+ 
+ struct LibraryActivity::Scan {
+   library::BuildStats stats;
+@@ -255,17 +262,21 @@ void LibraryActivity::onEnter() {
+     seriesScratch.reserve(128);
+     genreScratch.reserve(128);
+     subtitleScratch.reserve(448);
+-    // A normal visit starts with every indexed arrival. The user can still
+-    // switch to opening history or return to an in-progress sync view.
++    // Preserve the once-per-boot probe. Transfers mark the index dirty
++    // independently and explicit Refresh still walks the card.
+     sort = Sort::DateAdded;
+-    libraryCheckedThisBoot = libraryChangedThisBoot = false;
+-    priorityOnly = SETTINGS.libraryPriorityReadingSelected != 0;
++    priorityOnly = !restoreSync || SETTINGS.libraryPriorityReadingSelected != 0;
++    static uint32_t cachedRevision = library::libraryPathRevision();
++    const auto revision = library::libraryPathRevision();
++    if (cachedRevision != revision) paintedCovers.invalidate();
++    cachedRevision = revision;
+     descending = true;
+     if (restoreSync) {
+       sort = syncResume.tab == static_cast<uint8_t>(Sort::DateAdded) ? Sort::DateAdded : Sort::RecentlyRead;
+       descending = syncResume.pane != 0;
+       query = std::move(syncResume.libraryQuery);
+     }
++    if (!restoreSync) SETTINGS.libraryPriorityReadingSelected = 1;
+     if (SETTINGS.libraryHideFinishedBooks == 2) sort = Sort::DateAdded;
+     app.on(ACTION_ROW, &LibraryActivity::onRowEvent, this);
+     app.on(ACTION_CONTROL, &LibraryActivity::onControlEvent, this);
+@@ -450,6 +461,7 @@ void LibraryActivity::finishScan(const Scan& finished) {
+       }
+     }
+   }
++  if (stats.indexReplaced) paintedCovers.invalidate();
+   refreshSuggested = scanFailed || library::libraryIndexNeedsRefresh();
+   libraryCheckedThisBoot = !scanFailed;
+   libraryChangedThisBoot = refreshSuggested;
+@@ -718,7 +730,7 @@ uint8_t LibraryActivity::bookStatusFilter() const {
+ }
+ 
+ void LibraryActivity::applyFilter() {
+-  paintedCovers.invalidate();
++  if (!priorityOnly) loadPriority();
+   failedCoverSlots = 0;
+   paintedGridPageStart = -1;
+   loadedGridPageStart = -1;
+@@ -762,9 +774,10 @@ void LibraryActivity::applyFilter() {
+     filterFailed = true;
+     return;
+   }
+-  // Completion can change independently of the catalogue (for example via
+-  // a reader or sync). Only cache membership independent of reading state.
+-  if (!priorityPicking && bookStatusFilter() == CrossPointSettings::LIBRARY_BOOKS_BOTH) {
++  // Completion writes from the reader, book actions and sync invalidate
++  // membership via completionSaved. Recheck status after a cold start.
++  if (!priorityPicking && (bookStatusFilter() == CrossPointSettings::LIBRARY_BOOKS_BOTH ||
++                           (libraryCheckedThisBoot && !libraryChangedThisBoot && !refreshSuggested))) {
+     if (restoreFilterCache() && filterProcessedCount == filterSourceCount) return;
+   } else {
+     cachedViewKey = viewCacheKey(false);
+@@ -937,6 +950,7 @@ void LibraryActivity::restoreSyncViewport() {
+ 
+ void LibraryActivity::reloadAfterBookAction() {
+   library::invalidateViewCache();
++  paintedCovers.invalidate();
+   refreshIndexIfNeeded();
+   selection = std::min(selection, std::max(CONTROL_COUNT, CONTROL_COUNT + rowCount() - 1));
+   listNav.selected = selection - CONTROL_COUNT;
+@@ -1007,6 +1021,7 @@ void LibraryActivity::openBook(const int row) {
+   coverWorker.requestStop();
+   selection = CONTROL_COUNT + row;
+   showSelection = true;
++  RECENT_BOOKS.noteLibraryOpen(book.path);
+   onSelectBook(book.path);
+   requestUpdate();
+ }
+@@ -1069,6 +1084,7 @@ void LibraryActivity::reloadReadestLog() {
+ }
+ 
+ void LibraryActivity::refreshLibrary() {
++  paintedCovers.invalidate();
+   reloadReadestLog();
+   const bool keepVisible = uiReady && rowCount() > 0;
+   pendingOpenRow = -1;
+@@ -1169,7 +1185,6 @@ void LibraryActivity::beginPriorityPick() {
+   sort = Sort::DateAdded;
+   descending = true;
+   priorityOnly = false;
+-  libraryCheckedThisBoot = libraryChangedThisBoot = false;
+   refreshIndexIfNeeded();
+   resetViewport();
+   requestUpdate();
+@@ -2085,7 +2100,6 @@ void LibraryActivity::buildGrid(UiApp::ScreenType& screen) {
+   const int count = rowCount();
+   paintedCovers.prepare();
+   if (paintedGridPageStart != gridPageStart) {
+-    paintedCovers.invalidate();
+     failedCoverSlots = 0;
+     paintedGridPageStart = gridPageStart;
+     gridProgressLoaded = 0;
+@@ -2100,9 +2114,9 @@ void LibraryActivity::buildGrid(UiApp::ScreenType& screen) {
+   const int width = std::max(1, columnWidth - 2 * inset);
+   const int height = std::max(1, rowHeight - 2 * inset);
+   if (gridCoverWidth != width || gridCoverHeight != height) {
++    if (gridCoverWidth > 0) paintedCovers.invalidate();
+     gridCoverWidth = width;
+     gridCoverHeight = height;
+-    paintedCovers.invalidate();
+     failedCoverSlots = 0;
+     loadedGridPageStart = -1;
+     nextGridCoverRow = -1;
+@@ -2158,7 +2172,7 @@ bool LibraryActivity::paintGridCover(fui::DrawTarget& target, const fui::Rect re
+   if (slot >= 0 && slot < int(paintedBookPaths.size())) {
+     paintedBookRects[slot] = rect;
+     if (available && paintedBookPaths[slot] != rowScratch.path) {
+-      paintedCovers.invalidate(slot);
++      // paint() verifies the thumbnail path and rectangle, even on first paint.
+       failedCoverSlots &= static_cast<uint16_t>(~(1u << slot));
+     }
+     if (available) paintedBookPaths[slot].assign(rowScratch.path);
+@@ -2188,10 +2202,29 @@ bool LibraryActivity::paintGridCover(fui::DrawTarget& target, const fui::Rect re
+   }
+   target.stroke(rect, ink, 1, 0);
+   if (!selectingBooks && available) {
++    // Draw after restoring cover pixels so a queue change never edits the BMP.
++    // Leave the left corner free for Readest and the bottom for progress.
++    const bool ribbon = !priorityOnly && rect.width >= 42 && rect.height >= 52 &&
++                        priority.find(rowScratch.path) >= 0;
++    if (ribbon) {
++      const int16_t x = rect.right() - 34, y = rect.y;
++      const auto paper = fui::Paint::solid(fui::Color::White);
++      target.fill(fui::Rect{x, y, 28, 36}, paper);
++      target.fill(fui::Rect{static_cast<int16_t>(x + 2), y, 24, 34}, ink);
++      for (int16_t i = 0; i < 7; ++i)
++        target.fill(fui::Rect{static_cast<int16_t>(x + 13 - i * 2), static_cast<int16_t>(y + 28 + i),
++                              static_cast<int16_t>(2 + 4 * i), 1}, paper);
++      constexpr uint16_t star[] = {0x0080,0x01c0,0x01c0,0x03e0,0x7fff,0x3ffe,0x1ffc,
++                                   0x0ff8,0x0ff8,0x1ffc,0x1e3c,0x180c,0x1004};
++      for (int16_t row = 0; row < 13; ++row)
++        for (int16_t col = 0; col < 15; ++col)
++          if (star[row] & (1u << col))
++            target.fill(fui::Rect{static_cast<int16_t>(x + 7 + col), static_cast<int16_t>(y + 7 + row), 1, 1}, paper);
++    }
+     const char* label = readestLog.badge(rowScratch.path, true);
+     if (*label) {
+       const fui::Rect corner{static_cast<int16_t>(rect.x + 3), static_cast<int16_t>(rect.y + 3),
+-                             static_cast<int16_t>(std::min<int>(rect.width - 6, 90)), 26};
++                             static_cast<int16_t>(std::min<int>(rect.width - (ribbon ? 38 : 6), 90)), 26};
+       target.fill(corner, fui::Paint::solid(fui::Color::White), 2);
+       auto style = placeholderText;
+       style.align = fui::TextAlign::Center;
+@@ -2269,6 +2302,10 @@ void LibraryActivity::loadGridPageCovers() {
+   if (gridPageStart != loadedGridPageStart) {
+     const int end = gridPageStart + visible;
+     if (nextGridCoverRow < gridPageStart) nextGridCoverRow = gridPageStart;
++    // A successful first paint already validated this slot. Avoid opening
++    // the same BMP again in the idle worker on each Library visit.
++    while (nextGridCoverRow < end && !(failedCoverSlots & (1u << (nextGridCoverRow - gridPageStart))))
++      ++nextGridCoverRow;
+     if (nextGridCoverRow < end) {
+       // Keep the cursor on queued work until completion. If opening a popup,
+       // changing light or scanning stops the worker, the row is retried.
+@@ -2765,6 +2802,7 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+             if (BookActions::toggleBookCompleted(book.path, book.title, completed)) {
+               RecentBookProgress::invalidateEpubTimeLeft(book.path);
+               priorityLoaded = false;
++              if (!priorityOnly) loadPriority();
+               // Queue rows are independent of history ordinals. A move changes
+               // the thumbnail identity too, so never repaint the old path.
+               if (priorityOnly || SETTINGS.libraryHideFinishedBooks == 2 ||
+diff --git a/src/activities/library/LibraryActivity.h b/src/activities/library/LibraryActivity.h
+index 5920126..0cf2c5a 100644
+--- a/src/activities/library/LibraryActivity.h
++++ b/src/activities/library/LibraryActivity.h
+@@ -124,7 +124,7 @@ class LibraryActivity final : public Activity {
+   LibraryCoverWorker coverWorker;
+   bool coverStartDeferred = false;
+   unsigned long lastCoverStartFailure = 0;
+-  HomeCoverCache paintedCovers;
++  HomeCoverCache& paintedCovers;
+   uint16_t dirtyCoverSlots = 0;
+   uint16_t failedCoverSlots = 0;
+   std::array<int8_t, 9> gridProgress{};
+diff --git a/src/activities/reader/HighlightToolbar.h b/src/activities/reader/HighlightToolbar.h
+index 44a0306..e64be91 100644
+--- a/src/activities/reader/HighlightToolbar.h
++++ b/src/activities/reader/HighlightToolbar.h
+@@ -20,6 +20,7 @@ struct Bounds {
+ struct Layout {
+   Bounds area{};
+   size_t columns = 0, count = 0;
++  bool undoEnabled = true;
+   static Layout place(int x, int y, int screenWidth, size_t count = Actions.size()) {
+     if (!count) return {};
+     const size_t columns = std::min({count, count > Actions.size() ? size_t{6} : size_t{5},
+@@ -51,6 +52,7 @@ struct Layout {
+   std::optional<size_t> indexAt(int x, int y) const {
+     if (!columns || !area.contains(x, y)) return std::nullopt;
+     const size_t index = static_cast<size_t>((y - area.y) / CellHeight) * columns + (x - area.x) / CellWidth;
++    if (!undoEnabled && index < count && actionAt(index) == Action::Undo) return std::nullopt;
+     return index < count ? std::optional<size_t>{index} : std::nullopt;
+   }
+ };
+diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
+index e931794..461b5c5 100644
+--- a/src/activities/reader/OnPageHighlightActivity.cpp
++++ b/src/activities/reader/OnPageHighlightActivity.cpp
+@@ -1163,21 +1163,18 @@ void OnPageHighlightActivity::render(RenderLock&&) {
+     const HighlightToolbar::Bounds last{lastHandle.x, lastHandle.y, lastHandle.width, lastHandle.height};
+     const auto before = neighbor(HighlightToolbar::Action::ExtendStart);
+     const auto after = neighbor(HighlightToolbar::Action::ExtendEnd);
+-    const auto& old = previousToolbar.area;
+-    // Keep repeated taps in the same position until the quote or its next
+-    // extendable word would be obscured. Render below clears the old card.
+-    bool canUndo = false;
++    // Reserve Undo before publication. Background work must never move a
++    // touch target. Turning the page explicitly clears the previous layout.
++    bool reserveUndo = false;
+ #if FREEINK_DEVICE_X4PRO
+-    canUndo = (!visibleColor || !resumeSlot->ticket) && CLIPPINGS.hasHighlightUndo() && (!provisional || provisional->ticket == 0);
++    reserveUndo = true;
++#endif
++    toolbar = previousToolbar.count ? previousToolbar
++                                    : HighlightToolbar::nearSelection(quote, view, first, last, before, after, reserveUndo);
++#if FREEINK_DEVICE_X4PRO
++    toolbar.undoEnabled = (!visibleColor || !resumeSlot->ticket) && CLIPPINGS.hasHighlightUndo() &&
++                          (!provisional || provisional->ticket == 0);
+ #endif
+-    if (previousToolbar.count == HighlightToolbar::Actions.size() + (canUndo ? 1 : 0) &&
+-        !HighlightToolbar::overlaps(old, quote) &&
+-        !HighlightToolbar::overlaps(old, first, 4) && !HighlightToolbar::overlaps(old, last, 4) &&
+-        !HighlightToolbar::overlaps(old, before, 2) && !HighlightToolbar::overlaps(old, after, 2)) {
+-      toolbar = previousToolbar;
+-    } else {
+-      toolbar = HighlightToolbar::nearSelection(quote, view, first, last, before, after, canUndo);
+-    }
+     const int width = toolbar.area.width, height = toolbar.area.height;
+     const auto& card = toolbar.area;
+     // One flat white surface, without a shadow or stacked outline.
+@@ -1200,6 +1197,7 @@ void OnPageHighlightActivity::render(RenderLock&&) {
+       }
+ #endif
+       const auto action = toolbar.actionAt(i);
++      if (action == HighlightToolbar::Action::Undo && !toolbar.undoEnabled) continue;
+       const auto step = HighlightToolbar::boundary(action) ? boundaryStep(action) : BoundaryStep{0};
+       const bool enabled = !HighlightToolbar::boundary(action) || draft || step.word < wordCount || step.pageDirection;
+       toolbarIcon(renderer, button, action, selectionColor, enabled);
+diff --git a/src/components/HomeCoverCache.cpp b/src/components/HomeCoverCache.cpp
+index 9b6603f..63f905a 100644
+--- a/src/components/HomeCoverCache.cpp
++++ b/src/components/HomeCoverCache.cpp
+@@ -46,7 +46,7 @@ void HomeCoverCache::prepare() {
+ bool HomeCoverCache::paint(fui::Rect rect, size_t index, const std::string& path, const bool paintFallback) {
+   if (index >= cachedCovers.size()) return false;
+   auto& cached = cachedCovers[index];
+-  if (coverCache && cached.valid && cached.rect.x == rect.x && cached.rect.y == rect.y &&
++  if (coverCache && cached.valid && cached.source == path && cached.rect.x == rect.x && cached.rect.y == rect.y &&
+       cached.rect.width == rect.width && cached.rect.height == rect.height &&
+       renderer.copyBufferToRegion(rect.x, rect.y, rect.width, rect.height, &coverCache[cached.offset], cached.bytes)) {
+     return true;
+@@ -76,6 +76,7 @@ bool HomeCoverCache::paint(fui::Rect rect, size_t index, const std::string& path
+       coverCacheUsed += needed;
+     }
+     if (needed > 0 && needed <= cached.bytes) {
++      cached.source = path;
+       cached.rect = rect;
+       cached.valid = renderer.copyRegionToBuffer(rect.x, rect.y, rect.width, rect.height, &coverCache[cached.offset],
+                                                  cached.bytes);
+diff --git a/src/components/HomeCoverCache.h b/src/components/HomeCoverCache.h
+index b042eb8..3da528c 100644
+--- a/src/components/HomeCoverCache.h
++++ b/src/components/HomeCoverCache.h
+@@ -27,6 +27,7 @@ class HomeCoverCache {
+     size_t offset = 0;
+     size_t bytes = 0;
+     bool valid = false;
++    std::string source;
+   };
+   HeapByteBuffer coverCache;
+   std::array<CachedCover, MAX_COVERS> cachedCovers{};
