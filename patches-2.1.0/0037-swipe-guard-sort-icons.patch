@@ -1,0 +1,201 @@
+diff --git a/src/activities/library/LibraryActivity.cpp b/src/activities/library/LibraryActivity.cpp
+index ae64ece832b006d646ff441ec7c0c692d2d63e86..f437e6e17d0b21709477cda580379af8b654e83c 100644
+--- a/src/activities/library/LibraryActivity.cpp
++++ b/src/activities/library/LibraryActivity.cpp
+@@ -243,6 +243,7 @@ void LibraryActivity::onEnter() {
+   pendingInput.clear();
+   inputOverflow = false;
+   touchTracking = false;
++  pendingBookTap=false;swipeHandled=false;
+   confirmLongPressCaptured = false;
+   touchMoved = false;
+   PendingOverlayResume syncResume;
+@@ -1011,6 +1012,7 @@ void LibraryActivity::openDialog(std::unique_ptr<Activity>&& child, ActivityResu
+   coverWorker.stop();
+   pendingInput.clear();
+   touchTracking = false;
++  pendingBookTap=false;
+   app.clearTapFlash();
+   startActivityForResult(std::move(child), [this, handler = std::move(handler)](const ActivityResult& result) {
+     RenderLock lock;
+@@ -1386,6 +1388,7 @@ void LibraryActivity::queueInput(const LibraryInputBuffer::Type type, const int
+   pendingInput.clear();
+   pendingInput.push({LibraryInputBuffer::Type::TouchRelease});
+   inputOverflow = true;
++  pendingBookTap=false;
+   int heldX = 0;
+   int heldY = 0;
+   if (mappedInput.isScreenTouchHeld(heldX, heldY)) mappedInput.suppressCurrentTouchContact();
+@@ -1395,6 +1398,7 @@ void LibraryActivity::queueInput(const LibraryInputBuffer::Type type, const int
+ 
+ void LibraryActivity::latchInput() {
+   using Type = LibraryInputBuffer::Type;
++  const auto now=millis();
+   const bool confirmHeld = mappedInput.isPressed(MappedInputManager::Button::Confirm);
+   if (ignoreConfirmRelease || confirmLongPressCaptured) {
+     (void)mappedInput.wasReleased(MappedInputManager::Button::Confirm);
+@@ -1404,22 +1408,25 @@ void LibraryActivity::latchInput() {
+     }
+     return;
+   }
+-  if (confirmHeld && mappedInput.getHeldTime() >= LONG_PRESS_MS) {
++  if (!touchTracking && !pendingBookTap && confirmHeld && mappedInput.getHeldTime() >= LONG_PRESS_MS) {
+     confirmLongPressCaptured = true;
+     queueInput(Type::ConfirmLongPress);
+     return;
+   }
+   int x = 0;
+   int y = 0;
+-  if (mappedInput.wasScreenTouchDown(x, y)) {
++  const bool down=mappedInput.wasScreenTouchDown(x,y);
++  if (down) {
++    pendingBookTap=false;
++    swipeHandled=false;
+     touchCancelled = false;
+     touchTracking = true;
+     touchMoved = false;
+     touchStartX = touchLastX = x;
+     touchStartY = touchLastY = y;
+   }
+-  constexpr int TAP_SLOP_PX = 28;
+-  constexpr int DRAG_SCROLL_PX = 40;
++  constexpr int TAP_SLOP_PX = 14;
++  constexpr int DRAG_SCROLL_PX = 30;
+   if (touchTracking && mappedInput.isScreenTouchHeld(x, y)) {
+     touchLastX = x;
+     touchLastY = y;
+@@ -1430,17 +1437,31 @@ void LibraryActivity::latchInput() {
+   const int travelY = std::abs(touchLastY - touchStartY);
+   // Classify before queuing any release. SDK flicks can arrive without a
+   // final held sample, and can coincide with a tap/long-press notification.
+-  auto swipe = mappedInput.wasSwipe();
++  using Dir=MappedInputManager::SwipeDir;
++  Dir swipe=Dir::None;
++  int sx=0,sy=0,ex=0,ey=0;
++  if(!mappedInput.wasSwipeWithPoints(swipe,sx,sy,ex,ey))swipe=mappedInput.wasSwipe();
+   if (swipe == MappedInputManager::SwipeDir::None && released && touchTracking &&
+       std::max(travelX, travelY) >= DRAG_SCROLL_PX) {
+-    if (travelX >= travelY && gridEnabled())
++    if (travelX >= travelY && (gridEnabled() || shelfActive))
+       swipe = touchLastX < touchStartX ? MappedInputManager::SwipeDir::Left : MappedInputManager::SwipeDir::Right;
+     else if (travelY > travelX)
+       swipe = touchLastY < touchStartY ? MappedInputManager::SwipeDir::Up : MappedInputManager::SwipeDir::Down;
+   }
+   auto snap = touchSnapshotFrom(mappedInput);
+-  const bool navigated = swipe != MappedInputManager::SwipeDir::None;
+-  if (panel==Panel::None && !navigated && snap.touchReleased && !snap.longPress && snap.touchX >= 0) {
++  const bool navigated=swipe!=Dir::None;
++  const bool touchEvent=touchTracking || released || snap.touchPressed || snap.touchReleased;
++  if(navigated || touchMoved || (snap.touchReleased && !touchTracking))touchCancelled=true;
++  if(navigated){
++    pendingBookTap=false;
++    if(swipeHandled && now-swipeAt<180)swipe=Dir::None;
++    else{swipeHandled=true;swipeAt=now;}
++  }
++  if(pendingBookTap && !touchTracking && now-tapReleasedAt>=65){
++    pendingBookTap=false;
++    if(!touchCancelled && !touchTracking)queueInput(Type::TouchRelease,tapX,tapY);
++  }
++  if (panel==Panel::None && !touchCancelled && snap.touchReleased && !snap.longPress && snap.touchX >= 0) {
+     const int statusX = snap.touchX, statusY = snap.touchY;
+     const auto header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+     const int statusTop = header.y + UITheme::getTopStatusBarInset(renderer);
+@@ -1470,7 +1491,7 @@ void LibraryActivity::latchInput() {
+   }
+   // Release coordinates from the SDK are the touch-down point. Only trust
+   // a tap if we saw the contact begin and its sampled motion stayed in slop.
+-  if (navigated || touchMoved || (snap.touchReleased && !touchTracking)) touchCancelled = true;
++
+   const bool cancelled = touchCancelled;
+   if (snap.touchPressed && !cancelled) queueInput(Type::TouchPress, snap.touchX, snap.touchY);
+   if (navigated || (snap.touchReleased && cancelled)) {
+@@ -1478,9 +1499,13 @@ void LibraryActivity::latchInput() {
+     // a cover on either the old or newly rendered page.
+     queueInput(Type::TouchRelease, -1, -1);
+   } else if (snap.touchReleased) {
+-    queueInput(snap.longPress ? Type::TouchLongPress : Type::TouchRelease, snap.touchX, snap.touchY);
++    if(!snap.longPress && shelfActive && panel==Panel::None && snap.touchY>=shelfHeader){
++      pendingBookTap=true;tapReleasedAt=now;tapX=snap.touchX;tapY=snap.touchY;
++    }else{
++      queueInput(snap.longPress ? Type::TouchLongPress : Type::TouchRelease, snap.touchX, snap.touchY);
++    }
+   }
+-  if (released) touchTracking = false;
++  if (released || snap.touchReleased) touchTracking = false;
+   switch (swipe) {
+     case MappedInputManager::SwipeDir::Up:
+       queueInput(Type::SwipeUp);
+@@ -1497,6 +1522,9 @@ void LibraryActivity::latchInput() {
+     default:
+       break;
+   }
++  // Touch navigation also generates virtual button releases on the X4 Pro.
++  // Never send a second action for that contact.
++  if(touchEvent || navigated || pendingBookTap || (swipeHandled && now-swipeAt<120))return;
+   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) queueInput(Type::ConfirmRelease);
+   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+     queueInput(Type::BackRelease);
+@@ -1562,7 +1590,7 @@ void LibraryActivity::loop() {
+   }
+   // Keep sampling the finger while it moves. An SD read here can miss the
+   // motion samples and leave the controller with only a tap-sized contact.
+-  if (touchTracking || panel!=Panel::None || activityManager.isPreparingBook()) return;
++  if (touchTracking || pendingBookTap || panel!=Panel::None || activityManager.isPreparingBook()) return;
+   pollScan();
+   if(shelfActive && !scan && !scanQueued && !backgroundScanActive()){
+     if(shelfPending){
+@@ -1717,7 +1745,7 @@ void LibraryActivity::handleInput(const LibraryInputBuffer::Event& input) {
+                      : input.type == Type::SwipeRight ? MappedInputManager::SwipeDir::Right
+                                                       : MappedInputManager::SwipeDir::None;
+   if (swipe == MappedInputManager::SwipeDir::Up || swipe == MappedInputManager::SwipeDir::Down ||
+-      (gridEnabled() &&
++      ((gridEnabled() || shelfActive) &&
+        (swipe == MappedInputManager::SwipeDir::Left || swipe == MappedInputManager::SwipeDir::Right))) {
+     pageLibrary(swipe == MappedInputManager::SwipeDir::Up || swipe == MappedInputManager::SwipeDir::Left ? 1 : -1);
+     return;
+@@ -3479,10 +3507,19 @@ void LibraryActivity::drawPanel(){
+       for(int d=0;d<2;++d){
+         const int x=shelfLeft+shelfWidth-(2-d)*col;
+         const bool active=method==view.sort && (shelf::defaultDescending(method)!=view.reverse)==bool(d);
+-        const char* text=d?tr(STR_SHELF_DESC):tr(STR_SHELF_ASC);
++
+         renderer.fillRect(x+3,top+6,col-6,step-12,true);
+         if(!active)renderer.fillRect(x+4,top+7,col-8,step-14,false);
+-        renderer.drawText(UI_10_FONT_ID,x+(col-renderer.getTextWidth(UI_10_FONT_ID,text))/2,y,text,!active);
++        // Draw the arrow directly so it never depends on the active font.
++        const int cx=x+col/2, cy=top+step/2;
++        const int radius=std::min(12,std::min((step-20)/2,(col-18)/2));
++        const int dir=d?1:-1;
++        renderer.fillRect(cx-2,cy-radius,4,2*radius+1,!active);
++        for(int k=0;k<radius;++k){
++          const int py=cy+dir*(radius-k);
++          renderer.fillRect(cx-k-2,py-1,4,3,!active);
++          renderer.fillRect(cx+k-2,py-1,4,3,!active);
++        }
+       }
+     }else line(y,choices[i]);
+     if(panel!=Panel::Info)renderer.fillRect(shelfLeft+18,63+(n+1)*step,shelfWidth-36,1,true);
+@@ -3637,7 +3674,7 @@ bool LibraryActivity::shelfInput(const LibraryInputBuffer::Event& input){
+   if(!shelfActive||selectingBooks||!shelfWidth)return false;
+   if(input.type==T::BackRelease&&!movingBook.empty()){movingBook.clear();requestUpdate();return true;}
+   if(!tap&&input.type!=T::TouchPress)return false;
+-  if(x<0||y<0)return false;
++  if(x<0||y<0)return gridEnabled() && rowCount()>0;
+   if(y<shelfHeader){
+     if(!tap)return true;
+     if((scan||scanQueued||shelfPending)&&x>=shelfLeft+8*shelfWidth/9)return true;
+diff --git a/src/activities/library/LibraryActivity.h b/src/activities/library/LibraryActivity.h
+index d9d782900fa7188286808c9c0cefbf45bda437fb..5567afd37d2401b03d8395b1cad26b8c003e7967 100644
+--- a/src/activities/library/LibraryActivity.h
++++ b/src/activities/library/LibraryActivity.h
+@@ -181,6 +181,10 @@ class LibraryActivity final : public Activity {
+   int prefetchCoverRow = -1;
+   int prefetchStopRow = -1;
+   bool prefetchFinished = false;
++  // A release can precede the controller's swipe report by a poll.
++  bool pendingBookTap=false, swipeHandled=false;
++  unsigned long tapReleasedAt=0, swipeAt=0;
++  int tapX=-1,tapY=-1;
+   bool touchMoved = false;
+   bool touchCancelled = false;
+   bool uiReady = false;
