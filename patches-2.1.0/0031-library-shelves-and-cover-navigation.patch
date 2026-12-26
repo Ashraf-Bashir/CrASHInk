@@ -1,0 +1,1273 @@
+diff --git a/src/activities/home/FileBrowserActionActivity.h b/src/activities/home/FileBrowserActionActivity.h
+index bbf6279957715565be281b568f0a3d856b5ef505..13aa7339fb02cfd508e4854633cf0121094238c4 100644
+--- a/src/activities/home/FileBrowserActionActivity.h
++++ b/src/activities/home/FileBrowserActionActivity.h
+@@ -44,6 +44,8 @@ enum class FileBrowserAction : int {
+   PriorityMoveTop = 31,
+   PriorityMoveUp = 32,
+   PriorityMoveDown = 33,
++  ShelfOptions = 34,
++  ShelfDetails = 35,
+ };
+ 
+ class FileBrowserActionActivity final : public Activity {
+diff --git a/src/activities/library/LibraryActivity.cpp b/src/activities/library/LibraryActivity.cpp
+index 6d6a7cf28c3ff9a2df276ecc0522ae37b23ca419..4fc5a94a4baeb85220ebbe1782765af7fe8ad82a 100644
+--- a/src/activities/library/LibraryActivity.cpp
++++ b/src/activities/library/LibraryActivity.cpp
+@@ -12,6 +12,9 @@
+ #include <HalFrontlight.h>
+ #include <I18n.h>
+ #include <LibraryBuilder.h>
++#include "ClippingStore.h"
++#include <OpenedBooks.h>
++#include <numeric>
+ #include <LibraryFileTypes.h>
+ #include <LibraryRecentOrder.h>
+ #include <LibraryScanPolicy.h>
+@@ -69,8 +72,7 @@ constexpr int PRIORITY_SEARCH_CONTROL = BATCH_APPLY_CONTROL + 1;
+ constexpr int PRIORITY_READ_CONTROL = PRIORITY_SEARCH_CONTROL + 1;
+ constexpr int PRIORITY_UNREAD_CONTROL = PRIORITY_READ_CONTROL + 1;
+ constexpr int BATCH_BUTTON_WIDTH = 84;
+-int gridColumns() { return CoverGridLayout::Columns; }
+-int gridPageSize() { return 9; }
++
+ 
+ constexpr char VISIBLE_INDEX[] = "/.crashink/.library/library.visible";
+ uint64_t indexedViewKey(const std::string& query, uint8_t sort, bool descending, uint8_t hideFinished,
+@@ -209,7 +211,9 @@ struct LibraryActivity::Scan {
+       if (!scan.snapshotValid && !scan.cancel.load()) LOG_ERR("LIB", "Cannot retain visible catalog during update");
+       scan.snapshotReady.store(true, std::memory_order_release);
+     }
+-    scan.succeeded = library::buildLibraryIndex("/", scan.stats, scan.readMetadata, &callbacks, nullptr);
++    auto quick=scan.refresh?makeUniqueNoThrow<library::LibraryChangeProbe>():nullptr;
++    scan.succeeded = library::buildLibraryIndex("/", scan.stats, scan.readMetadata, &callbacks,
++                                                 quick.get());
+     if (scan.succeeded && (scan.stats.indexReplaced || scan.refresh)) {
+       scan.percent.store(80);
+       scan.prepareView();
+@@ -236,6 +240,8 @@ void LibraryActivity::stopBackgroundScan() {
+ }
+ 
+ void LibraryActivity::onEnter() {
++  prefs=shelf::load();
++  restoreShelf=true;
+   READEST_STORE.ensureLoaded();
+   reloadReadestLog();
+   const unsigned long openedAt = millis();
+@@ -265,18 +271,18 @@ void LibraryActivity::onEnter() {
+     // Preserve the once-per-boot probe. Transfers mark the index dirty
+     // independently and explicit Refresh still walks the card.
+     sort = Sort::DateAdded;
+-    priorityOnly = !restoreSync || SETTINGS.libraryPriorityReadingSelected != 0;
++    priorityOnly = prefs.priority;
+     static uint32_t cachedRevision = library::libraryPathRevision();
+     const auto revision = library::libraryPathRevision();
+     if (cachedRevision != revision) paintedCovers.invalidate();
+     cachedRevision = revision;
+     descending = true;
+     if (restoreSync) {
+-      sort = syncResume.tab == static_cast<uint8_t>(Sort::DateAdded) ? Sort::DateAdded : Sort::RecentlyRead;
++      sort = Sort::DateAdded;
+       descending = syncResume.pane != 0;
+       query = std::move(syncResume.libraryQuery);
+     }
+-    if (!restoreSync) SETTINGS.libraryPriorityReadingSelected = 1;
++    if (restoreSync) restoreShelf=false;
+     if (SETTINGS.libraryHideFinishedBooks == 2) sort = Sort::DateAdded;
+     app.on(ACTION_ROW, &LibraryActivity::onRowEvent, this);
+     app.on(ACTION_CONTROL, &LibraryActivity::onControlEvent, this);
+@@ -294,6 +300,7 @@ void LibraryActivity::onEnter() {
+ }
+ 
+ void LibraryActivity::onExit() {
++  rememberShelf(true);
+   pendingOpenRow = -1;
+   if (scan) scan->cancel.store(true, std::memory_order_relaxed);
+   saveViewProgress();
+@@ -313,7 +320,8 @@ void LibraryActivity::refreshIndexIfNeeded() {
+   changeCheckStarted = false;
+   refreshCheckFailed = false;
+   refreshSuggested = library::libraryIndexNeedsRefresh();
+-  if (priorityOnly) {
++  if (priorityOnly && (!mappedInput.hasTouchHardware() || index.isOpen() || index.open(library::libraryIndexPath()))) {
++    if (!index.isOpen() && !scan && !backgroundScanActive()) index.open(library::libraryIndexPath());
+     priorityLoaded = false;
+     applyFilter();
+     return;
+@@ -371,7 +379,7 @@ void LibraryActivity::rebuildIndex(const bool refresh, const bool keepVisible) {
+     scan->keepVisible = keepVisible;
+     scan->viewSort = sort; scan->descending = descending; scan->hideFinished = SETTINGS.libraryHideFinishedBooks;
+     // Completion filters are evaluated from the live stats during handoff.
+-    scan->prepareMembership = !priorityPicking && !priorityOnly && !scan->hideFinished;
++    scan->prepareMembership = !shelfActive && !priorityPicking && !priorityOnly && !scan->hideFinished;
+     scan->query = query; scan->order = indexOrder();
+     activeScan = scan;
+     if (xTaskCreate(&Scan::run, "LibraryScan", 12288, scan.get(), tskIDLE_PRIORITY, nullptr) == pdPASS) {
+@@ -428,6 +436,9 @@ void LibraryActivity::pollScan() {
+ void LibraryActivity::finishScan(const Scan& finished) {
+   const auto& stats = finished.stats;
+   const bool refresh = finished.refresh;
++  indexReads=stats.parsed;
++  indexReused=stats.metadataReused+stats.metadataCached;
++  if (stats.indexReplaced){shelf::catalog().ready=false;shelfPending=false;}
+   scanFailed = !finished.succeeded;
+   scanFailureText = stats.failure == library::BuildFailure::Cancelled      ? StrId::STR_LIBRARY_SCAN_CANCELLED
+                     : stats.failure == library::BuildFailure::TooManyBooks ? StrId::STR_LIBRARY_TOO_MANY_BOOKS
+@@ -461,7 +472,7 @@ void LibraryActivity::finishScan(const Scan& finished) {
+       }
+     }
+   }
+-  if (stats.indexReplaced) paintedCovers.invalidate();
++  if (stats.indexReplaced && stats.added==0 && stats.removed==0) paintedCovers.invalidate();
+   refreshSuggested = scanFailed || library::libraryIndexNeedsRefresh();
+   libraryCheckedThisBoot = !scanFailed;
+   libraryChangedThisBoot = refreshSuggested;
+@@ -477,6 +488,7 @@ void LibraryActivity::finishScan(const Scan& finished) {
+     requestUpdate();
+     return;
+   }
++  if(shelfActive&&!stats.indexReplaced&&!refreshAllStats){requestUpdate();return;}
+   warmedCoverView = 0;
+   applyFilter();
+   if ((refresh && !scanFailed && !priorityOnly) || (stats.added && sort == Sort::DateAdded && !priorityOnly) ||
+@@ -581,17 +593,20 @@ library::SortOrder LibraryActivity::indexOrder() const {
+ }
+ 
+ int LibraryActivity::rowCount() const {
++  if(shelfActive)return int(visibleRows.size());
+   if (priorityOnly) return priorityCount;
+   return sort == Sort::RecentlyRead ? static_cast<int>(recentCount) : filteredCount;
+ }
+ 
+ bool LibraryActivity::gridEnabled() const {
++  if(mappedInput.hasTouchHardware()&&!priorityPicking)return prefs.layout!=2;
+   if (priorityPicking) return false;  // A compact, searchable checklist, independent of the cover view.
+   const uint8_t view = !priorityOnly && sort == Sort::RecentlyRead ? SETTINGS.recentBooksView : SETTINGS.libraryView;
+   return view == CrossPointSettings::RECENT_BOOKS_GRID;
+ }
+ 
+ uint16_t LibraryActivity::ordinalForRow(const int row) {
++  if(shelfActive)return row>=0 && row<rowCount()?shelf::catalog().rows[visibleRows[row]].ordinal:UINT16_MAX;
+   if (priorityOnly || sort == Sort::RecentlyRead || row < 0 || row >= rowCount()) return UINT16_MAX;
+   const uint16_t sourceRow = filteredSourceRow(static_cast<uint16_t>(row));
+   return sourceRow == UINT16_MAX ? UINT16_MAX : index.ordinalForRow(filterOrder, sourceRow);
+@@ -617,6 +632,11 @@ uint16_t LibraryActivity::filteredSourceRow(const uint16_t row) const {
+ }
+ 
+ bool LibraryActivity::readBook(const int row, RecentBook& book, const bool fullPath) {
++  if(shelfActive){
++    if(row<0||row>=rowCount())return false;
++    book=shelf::catalog().rows[visibleRows[row]].book;
++    return !book.path.empty();
++  }
+   if (priorityOnly) {
+     if (row < 0 || row >= priorityCount) return false;
+     const auto& entry = priority.entries()[priorityRows[row]];
+@@ -746,6 +766,13 @@ void LibraryActivity::applyFilter() {
+   filterBits.reset();
+   filterRanks.reset();
+   filterSourceCount = 0;
++  if(mappedInput.hasTouchHardware() && !priorityPicking && !scan &&
++      (index.isOpen() || priorityOnly) && index.bookCount()<=1500) {
++    beginShelf();
++    return;
++  }
++  shelfActive=false;
++  visibleRows.clear();
+   if (priorityOnly) {
+     applyPriorityFilter();
+     return;
+@@ -931,7 +958,7 @@ void LibraryActivity::resetViewport() {
+ }
+ 
+ void LibraryActivity::restoreSyncViewport() {
+-  if (syncReturnSelection < 0) return;
++  if (syncReturnSelection < 0 || shelfPending) return;
+   const int count = rowCount();
+   // Filters resume incrementally; don't clamp a later page to a short prefix.
+   if ((scan || filterWork) && count <= syncReturnSelection - CONTROL_COUNT) return;
+@@ -991,7 +1018,7 @@ void LibraryActivity::openBook(const int row) {
+   if (!openingBookPath.empty() || activityManager.isPreparingBook()) return;
+   RecentBook book;
+   const int slot = row - paintedGridPageStart;
+-  if (gridEnabled() && slot >= 0 && slot < int(paintedBookPaths.size()) && !paintedBookPaths[slot].empty())
++  if (!shelfActive && gridEnabled() && slot >= 0 && slot < int(paintedBookPaths.size()) && !paintedBookPaths[slot].empty())
+     book.path = paintedBookPaths[slot];
+   else if (!readBook(row, book)) {
+     if (scan && scan->keepVisible && !index.isOpen()) {
+@@ -1021,6 +1048,7 @@ void LibraryActivity::openBook(const int row) {
+   coverWorker.requestStop();
+   selection = CONTROL_COUNT + row;
+   showSelection = true;
++  rememberShelf(true);
+   RECENT_BOOKS.noteLibraryOpen(book.path);
+   onSelectBook(book.path);
+   requestUpdate();
+@@ -1059,8 +1087,22 @@ void LibraryActivity::openSortPicker() {
+ }
+ 
+ void LibraryActivity::openSearch() {
+-  openDialog(
+-      makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_SEARCH), query, 48, InputType::Text),
++  auto keyboard=makeUniqueNoThrow<KeyboardEntryActivity>(renderer,mappedInput,tr(STR_SEARCH),query,48,InputType::Text);
++  if(!keyboard)return;
++  if(shelfActive&&!shelfPending)keyboard->preview=[this](const std::string& value){
++    auto needle=library::fold(value);
++    unsigned count=0;
++    std::string first;
++    for(const auto& e:shelf::catalog().rows){
++      if((!prefs.status||prefs.status==e.status)&&e.matches(prefs,needle,hiddenOnly,duplicatesOnly)&&
++          (!priorityOnly||priority.find(e.book.path)>=0)){
++        if(!count)first=e.book.title;
++        ++count;
++      }
++    }
++    return renderer.truncatedText(UI_10_FONT_ID,std::to_string(count)+"  "+first,shelfWidth-120);
++  };
++  openDialog(std::move(keyboard),
+       [this](const ActivityResult& result) {
+         const auto* text = std::get_if<KeyboardResult>(&result.data);
+         if (result.isCancelled || !text) return;
+@@ -1084,7 +1126,6 @@ void LibraryActivity::reloadReadestLog() {
+ }
+ 
+ void LibraryActivity::refreshLibrary() {
+-  paintedCovers.invalidate();
+   reloadReadestLog();
+   const bool keepVisible = uiReady && rowCount() > 0;
+   pendingOpenRow = -1;
+@@ -1113,7 +1154,7 @@ void LibraryActivity::applyPriorityFilter() {
+   for (size_t i = 0; i < entries.size(); ++i) {
+     // Older builds and remote completion can leave stale saved entries.
+     // Keep an unreadable card from causing a destructive queue rewrite.
+-    if (!Storage.exists(entries[i].path.c_str()) || BookActions::isBookCompletedForList(entries[i].path)) continue;
++    if (!Storage.exists(entries[i].path.c_str())) continue;
+     if (!needle.empty()) {
+       combined = entries[i].title;
+       combined += ' ';
+@@ -1139,6 +1180,18 @@ void LibraryActivity::onPriorityEdit(const PriorityReadingList::Result result, c
+   using Result = PriorityReadingList::Result;
+   prioritySaveFailed = result == Result::Failed;
+   priorityFull = result == Result::Full;
++  if(shelfActive && result==Result::Saved){
++    movingBook.clear();
++    filterShelf();
++    if(!path.empty())for(int i=0;i<rowCount();++i)if(shelf::catalog().rows[visibleRows[i]].book.path==path){
++      gridPageStart=i/gridPageSize()*gridPageSize();
++      topIndex=i;
++      listNav.top=i;
++      break;
++    }
++    requestUpdate();
++    return;
++  }
+   if (priorityOnly && result == Result::Saved) {
+     const int priorRow = selection - CONTROL_COUNT;
+     applyFilter();
+@@ -1285,7 +1338,8 @@ void LibraryActivity::activateControl(const int control) {
+     return;
+   }
+   if (control == 0) {
+-    if (priorityOnly) beginPriorityPick();
++    if (priorityOnly && shelfActive) switchShelf(false,0);
++    else if (priorityOnly) beginPriorityPick();
+     else refreshLibrary();
+   }
+   if (control == 1) openSearch();
+@@ -1376,7 +1430,7 @@ void LibraryActivity::latchInput() {
+   }
+   auto snap = touchSnapshotFrom(mappedInput);
+   const bool navigated = swipe != MappedInputManager::SwipeDir::None;
+-  if (!navigated && snap.touchReleased && !snap.longPress && snap.touchX >= 0) {
++  if (panel==Panel::None && !navigated && snap.touchReleased && !snap.longPress && snap.touchX >= 0) {
+     const int statusX = snap.touchX, statusY = snap.touchY;
+     const auto header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+     const int statusTop = header.y + UITheme::getTopStatusBarInset(renderer);
+@@ -1473,6 +1527,7 @@ void LibraryActivity::loop() {
+   if (!lock.ownsLock()) return;
+   inputOverflow = false;
+   if (readestRevision != readest::Journal::revision()) {
++    if(shelfActive && !scan && !shelfPending){ refreshAllStats=true;beginShelf(); }
+     reloadReadestLog();
+     requestUpdate();
+   }
+@@ -1493,8 +1548,12 @@ void LibraryActivity::loop() {
+   }
+   // Keep sampling the finger while it moves. An SD read here can miss the
+   // motion samples and leave the controller with only a tap-sized contact.
+-  if (touchTracking || activityManager.isPreparingBook()) return;
++  if (touchTracking || panel!=Panel::None || activityManager.isPreparingBook()) return;
+   pollScan();
++  if(shelfActive && !scan && !scanQueued && !backgroundScanActive()){
++    if(shelfPending) loadShelfRow();
++    else if(shelf::catalog().states!=shelf::revision())beginShelf();
++  }
+   // One metadata entry per idle input cycle; no ZIP parsing or automatic rebuild.
+   if (!scan || !scan->keepVisible || sort == Sort::RecentlyRead || index.isOpen()) advanceFilter();
+   restoreSyncViewport();
+@@ -1511,7 +1570,7 @@ void LibraryActivity::pollLibraryChanges() {
+   if (!uiReady || scan || scanQueued || backgroundScanActive() || scanCancelledThisVisit) return;
+   // The Priority list has its own paths. Only an explicit refresh should
+   // check the full catalog while this list's covers and badges are loading.
+-  if (priorityOnly) return;
++  if (shelfPending || (priorityOnly && !shelfActive && !library::libraryIndexNeedsRefresh())) return;
+   if (scanFailed) return;  // A failed SD operation requires an explicit retry.
+   if (library::libraryIndexNeedsRefresh()) {
+     changeProbe.reset();
+@@ -1556,6 +1615,7 @@ void LibraryActivity::pollLibraryChanges() {
+ void LibraryActivity::handleInput(const LibraryInputBuffer::Event& input) {
+   syncReturnSelection = -1; // A deliberate new gesture takes precedence over a delayed sync return.
+   using Type = LibraryInputBuffer::Type;
++  if (mappedInput.hasTouchHardware() && shelfInput(input))return;
+   if (input.type == Type::SwipeDown && isPullRefreshStart(input.x, input.y)) {
+     pendingInput.clear();
+     if (!queuedRefresh) refreshLibrary();
+@@ -1725,7 +1785,7 @@ void LibraryActivity::provideRow(void* user, const uint16_t row, fui::ListItem&
+   item.label = self->rowScratch.title.c_str();
+   if (!self->rowScratch.author.empty()) item.subtitle = self->rowScratch.author.c_str();
+   if (self->priorityOnly && self->prioritySort == PrioritySort::Manual) {
+-    self->priorityTitleScratch = std::to_string(row + 1);
++    self->priorityTitleScratch = std::to_string(self->priority.find(self->rowScratch.path)+1);
+     self->priorityTitleScratch += ". ";
+     self->priorityTitleScratch += self->rowScratch.title;
+     item.label = self->priorityTitleScratch.c_str();
+@@ -1872,6 +1932,8 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+   renderer.getOrientedViewableTRBL(&bounds[0], &bounds[1], &bounds[2], &bounds[3]);
+   const int16_t headerBottom =
+       static_cast<int16_t>(metrics.topPadding + TouchHeaderBackButton::height(metrics, mappedInput));
++  shelfHeader=headerBottom;
++  shelfLeft=bounds[3]; shelfWidth=renderer.getScreenWidth()-bounds[1]-bounds[3];
+   const bool touch = mappedInput.hasTouchHardware();
+   const int bottomControls = touch ? AppNavigation::Height : metrics.buttonHintsHeight;
+   screen.setContentMarginFromScreen(fui::Insets{headerBottom, static_cast<int16_t>(bounds[1]),
+@@ -1911,7 +1973,7 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+     } else if (!selectedBooks.empty()) {
+       screen.button(action, applyRect);
+     }
+-  } else if (touch) {
++  } else if (touch && !shelfActive) {
+     fui::ButtonProps action;
+     action.action = ACTION_CONTROL;
+     action.inputMask = fui::InputTouch;
+@@ -1968,7 +2030,7 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+                                : tr(STR_LIBRARY_UNSORTED),
+                   screen.theme().smallText);
+   }
+-  if (refreshSuggested && !gridEnabled() && !priorityPicking) {
++  if (!shelfActive && refreshSuggested && !gridEnabled() && !priorityPicking) {
+     fui::ButtonProps refresh;
+     refresh.action = ACTION_CONTROL;
+     refresh.value = 0;
+@@ -2037,9 +2099,11 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+     fui::progressBar(screen.frame(), track, bar);
+   }
+   if (rowCount() == 0) {
++    if(shelfPending)return;
+     if (!scan && !scanQueued && !scanFailed && !filterFailed && !filterWork) {
+       const char* message = tr(STR_LIBRARY_EMPTY);
+-      if (priorityPicking)
++      if(shelfActive&&(prefs.status||!prefs.collection.empty()||prefs.duration||hiddenOnly||duplicatesOnly))message=tr(STR_LIBRARY_NO_RESULTS);
++      else if (priorityPicking)
+         message = bookStatusFilter() ? tr(STR_LIBRARY_NO_RESULTS) : tr(STR_PRIORITY_READING_PICK_NO_STATUS);
+       else if (priorityOnly && prioritySaveFailed)
+         message = tr(STR_PRIORITY_READING_LOAD_FAILED);
+@@ -2049,7 +2113,7 @@ void LibraryActivity::buildListScreen(UiApp::ScreenType& screen) {
+         message = tr(STR_PRIORITY_READING_EMPTY);
+       else if (sort == Sort::RecentlyRead)
+         message = tr(STR_NO_RECENT_BOOKS);
+-      if (touch && priorityOnly && query.empty() && !prioritySaveFailed) {
++      if (touch && priorityOnly && query.empty() && !prioritySaveFailed && !prefs.status) {
+         const auto textArea = screen.take(fui::LayoutAnchor::Top, 42, 4).inset(statusInsets);
+         auto text = screen.theme().bodyText;
+         text.align = fui::TextAlign::Center;
+@@ -2105,12 +2169,12 @@ void LibraryActivity::buildGrid(UiApp::ScreenType& screen) {
+     gridProgressLoaded = 0;
+   }
+   const auto area = screen.body();
+-  const int rowGap = std::max<int>(4, area.width / 100);
++  const int rowGap = 2;
+   const int columns = gridColumns();
+   const int rows = gridPageSize() / columns;
+   const int rowHeight = std::max(1, (area.height - (rows - 1) * rowGap) / rows);
+   const int columnWidth = (area.width - (columns - 1) * rowGap) / columns;
+-  constexpr int inset = CoverGridLayout::CellInset;
++  constexpr int inset = 2;
+   const int width = std::max(1, columnWidth - 2 * inset);
+   const int height = std::max(1, rowHeight - 2 * inset);
+   if (gridCoverWidth != width || gridCoverHeight != height) {
+@@ -2137,8 +2201,8 @@ void LibraryActivity::buildGrid(UiApp::ScreenType& screen) {
+   coverGrid.inputMask = fui::InputTouch | fui::InputLongPress;
+   coverGrid.selectedIndex = showSelection ? selection - CONTROL_COUNT - gridPageStart : -1;
+   coverGrid.selectionIndicator = fui::CoverGridSelectionIndicator::CoverFrame;
+-  coverGrid.selectedCoverFrameGap = 6;
+-  coverGrid.selectedCoverFrameWidth = 8;
++  coverGrid.selectedCoverFrameGap = 1;
++  coverGrid.selectedCoverFrameWidth = 2;
+   coverGrid.cellStyles = screen.theme().listRow;
+   coverGrid.cellStyles.selected.background = fui::Paint::dither(fui::Color::LightGray);
+   coverGrid.cellStyles.selected.border = fui::Paint::dither(fui::Color::LightGray);
+@@ -2204,7 +2268,7 @@ bool LibraryActivity::paintGridCover(fui::DrawTarget& target, const fui::Rect re
+   if (!selectingBooks && available) {
+     // Draw after restoring cover pixels so a queue change never edits the BMP.
+     // Leave the left corner free for Readest and the bottom for progress.
+-    const bool ribbon = !priorityOnly && rect.width >= 42 && rect.height >= 52 &&
++    const bool ribbon = (prefs.badges&1) && !priorityOnly && rect.width >= 42 && rect.height >= 52 &&
+                         priority.find(rowScratch.path) >= 0;
+     if (ribbon) {
+       const int16_t x = rect.right() - 34, y = rect.y;
+@@ -2244,7 +2308,8 @@ bool LibraryActivity::paintGridCover(fui::DrawTarget& target, const fui::Rect re
+                   {static_cast<int16_t>(x + 19), static_cast<int16_t>(y + 7)}, 2, ink);
+     }
+   }
+-  if (slot < gridProgressLoaded) CoverProgressBadge::draw(target, rect, gridProgress[slot], gridTimeLeft[slot]);
++  if (shelfActive && available && !selectingBooks) drawBookBadges(target,rect,slot);
++  else if (slot < gridProgressLoaded) CoverProgressBadge::draw(target, rect, gridProgress[slot], gridTimeLeft[slot]);
+   return true;
+ }
+ 
+@@ -2289,6 +2354,7 @@ void LibraryActivity::loadGridPageCovers() {
+   if (visible == 0 || coverWorker.busy()) return;
+   // Read only the visible page's saved stats, one book per idle tick. A slow
+   // first-time cover decode or an unavailable worker must not gate the badges.
++  if(shelfActive && !shelfPending)gridProgressLoaded=visible;
+   if (gridProgressLoaded < visible) {
+     const bool available = readBook(gridPageStart + gridProgressLoaded, rowScratch);
+     const float saved = available ? RecentBookProgress::loadCachedEpubPercent(rowScratch) : -1.0f;
+@@ -2320,26 +2386,19 @@ void LibraryActivity::loadGridPageCovers() {
+     }
+   }
+   // Visible covers remain interactive; off-screen prefetch waits for membership work.
+-  if (filterWork || priorityOnly) return;
+-  // Warm two more pages from the current viewport, then let the SD card
+-  // and cover worker go idle. Moving the viewport advances the warm window.
+-  constexpr int prefetchPages = 2;
+-  const uint64_t warmKey = viewCacheKey(sort == Sort::RecentlyRead) ^ (static_cast<uint64_t>(gridCoverWidth) << 32) ^
+-                           static_cast<uint32_t>(gridCoverHeight) ^ (static_cast<uint64_t>(gridPageStart) << 48);
+-  if (warmedCoverView == warmKey) return;
+-  if (count == 0 || prefetchFinished) return;
+-  if (prefetchCoverRow < 0) {
+-    prefetchCoverRow = std::min(gridPageStart + gridPageSize(), count) % count;
+-    prefetchStopRow = (prefetchCoverRow + std::min(prefetchPages * gridPageSize(), count - visible)) % count;
+-  }
+-  if (prefetchCoverRow == prefetchStopRow) {
+-    prefetchFinished = true;
+-    if (!filterWork) warmedCoverView = warmKey;
++  if (filterWork || shelfPending) return;
++  // Alternate adjacent pages, one job at a time. Never wrap or prefetch
++  // a visible slot, and don't spin if both neighbours are already warm.
++  if(prefetchFinished || !visible)return;
++  if(prefetchCoverRow<0)prefetchCoverRow=0;
++  while(prefetchCoverRow<2*gridPageSize()){
++    const int offset=prefetchCoverRow/2;
++    const int row=gridPageStart+((prefetchCoverRow&1)?offset-gridPageSize():gridPageSize()+offset);
++    if(row<0||row>=count){++prefetchCoverRow;continue;}
++    if(loadGridCover(row)!=GridCoverWork::Retry)++prefetchCoverRow;
+     return;
+   }
+-  if (loadGridCover(prefetchCoverRow) != GridCoverWork::Retry) {
+-    prefetchCoverRow = (prefetchCoverRow + 1) % count;
+-  }
++  prefetchFinished=true;
+ }
+ 
+ LibraryActivity::GridCoverWork LibraryActivity::loadGridCover(const int row) {
+@@ -2374,6 +2433,7 @@ LibraryActivity::GridCoverWork LibraryActivity::loadGridCover(const int row) {
+ 
+ void LibraryActivity::render(RenderLock&&) {
+   if (!openingBookPath.empty() || pendingOpenRow >= 0) {
++    if(shelfActive)return;
+     // Reuse the retained cover; never wait for another cover rendering pass.
+     const int row = pendingOpenRow >= 0 ? pendingOpenRow : selection - CONTROL_COUNT;
+     const int slot = row - paintedGridPageStart;
+@@ -2428,7 +2488,10 @@ void LibraryActivity::render(RenderLock&&) {
+     snprintf(title, sizeof(title), "%s · %d", tr(STR_LIBRARY_FINISHED_BOOKS), count);
+   else
+     snprintf(title, sizeof(title), tr(STR_LIBRARY_BOOKS_PAGING), count, currentPage, totalPages);
+-  if (touch) {
++  shelfPageRows=rowsPerPage;
++  if (touch && shelfActive && !selectingBooks) {
++    drawShelf(currentPage,totalPages);
++  } else if (touch) {
+     const int width = header.width - 14 - 4 * HEADER_CONTROL_SIZE - 3 * HEADER_CONTROL_GAP -
+                       headerControlRightInset() - 8;
+     const auto visible = renderer.truncatedText(UI_12_FONT_ID, title, width, EpdFontFamily::BOLD);
+@@ -2454,7 +2517,10 @@ void LibraryActivity::render(RenderLock&&) {
+   if (priorityFull) GUI.drawPopup(renderer, tr(STR_PRIORITY_READING_FULL));
+   else if (prioritySaveFailed) GUI.drawPopup(renderer, tr(STR_PRIORITY_READING_SAVE_FAILED));
+   AppNavigation::draw(renderer, appNavigationView());
+-  renderer.displayBuffer();
++  if(panel!=Panel::None)drawPanel();
++  if(fastFrame)renderer.displayBuffer(HalDisplay::FAST_REFRESH);
++  else renderer.displayBuffer();
++  fastFrame=false;
+ }
+ 
+ void LibraryActivity::toggleSelectedBook(int row) {
+@@ -2631,11 +2697,11 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+     });
+     items.insert(position, {FileBrowserAction::ChooseCover, StrId::STR_CHOOSE_BOOK_COVER});
+   }
+-  if (priorityPosition < 0 && !BookActions::isBookCompletedForList(book.path)) {
++  if (priorityPosition < 0) {
+     items.insert(items.begin(), {FileBrowserAction::AddPriorityReading, StrId::STR_PRIORITY_READING_ADD});
+   } else if (priorityPosition >= 0) {
+     items.insert(items.begin(), {FileBrowserAction::RemovePriorityReading, StrId::STR_PRIORITY_READING_REMOVE});
+-    if (priorityOnly && prioritySort == PrioritySort::Manual && query.empty()) {
++    if (priorityOnly && (!shelfActive || !gridEnabled()) && prioritySort == PrioritySort::Manual && query.empty()) {
+       auto position = items.begin() + 1;
+       if (priorityPosition > 1)
+         position = items.insert(position, {FileBrowserAction::PriorityMoveTop, StrId::STR_WORKFLOWY_MOVE_TOP}) + 1;
+@@ -2645,6 +2711,10 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+         items.insert(position, {FileBrowserAction::PriorityMoveDown, StrId::STR_MOVE_DOWN});
+     }
+   }
++  if(shelfActive){
++    items.insert(items.begin(),{FileBrowserAction::ShelfOptions,StrId::STR_SHELF_OPTIONS});
++    items.insert(items.begin()+1,{FileBrowserAction::ShelfDetails,StrId::STR_SHELF_INFO});
++  }
+   items.push_back({FileBrowserAction::SelectMultiple, StrId::STR_LIBRARY_SELECT_MULTIPLE});
+   if (BookActions::canSendNearby(book.path))
+     items.push_back({FileBrowserAction::SendNearby, StrId::STR_SEND_NEARBY_BOOK});
+@@ -2666,6 +2736,10 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+         }
+ 
+         switch (static_cast<FileBrowserAction>(actionResult->action)) {
++          case FileBrowserAction::ShelfOptions:
++            detailBook=book;detailIndex=bookIndex;showPanel(Panel::Status);return;
++          case FileBrowserAction::ShelfDetails:
++            bookDetails(bookIndex);return;
+           case FileBrowserAction::AddPriorityReading:
+             onPriorityEdit(priority.add(book.path, book.title, book.author));
+             return;
+@@ -2802,6 +2876,7 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+             if (BookActions::toggleBookCompleted(book.path, book.title, completed)) {
+               RecentBookProgress::invalidateEpubTimeLeft(book.path);
+               priorityLoaded = false;
++              if(shelfActive){reloadAfterBookAction();return;}
+               if (!priorityOnly) loadPriority();
+               // Queue rows are independent of history ordinals. A move changes
+               // the thumbnail identity too, so never repaint the old path.
+@@ -2878,6 +2953,9 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+               BookActions::drawToast(renderer, tr(STR_SAVE_PROGRESS_FAILED));
+               return;
+             }
++            auto saved=shelf::read(book.path);
++            saved.seen=0; saved.manual=shelf::All; saved.opened=false;
++            shelf::write(book.path,saved);
+             RECENT_BOOKS.removeByPath(book.path);
+             if (APP_STATE.openEpubPath == book.path) {
+               APP_STATE.openEpubPath.clear();
+@@ -2907,3 +2985,5 @@ void LibraryActivity::showBookActionMenu(const size_t bookIndex, const bool igno
+         }
+       });
+ }
++
++#include "ShelfControls.inc"
+diff --git a/src/activities/library/LibraryActivity.h b/src/activities/library/LibraryActivity.h
+index 0cf2c5aa09afca7040280385b8ec56d032f2c717..07f48cef05185272861a9daf6f4e64d09e705be1 100644
+--- a/src/activities/library/LibraryActivity.h
++++ b/src/activities/library/LibraryActivity.h
+@@ -13,6 +13,7 @@
+ #include <string>
+ 
+ #include "LibraryCoverWorker.h"
++#include "ShelfCatalog.h"
+ #include "LibraryInputBuffer.h"
+ #include "PriorityReadingList.h"
+ #include "RecentBooksStore.h"
+@@ -27,7 +28,7 @@ class LibraryActivity final : public Activity {
+   LibraryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput);
+   void onEnter() override;
+   void onExit() override;
+-  void onBeforeSleep() override { coverWorker.stop(); }
++  void onBeforeSleep() override { rememberShelf(true); coverWorker.stop(); }
+   static bool backgroundScanActive();
+   static void cancelBackgroundScan();
+   static void stopBackgroundScan();
+@@ -42,7 +43,7 @@ class LibraryActivity final : public Activity {
+   void loop() override;
+   void render(RenderLock&&) override;
+   AppNavigation::View appNavigationView() const override { return AppNavigation::View::Library; }
+-  bool blocksGlobalInput() const override { return actionPopup.isActive(); }
++  bool blocksGlobalInput() const override { return actionPopup.isActive() || panel!=Panel::None; }
+ 
+ #ifdef SIMULATOR
+   bool simulatorPriorityOnly() const { return priorityOnly; }
+@@ -91,6 +92,38 @@ class LibraryActivity final : public Activity {
+ #endif
+ 
+  private:
++  shelf::Options prefs;
++  bool shelfActive=false, hiddenOnly=false, duplicatesOnly=false, fastFrame=false, restoreShelf=false;
++  bool shelfPending=false, shelfModified=false, refreshAllStats=false;
++  uint32_t indexReads=0, indexReused=0;
++  int shelfPageRows=9, shelfHeader=0, shelfLeft=0, shelfWidth=0;
++  std::vector<uint16_t> visibleRows;
++  std::array<unsigned,4> counts{};
++  std::string movingBook, detailText, panelTitle;
++  RecentBook detailBook;
++  int detailIndex=-1;
++  enum class Panel { None, Sort, Tools, Badges, Status, Collections, Assign, Info, Diagnostics, Time, Layout };
++  Panel panel=Panel::None;
++  int panelPage=0;
++  std::vector<std::string> choices;
++  void beginShelf();
++  void loadShelfRow();
++  void updateShelfRow(shelf::Entry& entry);
++  void filterShelf(bool restore=false);
++  void rememberShelf(bool persist=false);
++  void switchShelf(bool priority,uint8_t status);
++  void showPanel(Panel kind);
++  void choosePanel(int choice);
++  void drawPanel();
++  void drawBookBadges(freeink::ui::DrawTarget& target,freeink::ui::Rect rect,int slot);
++  void drawShelf(int current,int pages);
++  void jumpPage();
++  bool shelfInput(const LibraryInputBuffer::Event& input);
++  void bookDetails(int row);
++  void openClips(int row);
++  void editMembership(const std::string& group);
++  int gridColumns() const { return prefs.layout==1?2:3; }
++  int gridPageSize() const { return 3*gridColumns(); }
+   enum class Sort : uint8_t { DateAdded, Title, AuthorLast, AuthorFirst, RecentlyRead, Series, Genre };
+   // Touch header controls precede the book rows; button-only navigation visits books directly.
+   static constexpr int CONTROL_COUNT = 4;
+diff --git a/src/activities/library/ShelfCatalog.h b/src/activities/library/ShelfCatalog.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9317674c23738a3e0b32b35b9ede609592096b37
+--- /dev/null
++++ b/src/activities/library/ShelfCatalog.h
+@@ -0,0 +1,71 @@
++#pragma once
++#include "ShelfState.h"
++#include "RecentBooksStore.h"
++#include <LibraryIndexFile.h>
++#include <LibraryText.h>
++#include <map>
++#include <set>
++#include <numeric>
++
++namespace shelf {
++// The order arrays contain source row IDs, never mutable positions on screen.
++struct Entry {
++  RecentBook book;
++  std::string series, titleKey, authorKey, search;
++  std::vector<std::string> groups;
++  uint64_t key=0;
++  uint32_t size=0, modified=0, left=0, completed=0, openedRank=UINT32_MAX;
++  uint16_t ordinal=UINT16_MAX, arrival=0, clips=0;
++  uint8_t status=Unread, progress=0;
++  bool opened=false,hidden=false,duplicate=false,valid=false;
++  bool matches(const Options& opt,const std::string& needle,bool showHidden,bool duplicates) const {
++    return valid && hidden==showHidden && (!duplicates||duplicate) &&
++      matchesTime(opt.duration,left) &&
++      (opt.collection.empty() || std::find(groups.begin(),groups.end(),opt.collection)!=groups.end()) &&
++      (needle.empty() || library::matchesQuery(search,needle));
++  }
++};
++struct Catalog {
++  std::vector<Entry> rows,previous;
++  std::array<std::vector<uint16_t>,7> orders;
++  std::map<uint64_t,uint16_t> lookup;
++  std::map<uint64_t,uint32_t> opened;
++  std::set<std::string> groups;
++  uint32_t paths=UINT32_MAX,states=0;
++  uint16_t cursor=0;
++  bool ready=false;
++  uint32_t hits=0, misses=0;
++  void prepare(){
++    groups.clear();
++    std::map<std::pair<std::string,std::string>,uint16_t> names;
++    for(auto& row:rows)row.duplicate=false;
++    for(uint16_t i=0;i<rows.size();++i){
++      auto& row=rows[i];
++      if(!row.valid)continue;
++      groups.insert(row.groups.begin(),row.groups.end());
++      if(row.titleKey.empty())continue;
++      auto result=names.emplace(std::make_pair(row.titleKey,row.authorKey),i);
++      if(!result.second)row.duplicate=rows[result.first->second].duplicate=true;
++    }
++    for(unsigned method=0;method<orders.size();++method){
++      auto& ids=orders[method];
++      ids.resize(rows.size());
++      std::iota(ids.begin(),ids.end(),uint16_t(0));
++      if(method==Manual)continue;
++      std::sort(ids.begin(),ids.end(),[&](uint16_t i,uint16_t j){
++        auto& a=rows[i];auto& b=rows[j];
++        switch(method){
++          case Arrival: if(a.arrival!=b.arrival)return a.arrival>b.arrival;break;
++          case LastOpen: if(a.openedRank!=b.openedRank)return a.openedRank<b.openedRank;break;
++          case Title: if(a.titleKey!=b.titleKey)return a.titleKey<b.titleKey;break;
++          case Author: if(a.authorKey!=b.authorKey)return a.authorKey<b.authorKey;break;
++          case Progress: if(a.progress!=b.progress)return a.progress>b.progress;break;
++          case Completion: if(a.completed!=b.completed)return a.completed>b.completed;break;
++        }
++        return i<j;
++      });
++    }
++  }
++};
++inline Catalog& catalog(){static Catalog instance;return instance;}
++}
+diff --git a/src/activities/library/ShelfControls.inc b/src/activities/library/ShelfControls.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c26f86b4a92f30cff096791ab50d22772fd43c4f
+--- /dev/null
++++ b/src/activities/library/ShelfControls.inc
+@@ -0,0 +1,515 @@
++// Included by LibraryActivity.cpp. All changes to the in-memory snapshot
++// happen under the same render lock as input, after visible interactions.
++void LibraryActivity::updateShelfRow(shelf::Entry& e) {
++  const auto& path=e.book.path;
++  auto state=shelf::read(path);
++  unsigned rank=0;
++  for(const auto& recent:RECENT_BOOKS.getBooks()){
++    if(path==recent.path){e.openedRank=rank;break;}
++    ++rank;
++  }
++  const bool done=BookActions::isBookCompletedForList(path);
++  e.status=state.status(done);
++  e.completed=done?state.completedAt:0;
++  e.groups=std::move(state.groups);
++  e.hidden=state.hidden;
++  e.clips=ClippingStore::shelfCount(path);
++  e.progress=done?100:std::clamp(int(RecentBookProgress::loadCachedEpubPercent(e.book)+0.5f),0,100);
++  e.left=done?0:RecentBookProgress::loadCachedEpubTimeLeft(e.book);
++  e.opened=done||state.opened||e.progress||e.clips||e.openedRank!=UINT32_MAX;
++}
++
++void LibraryActivity::beginShelf(){
++  loadPriority();
++  shelfActive=true;
++  auto& c=shelf::catalog();
++  const auto revision=library::libraryPathRevision();
++  const auto states=shelf::revision();
++  if(c.ready && c.paths==revision && c.rows.size()==index.bookCount() && !refreshAllStats){
++    if(c.states!=states){
++      for(auto& row:c.rows){
++        if(!row.valid)continue;
++        if(!shelf::changedSince(c.states,row.key))continue;
++        updateShelfRow(row);
++      }
++      unsigned recentRank=0;
++      for(const auto& recent:RECENT_BOOKS.getBooks()){
++        for(auto& row:c.rows)if(row.book.path==recent.path){row.openedRank=recentRank;break;}
++        ++recentRank;
++      }
++      c.states=states;
++      c.prepare();
++    }
++    c.hits+=c.rows.size();
++    shelfPending=false;
++    filterShelf(restoreShelf);
++    restoreShelf=false;
++    return;
++  }
++  if(!index.isOpen()){shelfActive=false;applyPriorityFilter();return;}
++  if(!shelfPending || c.paths!=revision || c.rows.size()!=index.bookCount()){
++    c.previous=std::move(c.rows);
++    c.lookup.clear();
++    for(uint16_t i=0;i<c.previous.size();++i)
++      if(c.previous[i].valid)c.lookup[c.previous[i].key]=i;
++    c.rows.clear();c.rows.resize(index.bookCount());
++    c.cursor=0;c.ready=false;c.paths=revision;
++    refreshAllStats|=c.states!=states;
++    c.states=states;
++    c.opened.clear();
++    library::OpenedBooks history;
++    if(history.open()){
++      std::string path;
++      for(uint32_t i=0;i<std::min<uint32_t>(history.count(),2048);i++)
++        if(history.read(i,path))c.opened.emplace(library::clixPathHash(path.data(),path.size()),i);
++      history.close();
++    }
++    visibleRows.clear();
++    counts.fill(0);
++    shelfPending=true;
++    paintedGridPageStart=-1;
++  }
++}
++
++void LibraryActivity::loadShelfRow(){
++  auto& c=shelf::catalog();
++  if(!index.isOpen())return;
++  if(c.cursor<c.rows.size()){
++    const uint16_t i=c.cursor++;
++    auto& e=c.rows[i];
++    library::ClixRecord r{};
++    if(!index.readRecord(i,r)||!index.readPath(r,e.book.path)){
++      filterFailed=true;
++      return;
++    }
++    if(!FsHelpers::hasEpubExtension(e.book.path))return;
++    e.key=library::clixPathHash(e.book.path.data(),e.book.path.size());
++    const auto old=c.lookup.find(e.key);
++    const bool reuse=old!=c.lookup.end() && c.previous[old->second].book.path==e.book.path &&
++      c.previous[old->second].size==r.fileSize && c.previous[old->second].modified==r.modificationTime;
++    if(reuse){
++      e=std::move(c.previous[old->second]);++c.hits;
++    }else{
++      ++c.misses;
++      if(!index.readDisplayText(r,e.book.title,e.book.author)){filterFailed=true;return;}
++      index.readSeries(r,e.series);
++      e.titleKey=library::fold(e.book.title);
++      e.authorKey=library::fold(e.book.author);
++      e.search=e.titleKey+" "+e.authorKey+" "+library::fold(e.series);
++    }
++    e.valid=true;e.ordinal=i;e.arrival=r.firstSeen;e.size=r.fileSize;e.modified=r.modificationTime;
++    auto opened=c.opened.find(e.key);
++    e.openedRank=opened==c.opened.end()?UINT32_MAX:opened->second;
++    if(!reuse||refreshAllStats)updateShelfRow(e);
++    if(c.cursor<c.rows.size()){
++      if(c.cursor==12 && prefs.status==0 && !priorityOnly && !prefs.view().top){
++        c.prepare();shelfPending=false;filterShelf();shelfPending=true;
++      }
++      return;
++    }
++  }
++  c.previous.clear();c.previous.shrink_to_fit();c.lookup.clear();c.opened.clear();
++  c.prepare();
++  c.ready=!filterFailed;
++  shelfPending=false;refreshAllStats=false;
++  filterShelf(restoreShelf);
++  restoreShelf=false;
++  requestUpdate();
++}
++
++void LibraryActivity::filterShelf(bool restore){
++  if(shelfPending)return;
++  auto& c=shelf::catalog();
++  auto& view=prefs.view();
++  visibleRows.clear();counts.fill(0);
++  const auto needle=library::fold(query);
++  for(auto id:c.orders[view.sort]){
++    auto& e=c.rows[id];
++    if(!e.matches(prefs,needle,hiddenOnly,duplicatesOnly))continue;
++    if(priorityOnly&&priority.find(e.book.path)<0)continue;
++    ++counts[0];++counts[e.status];
++    if(!prefs.status||prefs.status==e.status)visibleRows.push_back(id);
++  }
++  if(priorityOnly&&view.sort==shelf::Manual)
++    std::sort(visibleRows.begin(),visibleRows.end(),[&](uint16_t a,uint16_t b){
++      return priority.find(c.rows[a].book.path)<priority.find(c.rows[b].book.path);
++    });
++  if(view.reverse)std::reverse(visibleRows.begin(),visibleRows.end());
++  const int at=std::clamp(restore?int(view.top):(gridEnabled()?gridPageStart:topIndex),0,std::max(0,rowCount()-1));
++  gridPageStart=at/gridPageSize()*gridPageSize();
++  topIndex=listNav.top=at;
++  listNav.selected=at;selection=CONTROL_COUNT+at;
++  listNav.followOnBuild=false;
++  if(restore&&syncReturnSelection<0){syncReturnSelection=selection;syncReturnTop=at;}
++  paintedGridPageStart=loadedGridPageStart=nextGridCoverRow=prefetchCoverRow=-1;
++  prefetchFinished=false;gridProgressLoaded=0;
++  failedCoverSlots=0;
++  requestUpdate();
++}
++
++void LibraryActivity::rememberShelf(bool persist){
++  if(!shelfActive)return;
++  if(!shelfPending&&query.empty()&&!hiddenOnly&&!duplicatesOnly){
++    auto& top=prefs.view().top;
++    const int at=gridEnabled()?gridPageStart:topIndex;
++    if(top!=at){top=at;shelfModified=true;}
++  }
++  if(persist&&shelfModified&&shelf::save(prefs))shelfModified=false;
++}
++
++void LibraryActivity::switchShelf(bool queue,uint8_t status){
++  rememberShelf();
++  prefs.priority=priorityOnly=queue;
++  prefs.status=status;
++  movingBook.clear();shelfModified=true;
++  if(!index.isOpen()&&!scan){refreshIndexIfNeeded();return;}
++  filterShelf(true);
++}
++static constexpr uint32_t shelfIcons[][24]={
++  {0x0,0x1800,0x1800,0x3c00,0x3c00,0x7e00,0x6600,0xe700,0x3fc3fc,0x7f81fe,0x78001e,0x3c003c,0x1e0078,0xf00f0,0x700e0,0x300c0,0x300c0,0x718e0,0x63c60,0x6ff60,0x7e7e0,0x781e0,0x60060,0x0,},
++  {0x0,0x1800,0x7e00,0x1e780,0xf83e0,0x3e00f8,0x78001e,0x78001e,0x3e00f8,0xf83e0,0x1e780,0x607e06,0x78181e,0x3e00f8,0xf83e0,0x1e780,0x607e06,0x78181e,0x3e00f8,0xf83e0,0x1e780,0x7e00,0x1800,0x0,},
++  {0x0,0x0,0x1ffff0,0x1ffff8,0x180318,0x180318,0x180318,0x180318,0x180318,0x180318,0x180318,0x180318,0x180318,0x180318,0x180318,0x180318,0x1ffff8,0x1ffff8,0x180018,0x180018,0x1ffff8,0x1ffff0,0x0,0x0,},
++  {0x0,0x0,0x0,0x0,0x7fc3fe,0x7ffffe,0x607e06,0x601806,0x601806,0x601806,0x601806,0x601806,0x601806,0x601806,0x601806,0x601806,0x601806,0x601806,0x7f99fe,0x7ffffe,0xff00,0x1800,0x0,0x0,},
++  {0x0,0xff00,0x3ffc0,0x7c3e0,0xe0070,0x1c0038,0x38001c,0x30000c,0x73000e,0x73800e,0x61c006,0x60e0c6,0x6061c6,0x607386,0x703f0e,0x301e0e,0x300c0c,0x38001c,0x1c0038,0xe0070,0x7c3e0,0x3ffc0,0xff00,0x0,},
++  {0x0,0x0,0x1f80,0x7fe0,0xf0f0,0x1c038,0x18018,0x3801c,0x3000c,0x3000c,0x3000c,0x3000c,0x3801c,0x18018,0x1c038,0x1f0f0,0x3ffe0,0x71f80,0xe0000,0x1c0000,0x380000,0x700000,0x600000,0x0,},
++  {0x0,0x0,0x60060,0x600f0,0x601f8,0x603fc,0x6076e,0x60666,0x60060,0x60060,0x60060,0x60060,0x60060,0x60060,0x60060,0x60060,0x666060,0x76e060,0x3fc060,0x1f8060,0xf0060,0x60060,0x0,0x0,},
++  {0x0,0x0,0x0,0x0,0x3fff3c,0x3fff3c,0x0,0x0,0x0,0x0,0x0,0x3fff3c,0x3fff3c,0x0,0x0,0x0,0x0,0x0,0x3fff3c,0x3fff3c,0x0,0x0,0x0,0x0,},
++  {0x0,0x0,0x307e00,0x33ff80,0x37c3c0,0x3e00e0,0x3c0070,0x380038,0x380018,0x3fe01c,0x3fe01c,0xc,0xc,0x1c,0x1c,0x18,0x38,0xc0070,0xe00f0,0x783e0,0x3ff80,0xfe00,0x0,0x0,},
++  {0x0,0x0,0x3fe7fc,0x3fe7fc,0x30660c,0x30660c,0x30660c,0x30660c,0x30660c,0x3fe7fc,0x3fe7fc,0x0,0x0,0x3fe7fc,0x3fe7fc,0x30660c,0x30660c,0x30660c,0x30660c,0x30660c,0x3fe7fc,0x3fe7fc,0x0,0x0,},
++};
++void LibraryActivity::drawShelf(int current,int pages){
++  const int y=shelfHeader-52;
++  auto center=[&](int mid,int top,std::string label,bool ink){
++    renderer.drawText(UI_10_FONT_ID,mid-renderer.getTextWidth(UI_10_FONT_ID,label.c_str())/2,top,label.c_str(),ink);
++  };
++  std::string label=std::to_string(current)+" / "+std::to_string(pages);
++  if(!movingBook.empty()) label=tr(STR_SHELF_MOVE);
++  else if(shelfPending)label="...";
++  else if(hiddenOnly||duplicatesOnly||!prefs.collection.empty()||prefs.duration||!query.empty()){
++    const std::string scope=hiddenOnly?tr(STR_SHELF_HIDDEN):duplicatesOnly?tr(STR_SHELF_COPIES):
++      !query.empty()?query:!prefs.collection.empty()?prefs.collection:tr(STR_SHELF_TIME);
++    label=renderer.truncatedText(UI_10_FONT_ID,scope,shelfWidth/4)+"  "+label;
++  }
++  center(shelfLeft+shelfWidth/2,std::max(0,(y-19)/2),label,true);
++  for(int i=0;i<9;i++){
++    const int left=shelfLeft+i*shelfWidth/9,w=(i+1)*shelfWidth/9-i*shelfWidth/9;
++    const bool count=i>=1&&i<=4;
++    const bool active=i==0?priorityOnly:count?prefs.status==i-1:i==5?!query.empty():i==8&&refreshSuggested;
++    renderer.fillRect(left+2,y,w-4,49,active);
++    const auto& icon=shelfIcons[i==7&&!gridEnabled()?9:i];
++    for(int a=0;a<24;a++)for(int b=0;b<24;b++)
++      if((icon[a]&(1u<<b))&&(!count||counts[i-1]||active||((a+b)&1)))
++        renderer.drawPixel(left+w/2-12+b,y+(count?2:12)+a,!active);
++    if(count)center(left+w/2,y+25,std::to_string(counts[i-1]),!active);
++  }
++  renderer.fillRect(shelfLeft,shelfHeader-2,shelfWidth,1,true);
++}
++
++void LibraryActivity::drawBookBadges(fui::DrawTarget& target,fui::Rect rect,int slot){
++  const auto& row=shelf::catalog().rows[visibleRows[gridPageStart+slot]];
++  const int rank=priority.find(row.book.path);
++  auto tag=[&](int x,int y,int w,std::string text,bool inverse){
++    renderer.fillRect(x,y,w,26,!inverse);
++    renderer.fillRect(x+1,y+1,w-2,24,inverse);
++    renderer.drawText(UI_10_FONT_ID,x+(w-renderer.getTextWidth(UI_10_FONT_ID,text.c_str()))/2,y+2,text.c_str(),!inverse);
++  };
++  if(priorityOnly&&rank>=0){
++    tag(rect.right()-46,rect.y+1,40,std::to_string(rank+1),true);
++    for(int i=0;i<8;i++){
++      renderer.fillRect(rect.right()-46,rect.y+26+i,20-2*i,1,true);
++      renderer.fillRect(rect.right()-26+2*i,rect.y+26+i,20-2*i,1,true);
++    }
++    if(movingBook==row.book.path){
++      target.stroke(rect,fui::Paint::solid(fui::Color::White),8,0);
++      target.stroke(rect,fui::Paint::solid(fui::Color::Black),4,0);
++    }
++  }
++  int top=rect.y+(*readestLog.badge(row.book.path,true)?32:3);
++  if((prefs.badges&4)&&!row.opened)tag(rect.x+3,top,52,tr(STR_SHELF_NEW),false);
++  if((prefs.badges&8)&&row.clips)tag(rect.x+3,top,54,"#"+std::to_string(row.clips),true);
++  if(prefs.badges&2)CoverProgressBadge::draw(target,rect,row.progress,row.left);
++}
++
++void LibraryActivity::showPanel(Panel kind){
++  panel=kind;panelPage=0;choices.clear();
++  auto toggle=[](bool on,const std::string& value){return (on?"[x]  ":"[ ]  ")+value;};
++  panelTitle=tr(STR_SHELF_TOOLS);
++  switch(kind){
++    case Panel::Sort:{
++      panelTitle=tr(STR_SORT);
++      choices={tr(STR_SHELF_MANUAL),tr(STR_SHELF_ADDED),tr(STR_SHELF_OPEN),tr(STR_SHELF_TITLE),
++        tr(STR_SHELF_AUTHOR),tr(STR_SHELF_PROGRESS),tr(STR_SHELF_DONE)};
++      choices[prefs.view().sort]="*  "+choices[prefs.view().sort];
++      if(!priorityOnly)choices.erase(choices.begin());
++      choices.push_back(tr(STR_SHELF_REVERSE));
++      break;
++    }
++    case Panel::Tools:
++      choices={tr(STR_SHELF_GROUPS),tr(STR_SHELF_TIME),tr(STR_SHELF_BADGES),tr(STR_SHELF_LAYOUT),
++        toggle(hiddenOnly,tr(STR_SHELF_HIDDEN)),toggle(duplicatesOnly,tr(STR_SHELF_COPIES)),
++        tr(STR_SHELF_CLEAR),tr(STR_SHELF_LAST),tr(STR_SHELF_DIAG)};
++      break;
++    case Panel::Layout:
++      choices={"3 x 3","2 x 3",tr(STR_SHELF_LIST)};break;
++    case Panel::Badges:
++      panelTitle=tr(STR_SHELF_BADGES);
++      choices={tr(STR_PRIORITY_READING),tr(STR_SHELF_PROGRESS),tr(STR_SHELF_NEW),tr(STR_SHELF_COUNT)};
++      for(unsigned i=0;i<choices.size();++i)choices[i]=toggle(prefs.badges&(1<<i),choices[i]);
++      break;
++    case Panel::Status:
++      panelTitle=detailBook.title;
++      choices={tr(STR_SHELF_AUTO),tr(STR_SHELF_UNREAD),tr(STR_SHELF_READING),
++        tr(STR_SHELF_GROUPS),tr(STR_SHELF_HIDE),tr(STR_SHELF_INFO),tr(STR_SHELF_CLIPS)};
++      break;
++    case Panel::Collections:
++    case Panel::Assign:{
++      panelTitle=tr(STR_SHELF_GROUPS);
++      const bool assign=kind==Panel::Assign;
++      auto b=assign?shelf::read(detailBook.path):shelf::Book{};
++      choices.push_back(assign?tr(STR_SHELF_CREATE):tr(STR_SHELF_ALL));
++      for(auto& g:shelf::catalog().groups)choices.push_back(toggle(assign?b.member(g):prefs.collection==g,g));
++      break;
++    }
++    case Panel::Time:
++      panelTitle=tr(STR_SHELF_TIME);
++      choices={tr(STR_SHELF_ALL),"< 1 h","1 - 3 h","3 - 6 h","6 h +"};
++      choices[prefs.duration]="*  "+choices[prefs.duration];
++      break;
++    case Panel::Diagnostics:{
++      panelTitle=tr(STR_SHELF_DIAG);
++      auto& c=shelf::catalog();
++      choices={std::string(tr(STR_SHELF_TOTAL))+"  "+std::to_string(c.rows.size()),
++        std::string(tr(STR_SHELF_HITS))+"  "+std::to_string(c.hits)+" / "+std::to_string(c.misses),
++        std::string(tr(STR_SHELF_INDEX))+"  "+std::to_string(indexReads)+" / "+std::to_string(indexReused),
++        std::string(tr(STR_SHELF_MISSING))+"  "+std::to_string(__builtin_popcount(failedCoverSlots))};
++      break;
++    }
++    case Panel::Info:{
++      panelTitle=detailBook.title;
++      std::string rest=detailBook.author+"  "+detailText;
++      while(!rest.empty()&&choices.size()<80){
++        auto line=renderer.truncatedText(UI_10_FONT_ID,rest,shelfWidth-48);
++        size_t used=0;
++        while(used<line.size()&&used<rest.size()&&line[used]==rest[used])++used;
++        if(!used)break;
++        if(used<rest.size()){
++          while(used&&(rest[used]&0xc0)==0x80)--used;
++          const auto split=rest.rfind(' ',used);
++          if(split!=std::string::npos&&split>used/2)used=split+1;
++        }
++        if(!used)break;
++        choices.push_back(rest.substr(0,used));rest.erase(0,used);
++      }
++      break;
++    }
++    default:break;
++  }
++  requestUpdate();
++}
++
++void LibraryActivity::drawPanel(){
++  const int height=renderer.getScreenHeight(),step=(height-128)/9;
++  renderer.fillRect(shelfLeft,0,shelfWidth,height,false);
++  auto line=[&](int y,const std::string& value){
++    auto text=renderer.truncatedText(UI_10_FONT_ID,value,shelfWidth-48);
++    renderer.drawText(UI_10_FONT_ID,shelfLeft+24,y,text.c_str(),true);
++  };
++  line(20,panelTitle);
++  renderer.fillRect(shelfLeft,60,shelfWidth,2,true);
++  for(int n=0;n<9;++n){
++    const int i=panelPage*9+n;
++    if(i>=int(choices.size()))break;
++    line(64+n*step+(step-20)/2,choices[i]);
++    if(panel!=Panel::Info)renderer.fillRect(shelfLeft+18,63+(n+1)*step,shelfWidth-36,1,true);
++  }
++  if(panelPage)line(height-42,"<");
++  if((panelPage+1)*9<int(choices.size()))renderer.drawText(UI_12_FONT_ID,shelfLeft+shelfWidth-48,height-46,">",true);
++  auto back=tr(STR_BACK);
++  renderer.drawText(UI_10_FONT_ID,shelfLeft+(shelfWidth-renderer.getTextWidth(UI_10_FONT_ID,back))/2,height-42,back,true);
++}
++
++void LibraryActivity::editMembership(const std::string& group){
++  auto b=shelf::read(detailBook.path);
++  auto it=std::find(b.groups.begin(),b.groups.end(),group);
++  if(it!=b.groups.end())b.groups.erase(it);
++  else if(!group.empty()&&group.size()<=96&&b.groups.size()<32)b.groups.push_back(group);
++  else{priorityFull=true;requestUpdate();return;}
++  prioritySaveFailed=!shelf::write(detailBook.path,b);
++  beginShelf();
++  showPanel(Panel::Assign);
++}
++
++void LibraryActivity::bookDetails(int row){
++  if(!readBook(row,detailBook))return;
++  detailText=detailBook.path;
++  if(FsHelpers::hasEpubExtension(detailBook.path)){
++    auto epub=makeUniqueNoThrow<Epub>(detailBook.path,"/.crosspoint");
++    Epub::SyncMetadata meta;
++    if(epub&&epub->loadSyncMetadata(meta)&&!meta.description.empty())detailText=meta.description;
++  }
++  showPanel(Panel::Info);
++}
++
++void LibraryActivity::openClips(int row){
++  RecentBook book;
++  if(readBook(row,book)){
++    shelf::showClips=book.path;
++    openBook(row);
++    if(openingBookPath.empty())shelf::showClips.clear();
++  }
++}
++
++void LibraryActivity::choosePanel(int i){
++  const auto kind=panel;
++  panel=Panel::None;
++  requestUpdate();
++  switch(kind){
++    case Panel::Sort:
++      if(i+1==int(choices.size()))prefs.view().reverse=!prefs.view().reverse;
++      else{prefs.view().sort=i+(priorityOnly?0:1);prefs.view().reverse=false;}
++      break;
++    case Panel::Tools:
++      switch(i){
++        case 0:showPanel(Panel::Collections);return;
++        case 1:showPanel(Panel::Time);return;
++        case 2:showPanel(Panel::Badges);return;
++        case 3:showPanel(Panel::Layout);return;
++        case 4:hiddenOnly=!hiddenOnly;duplicatesOnly=false;break;
++        case 5:duplicatesOnly=!duplicatesOnly;hiddenOnly=false;break;
++        case 6:query.clear();prefs.duration=0;prefs.collection.clear();duplicatesOnly=hiddenOnly=false;
++          switchShelf(false,0);return;
++        case 7:
++          if(RECENT_BOOKS.getCount()){
++            const auto path=RECENT_BOOKS.getBooks()[0].path;
++            if(Storage.exists(path.c_str())){rememberShelf(true);coverWorker.requestStop();onSelectBook(path);}
++          }
++          return;
++        case 8:showPanel(Panel::Diagnostics);return;
++      }
++      break;
++    case Panel::Layout:prefs.layout=i;break;
++    case Panel::Time:prefs.duration=i;break;
++    case Panel::Badges:prefs.badges^=1<<i;shelfModified=true;showPanel(kind);return;
++    case Panel::Status:{
++      if(i==3){showPanel(Panel::Assign);return;}
++      if(i==5){bookDetails(detailIndex);return;}
++      if(i==6){openClips(detailIndex);return;}
++      auto& path=detailBook.path;
++      if(i==1||i==2){
++        if(BookActions::isBookCompletedForList(path)&&!BookActions::setBookCompleted(path,detailBook.title,false)){
++          prioritySaveFailed=true;return;
++        }
++      }
++      auto b=shelf::read(path);
++      if(i==4)b.hidden=!b.hidden;
++      else b.manual=i;
++      prioritySaveFailed=!shelf::write(path,b);
++      beginShelf();
++      return;
++    }
++    case Panel::Collections:
++    case Panel::Assign:{
++      if(!i&&kind==Panel::Assign){
++        openDialog(makeUniqueNoThrow<KeyboardEntryActivity>(renderer,mappedInput,tr(STR_SHELF_CREATE),"",32,InputType::Text),
++          [this](const ActivityResult& result){
++            const auto* t=std::get_if<KeyboardResult>(&result.data);
++            if(result.isCancelled||!t||t->text.empty())return;
++            if(shelf::read(detailBook.path).member(t->text))showPanel(Panel::Assign);
++            else editMembership(t->text);
++          });
++        return;
++      }
++      auto group=i?choices[i].substr(5):std::string{};
++      if(kind==Panel::Assign){editMembership(group);return;}
++      prefs.collection=group;
++      break;
++    }
++    default:return;
++  }
++  movingBook.clear();shelfModified=true;
++  resetViewport();filterShelf();
++}
++
++void LibraryActivity::jumpPage(){
++  openDialog(makeUniqueNoThrow<KeyboardEntryActivity>(renderer,mappedInput,tr(STR_SHELF_JUMP),"",5,InputType::Text),
++    [this](const ActivityResult& r){
++      const auto* t=std::get_if<KeyboardResult>(&r.data);
++      if(!t||r.isCancelled||t->text.empty()||t->text.find_first_not_of("0123456789")!=std::string::npos)return;
++      const int page=std::clamp(atoi(t->text.c_str()),1,std::max(1,(rowCount()+shelfPageRows-1)/shelfPageRows));
++      gridPageStart=topIndex=(page-1)*shelfPageRows;
++      filterShelf();
++    });
++}
++
++bool LibraryActivity::shelfInput(const LibraryInputBuffer::Event& input){
++  using T=LibraryInputBuffer::Type;
++  const bool held=input.type==T::TouchLongPress;
++  const bool tap=held||input.type==T::TouchRelease;
++  const int x=input.x,y=input.y,h=renderer.getScreenHeight();
++  if(panel!=Panel::None){
++    if(input.type==T::BackRelease){panel=Panel::None;requestUpdate();}
++    if(!tap||x<0||y<0)return true;
++    if(y>=h-64){
++      if(x<shelfLeft+shelfWidth/3&&panelPage)panelPage--;
++      else if(x>shelfLeft+2*shelfWidth/3&&(panelPage+1)*9<int(choices.size()))panelPage++;
++      else panel=Panel::None;
++      requestUpdate();
++    }else if(y>=64){
++      const int slot=(y-64)/((h-128)/9);
++      const int choice=panelPage*9+slot;
++      if(slot<9&&choice<int(choices.size()))choosePanel(choice);
++    }
++    return true;
++  }
++  if(!shelfActive||selectingBooks||!shelfWidth)return false;
++  if(input.type==T::BackRelease&&!movingBook.empty()){movingBook.clear();requestUpdate();return true;}
++  if(!tap&&input.type!=T::TouchPress)return false;
++  if(x<0||y<0)return false;
++  if(y<shelfHeader){
++    if(!tap||scan||scanQueued)return true;
++    if(y<shelfHeader-52){
++      if(std::abs(x-shelfLeft-shelfWidth/2)<shelfWidth/4){
++        if(held)showPanel(Panel::Tools);else jumpPage();
++      }
++      return true;
++    }
++    const int button=std::clamp((x-shelfLeft)*9/shelfWidth,0,8);
++    if(held&&button==8)showPanel(Panel::Diagnostics);
++    else if(held&&button==7)showPanel(Panel::Layout);
++    else if(held&&button==5){query.clear();resetViewport();filterShelf();}
++    else if(held)showPanel(Panel::Tools);
++    else if(!button)switchShelf(!priorityOnly,prefs.status);
++    else if(button<=4){if(counts[button-1]||button==1)switchShelf(priorityOnly,button-1);}
++    else if(button==5)openSearch();
++    else if(button==6)showPanel(Panel::Sort);
++    else if(button==7){prefs.layout=(prefs.layout+1)%3;shelfModified=true;resetViewport();filterShelf();}
++    else refreshLibrary();
++    return true;
++  }
++  if(!gridEnabled()||!rowCount()||y>=h-AppNavigation::Height)return false;
++  if(!tap||paintedGridPageStart!=gridPageStart)return true;
++  for(int slot=0;slot<gridPageSize()&&gridPageStart+slot<rowCount();slot++){
++    const auto& r=paintedBookRects[slot];
++    if(x<r.x-4||x>=r.right()+4||y<r.y-4||y>=r.bottom()+4)continue;
++    const int row=gridPageStart+slot;
++    const auto& e=shelf::catalog().rows[visibleRows[row]];
++    if(e.book.path!=paintedBookPaths[slot])return true;
++    selection=CONTROL_COUNT+row;
++    if(!movingBook.empty()){
++      auto from=std::exchange(movingBook,std::string{});
++      const int pos=priority.find(e.book.path);
++      if(from!=e.book.path&&pos>=0)onPriorityEdit(priority.move(from,pos),from);
++      requestUpdate();
++    }else if(held)showBookActionMenu(row);
++    else if(priorityOnly&&x>=r.right()-56&&y<r.y+50){
++      movingBook=e.book.path;
++      if(prefs.view().sort!=shelf::Manual||prefs.view().reverse){
++        prefs.view().sort=shelf::Manual;prefs.view().reverse=false;shelfModified=true;filterShelf();
++      }
++      fastFrame=true;requestUpdate();
++    }else if((prefs.badges&8)&&e.clips&&x<r.x+62&&y<r.y+(*readestLog.badge(e.book.path,true)?66:39))openClips(row);
++    else openBook(row);
++    return true;
++  }
++  return true;
++}
+diff --git a/src/activities/util/KeyboardEntryActivity.cpp b/src/activities/util/KeyboardEntryActivity.cpp
+index 4c7fce39f30a6758c1f99009086294c9c40a568b..e757498218769daf0525455d560eab6f0d7a286c 100644
+--- a/src/activities/util/KeyboardEntryActivity.cpp
++++ b/src/activities/util/KeyboardEntryActivity.cpp
+@@ -1175,9 +1175,9 @@ void KeyboardEntryActivity::render(RenderLock&&) {
+ 
+   const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+   if (mappedInput.hasTouchHardware()) {
+-    TouchHeaderBackButton::draw(renderer, header, title.c_str(), false);
++    TouchHeaderBackButton::draw(renderer, header, (preview?preview(text):title).c_str(), false);
+   } else {
+-    GUI.drawHeader(renderer, header, title.c_str());
++    GUI.drawHeader(renderer, header, (preview?preview(text):title).c_str());
+   }
+ 
+   const int lineHeight = inputLineHeight;
+@@ -1195,9 +1195,9 @@ void KeyboardEntryActivity::render(RenderLock&&) {
+     renderer.clearScreen();
+     const Rect header{0, metrics.topPadding, pageWidth, TouchHeaderBackButton::height(metrics, mappedInput)};
+     if (mappedInput.hasTouchHardware()) {
+-      TouchHeaderBackButton::draw(renderer, header, title.c_str(), false);
++      TouchHeaderBackButton::draw(renderer, header, (preview?preview(text):title).c_str(), false);
+     } else {
+-      GUI.drawHeader(renderer, header, title.c_str());
++      GUI.drawHeader(renderer, header, (preview?preview(text):title).c_str());
+     }
+   }
+ 
+diff --git a/src/activities/util/KeyboardEntryActivity.h b/src/activities/util/KeyboardEntryActivity.h
+index 7a86af8e2ea81cfd1daa8c32fea73f3993bf74dd..4d8c719f11d655896e930487132780adc19b25f1 100644
+--- a/src/activities/util/KeyboardEntryActivity.h
++++ b/src/activities/util/KeyboardEntryActivity.h
+@@ -21,6 +21,7 @@ enum class InputType { Text, Password, Url };
+ // editing, and the URL snippet layouts.
+ class KeyboardEntryActivity : public Activity {
+  public:
++  std::function<std::string(const std::string&)> preview;
+   bool usesMenuButtonOrientation() const override { return false; }
+   explicit KeyboardEntryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                                  std::string title = "Enter Text", std::string initialText = "",

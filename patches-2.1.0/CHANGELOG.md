@@ -5,11 +5,14 @@
 ### Fixed
 
 - Reuse the Library check and visible cover pixels across visits. Opening an indexed book for the first time no longer requests a catalog rebuild.
-- Keep highlight controls in place while saving, changing color and enabling Undo.
+- Keep highlight controls in place while saving, changing color and resizing. Remove the highlight toolbar Undo button.
 
 ### Changed
 
-- Open Library on Priority and mark queued books with a star ribbon on other Library grids.
+- Start on Priority the first time, then restore the last view, status, page and sort. Finished books can stay in Priority.
+- Use one toolbar above larger covers and the existing bottom navigation. Tap a numbered ribbon, then a destination. Hold the star for collections, time filters, duplicates, hidden books, badges and diagnostics.
+- Reuse catalog rows and sort indexes across visits. Read changed metadata on refresh and prefetch covers on adjacent pages during idle time.
+- Track ten distinct EPUB pages for Reading, with manual status overrides and a local recovery copy. Tap a highlight count for clippings or hold a cover for actions and details.
 
 ## 2026-12-25
 
