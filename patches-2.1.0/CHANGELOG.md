@@ -2,6 +2,12 @@
 
 ## 2026-12-26
 
+### Changed
+
+- Hide Plugins from Home and skip its tile during navigation when plugins are disabled.
+- Double-tap the same Library book within 450 ms to open it. Swipes cancel taps. Long presses and action icons keep their shortcuts.
+- Show approximate remaining time (~) even at 0%. Background indexing caches EPUB reference pages or estimates pages from chapter text. Saved reader estimates take precedence.
+
 ### Fixed
 
 - Reuse the reader render lock when tapping a footnote or chapter link so the popup or destination can appear.

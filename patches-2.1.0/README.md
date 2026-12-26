@@ -40,3 +40,5 @@ Check that both firmware and SDK patches reapply to their pinned upstreams.
 For a consolidation-only change, compare the complete before and after Git
 source trees. Update the checksums, then test on the X4 Pro simulator before
 building and signing the device firmware.
+
+The disposable shelf-v2 snapshot adds a 32-bit page count and a one-byte estimate flag after each remaining time. It replaces the v1 projection on first use without changing reading progress. Missing counts are indexed on the cover worker, visible books first. When the EPUB has no reference pagination, 250 body words count as one estimated page. Pace uses recent reading samples, then lifetime seconds per page, then 200 words per minute until history exists.
