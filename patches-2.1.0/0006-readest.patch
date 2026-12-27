@@ -3536,10 +3536,10 @@ index 0000000000000000000000000000000000000000..ed288e8f564cf1d946813504d84b12a7
 +}  // namespace ReadestLinks
 diff --git a/src/readest/ReadestClient.cpp b/src/readest/ReadestClient.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..f813f19db22eff5426e977e9f3f7d8128084176d
+index 0000000000000000000000000000000000000000..2a0273e41c9c09f1e84a3103303c8ef509bb4970
 --- /dev/null
 +++ b/src/readest/ReadestClient.cpp
-@@ -0,0 +1,726 @@
+@@ -0,0 +1,728 @@
 +#include "ReadestClient.h"
 +#ifdef SIMULATOR
 +#include "simulator/ReadestSyncReviewSmokeTest.h"
@@ -3952,6 +3952,8 @@ index 0000000000000000000000000000000000000000..f813f19db22eff5426e977e9f3f7d812
 +      book.format = row["format"] | "";
 +      book.score = score;
 +      offerCandidate(out, std::move(book));
++      // An exact file wins unconditionally. Later pages can only cost time or fail.
++      if (score == SCORE_SAME_FILE) return OK;
 +    }
 +
 +    if (rows.size() < static_cast<size_t>(BOOKS_PAGE_SIZE)) break;
@@ -5805,10 +5807,10 @@ index 0000000000000000000000000000000000000000..0eb0eca0a323fec800eae0a7c92cf9cf
 +Path(sys.argv[2]).write_text(s[a:b]+'\n')
 diff --git a/test/readest_http/ReadestHttpTest.cpp b/test/readest_http/ReadestHttpTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..28e5d76fa64319561fe6050eafe17030711075a7
+index 0000000000000000000000000000000000000000..d9c5e615ccccca772d0bbc33b4c3e404c704835c
 --- /dev/null
 +++ b/test/readest_http/ReadestHttpTest.cpp
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,253 @@
 +#include "ReadestHighlightColor.h"
 +#include <SecureHttpClient.h>
 +
@@ -6019,10 +6021,13 @@ index 0000000000000000000000000000000000000000..28e5d76fa64319561fe6050eafe17030
 +  }
 +  {
 +    reset();
-+    replies = {
-+        {200, token},
-+        {200,
-+         R"({"books":[{"book_hash":"book","title":"Title","author":"Author","format":"EPUB","deleted_at":null}]})"}};
++    // A full page would normally require another request. Only an exact
++    // file match can finish discovery without checking later candidates.
++    std::string page = R"({"books":[{"book_hash":"book","title":"Title","author":"Author","format":"EPUB"})";
++    for (int i = 1; i < BOOKS_PAGE_SIZE; ++i)
++      page += R"(,{"book_hash":"other","title":"Other","synced_at":"2026-01-01T00:00:00.000Z"})";
++    page += "]}";
++    replies = {{200, token}, {200, page}};
 +    ReadestClient c;
 +    std::vector<ReadestBook> books;
 +    assert(c.findCandidates("Title", "Author", "book", books) == ReadestClient::OK);
@@ -6832,10 +6837,10 @@ index 0000000000000000000000000000000000000000..17d006d615e289051afe0311bd35ee1f
 +inline HalClock halClock;
 diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..1e09bb04fd2da9ed8b9ec3b0f4cb7f3ee7c0dcca
+index 0000000000000000000000000000000000000000..0fd0ccdcef12f1d79156024f9082f4870a645d30
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.cpp
-@@ -0,0 +1,2077 @@
+@@ -0,0 +1,2087 @@
 +#include "ReadestSyncActivity.h"
 +
 +#include <ArduinoJson.h>
@@ -8375,7 +8380,8 @@ index 0000000000000000000000000000000000000000..1e09bb04fd2da9ed8b9ec3b0f4cb7f3e
 +  // immediately before applying it if highlight processing takes a while.
 +  const bool selectedPosition = isPosition(review.at(0).kind) && review.at(0).checked;
 +  const std::string expectedPosition = reviewPosition.witness;
-+  if (selectedPosition) {
++  const bool selectedHighlights = review.selected() > (selectedPosition ? 1U : 0U);
++  if (selectedPosition && selectedHighlights) {
 +    PositionPlan current;
 +    syncPosition(reviewBook, &current);
 +    if (current.witness != expectedPosition || current.kind != reviewPosition.kind) {
@@ -8387,7 +8393,7 @@ index 0000000000000000000000000000000000000000..1e09bb04fd2da9ed8b9ec3b0f4cb7f3e
 +  HighlightCounts counts;
 +  if (sleepMode && !readest::remainingMs()) { state = FAILED; return; }
 +  const bool hadPositionFailure = positionSyncFailed;
-+  if (review.selected() > (selectedPosition ? 1U : 0U) && !applyHighlights(reviewBook, counts)) return;
++  if (selectedHighlights && !applyHighlights(reviewBook, counts)) return;
 +  if (!applyingAutomatically) pendingCount = review.size() - review.selected() + review.deferred() + unfittedChanges;
 +  syncSummary = formatCounts(tr(STR_READEST_SYNC_COUNTS_FORMAT), counts.pulled, counts.pushed);
 +  const int removed = counts.removedHere + counts.removedThere;
@@ -8452,12 +8458,17 @@ index 0000000000000000000000000000000000000000..1e09bb04fd2da9ed8b9ec3b0f4cb7f3e
 +  }
 +  if (WIFI_STORE.getCredentialCount() == 0) return false;
 +
-+  // The usual network is not in reach: try the other saved networks that are.
++  // Prefer other saved networks, then retry a visible last network once.
 +  if (millis() - joinStart >= 16000UL) return false;
++  bool lastVisible = false;
 +  const int found = WiFi.scanNetworks();
 +  for (int i = 0; i < found; ++i) {
 +    const std::string ssid = WiFi.SSID(i).c_str();
-+    if (ssid.empty() || ssid == lastSsid) continue;
++    if (ssid.empty()) continue;
++    if (ssid == lastSsid) {
++      lastVisible = true;
++      continue;
++    }
 +    const auto credential = WIFI_STORE.findCredential(ssid);
 +    if (credential && tryNetwork(*credential)) {
 +      WiFi.scanDelete();
@@ -8465,6 +8476,10 @@ index 0000000000000000000000000000000000000000..1e09bb04fd2da9ed8b9ec3b0f4cb7f3e
 +    }
 +  }
 +  WiFi.scanDelete();
++  if (lastVisible && millis() - joinStart < 16000UL) {
++    const auto credential = WIFI_STORE.findCredential(lastSsid);
++    if (credential && tryNetwork(*credential)) return true;
++  }
 +  return false;
 +}
 +
