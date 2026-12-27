@@ -1,5 +1,11 @@
 # crASHink 2.1.0
 
+## 2026-12-27
+
+### Fixed
+
+- At 0%, show the estimated full reading time from page count and average pace. Mark estimates with `*` in grid and list views. Prioritize visible books and update remaining-time sorting as counts and pace change.
+
 ## 2026-12-26
 
 ### Maintenance
@@ -10,7 +16,7 @@
 
 - Hide Plugins from Home and skip its tile during navigation when plugins are disabled.
 - Double-tap the same Library book within 450 ms to open it. Swipes cancel taps. Long presses and action icons keep their shortcuts.
-- Show approximate remaining time (~) even at 0%. Background indexing caches EPUB reference pages or estimates pages from chapter text. Saved reader estimates take precedence.
+- Show approximate remaining time (previously ~) even at 0%. Background indexing caches EPUB reference pages or estimates pages from chapter text. Saved reader estimates take precedence.
 
 ### Fixed
 
