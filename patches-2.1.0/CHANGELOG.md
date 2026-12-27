@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Record the open EPUB before sleep teardown. On X4 Pro, sync after saving the page and send eligible reading progress before loading highlights. Readest History shows the percentage confirmed by the server even when notes fail.
+
 - Check Readest sleep sync after saving the current EPUB. Stop searching on an exact file match, retry a visible saved Wi-Fi network once within the existing time limit, and avoid a redundant position request when only progress changes.
 
 - At 0%, show the estimated full reading time from page count and average pace. Mark estimates with `*` in grid and list views. Prioritize visible books and update remaining-time sorting as counts and pace change.

@@ -1015,12 +1015,14 @@ index 0000000000000000000000000000000000000000..100fa6f09432b435c0349bae57f2afda
 +output.write_text(inline + providers + text[start:end] + text[entry:text.index('\nvoid setupDisplayAndFonts(', entry)])
 diff --git a/test/sleep_wake_policy/SleepEntryTest.cpp b/test/sleep_wake_policy/SleepEntryTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..f5579bbba42a4cdedb3b54bf0e1a8d5df22dee59
+index 0000000000000000000000000000000000000000..fdf8bcd0833d7abe9c90a491b91c0d4d3e732981
 --- /dev/null
 +++ b/test/sleep_wake_policy/SleepEntryTest.cpp
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,327 @@
 +#include <gtest/gtest.h>
 +#include <algorithm>
++#include <utility>
++#define FREEINK_DEVICE_X4PRO 1
 +#include <optional>
 +#include <memory>
 +#include <ctime>
@@ -1050,6 +1052,7 @@ index 0000000000000000000000000000000000000000..f5579bbba42a4cdedb3b54bf0e1a8d5d
 +  void saveToFile() { events.push_back("save"); }
 +} APP_STATE;
 +struct Settings {
++  bool readestAutoSync = true;
 +  int autoBackupStats = 0;
 +  bool usesQuickResumeSleep(bool) { return quick; }
 +  bool shouldTrackReadingStats() { return false; }
@@ -1063,6 +1066,11 @@ index 0000000000000000000000000000000000000000..f5579bbba42a4cdedb3b54bf0e1a8d5d
 +struct SleepSyncBook { std::string path; bool progressSafe = true, pluginJoinAttempted = false; };
 +bool requestedWake = false, autoSync = false;
 +std::optional<bool> sleepAfterHighlightWrite;
++struct {
++  struct { bool sleep = false; } options;
++  void ensureLoaded() { options.sleep = autoSync; }
++} READEST_STORE;
++namespace PowerHistory { enum Event { Preparing, KOReader, Readest, Sleep }; void sample(Event, int, bool) {} }
 +namespace highlightWrite { bool writing = false; bool busy() { return writing; } }
 +namespace readest {
 +enum class Status { Cancelled, NotSaved, Running, NoWifi };
@@ -1119,7 +1127,7 @@ index 0000000000000000000000000000000000000000..f5579bbba42a4cdedb3b54bf0e1a8d5d
 +struct ReadestSyncActivity {
 +  struct SleepSyncTag {};
 +  ReadestSyncActivity(GfxRenderer&, MappedInputManager&, SleepSyncTag, unsigned) {}
-+  bool borrowedNetwork = false, wifiActivated = false;
++  bool downloadSession = false, borrowedNetwork = false, wifiActivated = false;
 +  std::string epubPath;
 +  enum { WORKING } state;
 +  static bool runConnected(GfxRenderer&, MappedInputManager&, const std::string&, bool);
@@ -1136,17 +1144,25 @@ index 0000000000000000000000000000000000000000..f5579bbba42a4cdedb3b54bf0e1a8d5d
 +  void publishStatus() { events.push_back("result"); }
 +};
 +struct ActivityManager {
-+  bool isReaderActivity() { return true; }
-+  std::string getCurrentBookPath() { return "/book.epub"; }
++  bool safe = true, reader = true, foreground = true;
++  bool isReaderActivity() { return reader; }
++  const ActivityManager* inputActivity() { return this; }
++  bool isEpubReaderActivity() const { return foreground; }
++  std::string getCurrentBookPath() const { return "/book.epub"; }
 +  bool requestUpdateAndWait() { return true; }
 +  bool goToSleep(SleepRequest, ChargingBookPreparation* preparation, SleepSyncBook* book,
 +                 void (*before)(const SleepSyncBook&)) {
 +    events.push_back("sleep screen");
-+    if (book) book->path = "/book.epub";
-+    if (preparation && !requestedWake) {
-+      if (before && book) { before(*book); book->path.clear(); }
-+      events.push_back("prepare");
++    if (book) {
++      events.push_back("save page");
++      book->path = "/book.epub";
++      book->progressSafe = safe;
++      if (before && (preparation ? !requestedWake : SETTINGS.readestAutoSync)) {
++        before(*book);
++        book->path.clear();
++      }
 +    }
++    if (preparation && !requestedWake) events.push_back("prepare");
 +    return false;
 +  }
 +  void goHome() { events.push_back("home"); }
@@ -1223,7 +1239,7 @@ index 0000000000000000000000000000000000000000..f5579bbba42a4cdedb3b54bf0e1a8d5d
 +  enterDeepSleep(false);
 +  EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 1);
 +  EXPECT_LT(std::find(events.begin(), events.end(), "sync"), std::find(events.begin(), events.end(), "prepare"));
-+  EXPECT_EQ(std::count(events.begin(), events.end(), "readest"), 1);
++  EXPECT_EQ(std::count(events.begin(), events.end(), "send"), 1);
 +  events.clear();
 +  requestedWake = true;
 +  enterDeepSleep(false);
@@ -1299,6 +1315,36 @@ index 0000000000000000000000000000000000000000..f5579bbba42a4cdedb3b54bf0e1a8d5d
 +  }
 +  online = false;
 +  KOREADER_STORE.enabled = true;
++}
++
++TEST(SleepEntry, TimeoutUsesTheOpenEpubEvenWithoutResumeHint) {
++  storageOk = true;
++  KOREADER_STORE.enabled = false;
++  activityManager.reader = false;
++  autoSync = true;
++  for (bool resume : {true, false}) {
++    quick = resume;
++    events.clear();
++    enterDeepSleep(true);
++    auto at = [](const char* item) { return std::find(events.begin(), events.end(), item); };
++    EXPECT_LT(at("starting"), at("save page"));
++    EXPECT_LT(at("save page"), at("send"));
++    EXPECT_EQ(std::count(events.begin(), events.end(), "send"), 1);
++    EXPECT_LT(at("result"), at("storage shutdown"));
++    EXPECT_EQ(events.back(), "hardware sleep");
++  }
++  activityManager.safe = false;
++  events.clear();
++  enterDeepSleep(true);
++  EXPECT_EQ(std::count(events.begin(), events.end(), "unsaved"), 1);
++  EXPECT_EQ(std::count(events.begin(), events.end(), "send"), 0);
++  activityManager.safe = true;
++  activityManager.foreground = false;
++  events.clear();
++  enterDeepSleep(true);
++  EXPECT_EQ(std::count(events.begin(), events.end(), "send"), 0);
++  activityManager.foreground = activityManager.reader = KOREADER_STORE.enabled = true;
++  autoSync = false;
 +}
 diff --git a/test/sleep_wake_policy/SleepWakePolicyTest.cpp b/test/sleep_wake_policy/SleepWakePolicyTest.cpp
 index 027d0179a3b9880b500f5506c0522f81c5c04abd..2390b5e1f5abfc8276f666d1339ab86452b63c53 100644

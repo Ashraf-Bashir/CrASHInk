@@ -2318,10 +2318,10 @@ index 0000000000000000000000000000000000000000..1b2492aaf6d559808edf788f60f7e6d2
 +};
 diff --git a/src/activities/reader/ReadestSyncActivity.h b/src/activities/reader/ReadestSyncActivity.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..1e633d94f89d3b3810280eee1f534e59e02fb723
+index 0000000000000000000000000000000000000000..9d96e82c9d4006a70b1176f6a659bc57823a5ff4
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.h
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,194 @@
 +#pragma once
 +#include <Epub.h>
 +
@@ -2414,6 +2414,8 @@ index 0000000000000000000000000000000000000000..1e633d94f89d3b3810280eee1f534e59
 +  uint32_t autoSyncWhen = 0;  // ReadestAutoSync: what happens after the silent sync
 +  bool sleepStarted = false;
 +  bool borrowedNetwork = false;
++  bool downloadSession = false;
++  int sentPercent = -1;
 +  bool needsBookChoice = false;
 +  bool conflictingColors = false;
 +  uint32_t pendingCount = 0;
@@ -2694,10 +2696,10 @@ index 0000000000000000000000000000000000000000..44b8c0c72511a2b24824c2705532acc5
 +};
 diff --git a/src/activities/settings/ReadestSettingsActivity.cpp b/src/activities/settings/ReadestSettingsActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..76867500c81d68eb577132e77087ccc2e1b0fc61
+index 0000000000000000000000000000000000000000..cfe86f9ba0e69a839eb807f1f95d171ba6aa25de
 --- /dev/null
 +++ b/src/activities/settings/ReadestSettingsActivity.cpp
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,456 @@
 +#include "ReadestSettingsActivity.h"
 +
 +#include <GfxRenderer.h>
@@ -2982,7 +2984,9 @@ index 0000000000000000000000000000000000000000..76867500c81d68eb577132e77087ccc2
 +      if (page == Page::Pending && journal.pendingEntry(row.path) != &row) continue;
 +      auto detail = dateLabel(row.timestamp) + "  ";
 +      if (row.sleep) detail += std::string(tr(STR_SLEEP)) + "  ";
-+      detail += statusLabel(row.status);
++      if (row.sentPercent >= 0 && row.sentPercent <= 100)
++        detail += std::string(tr(STR_RDS_DONE)) + " " + std::to_string(row.sentPercent) + "%  ";
++      if (row.sentPercent < 0 || row.status != readest::Status::Synced) detail += statusLabel(row.status);
 +      if (row.pending) detail += " (" + std::to_string(row.pending) + ")";
 +      add(row.path, detail);
 +    }
@@ -6837,10 +6841,10 @@ index 0000000000000000000000000000000000000000..17d006d615e289051afe0311bd35ee1f
 +inline HalClock halClock;
 diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0fd0ccdcef12f1d79156024f9082f4870a645d30
+index 0000000000000000000000000000000000000000..4591b4564f198bb693055c2cef7727c49e7fa78b
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.cpp
-@@ -0,0 +1,2087 @@
+@@ -0,0 +1,2111 @@
 +#include "ReadestSyncActivity.h"
 +
 +#include <ArduinoJson.h>
@@ -7169,7 +7173,7 @@ index 0000000000000000000000000000000000000000..0fd0ccdcef12f1d79156024f9082f487
 +  epub = std::make_shared<Epub>(epubPath, "/.crosspoint");
 +  epub->setupCacheDir();
 +  // Metadata only: spine/TOC lookups and chapter streaming need no CSS or layout.
-+  if (!epub->load(false, true, Epub::XLocationLoadMode::Immediate, true)) {
++  if (!epub->load(sleepMode, true, Epub::XLocationLoadMode::Immediate, true)) {
 +    LOG_ERR("RDS", "Failed to load epub %s", epubPath.c_str());
 +    epub.reset();
 +    fail(tr(STR_READEST_OPEN_BOOK_FAILED));
@@ -7307,19 +7311,35 @@ index 0000000000000000000000000000000000000000..0fd0ccdcef12f1d79156024f9082f487
 +  conflictingColors = false;
 +  unfittedChanges = 0;
 +  const auto& options = READEST_STORE.options;
-+  if (options.hasAnnotations() && !CLIPPINGS.loadForBook(epubPath, epub->getTitle(), epub->getAuthor(), "epub",
-+                                                         ClippingStore::LoadMode::Review)) {
-+    fail(tr(STR_READEST_READ_CLIPPINGS_FAILED));
-+    return false;
-+  }
 +  if (options.position != readest::Mode::Off) {
 +    setStatus(tr(STR_READEST_SYNCING_POSITION));
 +    syncPosition(book, &reviewPosition);
++    // Position is independent of the notes snapshot. On sleep, send a safe
++    // newer page immediately after reading the authoritative remote position.
++    // pushProgress checks the server response with a second GET. Do not retry
++    // a write with an unknown outcome in the same session.
++    const bool sleeping = sleepMode && !downloadSession &&
++        (autoSyncWhen & 0xFF) == static_cast<uint32_t>(ReadestAutoSync::Sleep);
++    if (sleeping && reviewPosition.kind == PositionPlan::Kind::Upload &&
++        options.mayApply(readest::Change::PositionToReadest, readestCopyMissing || reviewPosition.estimatedDestination) &&
++        readest::remainingMs()) {
++      applyPosition(book, reviewPosition);
++      if (!positionSyncFailed) {
++        LOG_INF("RDS", "Sleep position confirmed by Readest");
++        sentPercent = percentOf(reviewPosition.percent);
++      }
++      reviewPosition = {};
++    }
 +    if (reviewPosition.kind != PositionPlan::Kind::None) {
 +      review.add(reviewPosition.kind == PositionPlan::Kind::Download ? readest::Change::PositionToDevice
 +                                                                    : readest::Change::PositionToReadest,
 +                 readest::SyncReview::Missing, readest::SyncReview::Missing, 0, {});
 +    }
++  }
++  if (options.hasAnnotations() && !CLIPPINGS.loadForBook(epubPath, epub->getTitle(), epub->getAuthor(), "epub",
++                                                         ClippingStore::LoadMode::Review)) {
++    fail(tr(STR_READEST_READ_CLIPPINGS_FAILED));
++    return false;
 +  }
 +  if (options.hasAnnotations() && !planHighlights(book)) return false;
 +  return true;
@@ -7338,17 +7358,24 @@ index 0000000000000000000000000000000000000000..0fd0ccdcef12f1d79156024f9082f487
 +
 +void ReadestSyncActivity::publishStatus() {
 +  using readest::Status;
++  const bool sleeping = sleepMode && !downloadSession &&
++      (autoSyncWhen & 0xFF) == static_cast<uint32_t>(ReadestAutoSync::Sleep);
++  const auto publish = [&](Status status) {
++    readest::record(epubPath, status, pendingCount, sleeping, false, sentPercent);
++  };
 +  if (state != DONE) {
-+    readest::record(epubPath, needsBookChoice ? Status::Choose : !readest::remainingMs() ? Status::TimedOut : Status::Retry, pendingCount);
++    if (sentPercent >= 0 && reviewBook.score == ReadestClient::SCORE_SAME_FILE)
++      ReadestBookMap::remember(localHash, reviewBook);
++    publish(needsBookChoice ? Status::Choose : !readest::remainingMs() ? Status::TimedOut : Status::Retry);
 +    return;
 +  }
 +  if ((sleepMode && readestCopyMissing) || !ReadestBookMap::remember(localHash, reviewBook) ||
 +      !readest::markInitialized(localHash)) {
 +    state = FAILED;
-+    readest::record(epubPath, Status::Retry, pendingCount);
++    publish(Status::Retry);
 +    return;
 +  }
-+  readest::record(epubPath, pendingCount ? Status::Review : Status::Synced, pendingCount);
++  publish(pendingCount ? Status::Review : Status::Synced);
 +}
 +
 +void ReadestSyncActivity::applyAutomatic() {
@@ -8495,9 +8522,10 @@ index 0000000000000000000000000000000000000000..0fd0ccdcef12f1d79156024f9082f487
 +  if (!sync) return false;
 +  // This inline activity never owns the power button or the reboot path.
 +  sync->borrowedNetwork = true;
++  sync->downloadSession = downloading;
 +  sync->epubPath = path;
 +  sync->state = WORKING;
-+  readest::record(path, readest::Status::Running, 0, !downloading);
++  if (downloading) readest::record(path, readest::Status::Running);
 +  if (!connected && !sync->connectQuietly()) {
 +    readest::record(path, readest::Status::NoWifi);
 +    if (sync->wifiActivated) wifiOff();
@@ -8524,7 +8552,7 @@ index 0000000000000000000000000000000000000000..0fd0ccdcef12f1d79156024f9082f487
 +void ReadestSyncActivity::runSleepSync() {
 +  epubPath = APP_STATE.openEpubPath;
 +  const bool sleeping = (autoSyncWhen & 0xFF) == static_cast<uint32_t>(ReadestAutoSync::Sleep);
-+  readest::record(epubPath, readest::Status::Running, 0, sleeping);
++  if (!sleeping) readest::record(epubPath, readest::Status::Running);
 +  // The power press that started a sleep may still be down: only a press after a release cancels.
 +  gpio.update();
 +  delay(10);
@@ -8930,10 +8958,10 @@ index 0000000000000000000000000000000000000000..0fd0ccdcef12f1d79156024f9082f487
 +}
 diff --git a/src/readest/ReadestAutomation.cpp b/src/readest/ReadestAutomation.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..9c8e25da368f748d081d9cbe632b0c011e65ba25
+index 0000000000000000000000000000000000000000..bb4988e7759943082f1b88574ee0b6a0423c69bc
 --- /dev/null
 +++ b/src/readest/ReadestAutomation.cpp
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,162 @@
 +#include "ReadestAutomation.h"
 +#include <Arduino.h>
 +#include <Logging.h>
@@ -9045,7 +9073,7 @@ index 0000000000000000000000000000000000000000..9c8e25da368f748d081d9cbe632b0c01
 +    if (result.history.size() == 32) break;
 +    const auto status = row["s"] | 0U;
 +    if (status > static_cast<unsigned>(Status::NoContent)) continue;
-+    result.history.push_back({row["p"] | "", static_cast<Status>(status), row["t"] | 0U, row["n"] | 0U, row["sleep"] | false, row["approval"] | false});
++    result.history.push_back({row["p"] | "", static_cast<Status>(status), row["t"] | 0U, row["n"] | 0U, row["sleep"] | false, row["approval"] | false, row["sent"] | -1});
 +  }
 +  return result;
 +}
@@ -9056,7 +9084,7 @@ index 0000000000000000000000000000000000000000..9c8e25da368f748d081d9cbe632b0c01
 +  return nullptr;
 +}
 +uint32_t Journal::revision() { return journalRevision.load(); }
-+void record(const std::string& path, Status status, uint32_t pending, bool sleep, bool approval) {
++void record(const std::string& path, Status status, uint32_t pending, bool sleep, bool approval, int sentPercent) {
 +  if (path.empty()) return;
 +  auto log = Journal::load();
 +  const auto now = std::time(nullptr);
@@ -9066,7 +9094,7 @@ index 0000000000000000000000000000000000000000..9c8e25da368f748d081d9cbe632b0c01
 +    if (status != Status::Running) sleep |= log.history.front().sleep;
 +    log.history.erase(log.history.begin());
 +  }
-+  log.history.insert(log.history.begin(), {path, status, stamp, pending, sleep, approval});
++  log.history.insert(log.history.begin(), {path, status, stamp, pending, sleep, approval, sentPercent});
 +  JsonDocument doc;
 +  doc["generation"] = READEST_STORE.generation;
 +  doc["last"] = status == Status::Synced && stamp ? stamp : log.lastSuccess;
@@ -9080,6 +9108,7 @@ index 0000000000000000000000000000000000000000..9c8e25da368f748d081d9cbe632b0c01
 +    row["n"] = event.pending;
 +    if (event.approval) row["approval"] = true;
 +    if (event.sleep) row["sleep"] = true;
++    if (event.sentPercent >= 0) row["sent"] = event.sentPercent;
 +  }
 +  if (!PersistableStoreBase::writeDocToFile(journalPath, doc)) {
 +    LOG_ERR("RDS", "Failed to write Readest history");
@@ -9097,10 +9126,10 @@ index 0000000000000000000000000000000000000000..9c8e25da368f748d081d9cbe632b0c01
 +}  // namespace readest
 diff --git a/src/readest/ReadestAutomation.h b/src/readest/ReadestAutomation.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..643369375ff37339de7b998d7d0cdfa882d7ccf8
+index 0000000000000000000000000000000000000000..b634ae9ff557252e48117d5b6e87dcb927277e32
 --- /dev/null
 +++ b/src/readest/ReadestAutomation.h
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,106 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -9162,6 +9191,7 @@ index 0000000000000000000000000000000000000000..643369375ff37339de7b998d7d0cdfa8
 +  uint32_t timestamp = 0, pending = 0;
 +  bool sleep = false;
 +  bool approval = false;
++  int sentPercent = -1;  // Only for server-confirmed sleep uploads.
 +};
 +struct Journal {
 +  std::vector<LogEntry> history;
@@ -9195,7 +9225,8 @@ index 0000000000000000000000000000000000000000..643369375ff37339de7b998d7d0cdfa8
 +    return "";
 +  }
 +};
-+void record(const std::string& path, Status status, uint32_t pending = 0, bool sleep = false, bool approval = false);
++void record(const std::string& path, Status status, uint32_t pending = 0, bool sleep = false, bool approval = false,
++            int sentPercent = -1);
 +bool initialized(const std::string& path);
 +bool markInitialized(const std::string& hash);
 +void resetMatches();
@@ -9207,7 +9238,7 @@ index 0000000000000000000000000000000000000000..643369375ff37339de7b998d7d0cdfa8
 +}  // namespace readest
 diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d3471ad77187c6d9dd11f917b51e1177df1b4571
+index 0000000000000000000000000000000000000000..39641465519e4567ffe8501c12fcd4085221f0cd
 --- /dev/null
 +++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 @@ -0,0 +1,519 @@
@@ -9228,7 +9259,7 @@ index 0000000000000000000000000000000000000000..d3471ad77187c6d9dd11f917b51e1177
 +namespace ReaderUtils { void applyOrientation(int, int) {} }
 +namespace readest {
 +void endBudget() {}
-+void record(const std::string& path, Status status, uint32_t, bool, bool approval) {
++void record(const std::string& path, Status status, uint32_t, bool, bool approval, int) {
 +  assert(approval);
 +  assert(path == "/test.epub" && status == Status::Review);
 +}
