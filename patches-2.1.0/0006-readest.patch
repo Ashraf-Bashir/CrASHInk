@@ -2318,10 +2318,10 @@ index 0000000000000000000000000000000000000000..1b2492aaf6d559808edf788f60f7e6d2
 +};
 diff --git a/src/activities/reader/ReadestSyncActivity.h b/src/activities/reader/ReadestSyncActivity.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..9d96e82c9d4006a70b1176f6a659bc57823a5ff4
+index 0000000000000000000000000000000000000000..c61412b7376e17b0a38893323ed87523685b4ee6
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.h
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,195 @@
 +#pragma once
 +#include <Epub.h>
 +
@@ -2419,6 +2419,7 @@ index 0000000000000000000000000000000000000000..9d96e82c9d4006a70b1176f6a659bc57
 +  bool needsBookChoice = false;
 +  bool conflictingColors = false;
 +  uint32_t pendingCount = 0;
++  uint32_t actionableCount = 0;
 +  void publishStatus();
 +  void applyAutomatic();
 +  bool planChanges(const ReadestBook& book);
@@ -6841,10 +6842,10 @@ index 0000000000000000000000000000000000000000..17d006d615e289051afe0311bd35ee1f
 +inline HalClock halClock;
 diff --git a/src/activities/reader/ReadestSyncActivity.cpp b/src/activities/reader/ReadestSyncActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..4591b4564f198bb693055c2cef7727c49e7fa78b
+index 0000000000000000000000000000000000000000..16cb7d71dc287c6ed9faf6f3a9ee2483e3159ec2
 --- /dev/null
 +++ b/src/activities/reader/ReadestSyncActivity.cpp
-@@ -0,0 +1,2111 @@
+@@ -0,0 +1,2118 @@
 +#include "ReadestSyncActivity.h"
 +
 +#include <ArduinoJson.h>
@@ -7361,7 +7362,8 @@ index 0000000000000000000000000000000000000000..4591b4564f198bb693055c2cef7727c4
 +  const bool sleeping = sleepMode && !downloadSession &&
 +      (autoSyncWhen & 0xFF) == static_cast<uint32_t>(ReadestAutoSync::Sleep);
 +  const auto publish = [&](Status status) {
-+    readest::record(epubPath, status, pendingCount, sleeping, false, sentPercent);
++    const bool approval = status == Status::Review && actionableCount;
++    readest::record(epubPath, status, approval ? actionableCount : pendingCount, sleeping, approval, sentPercent);
 +  };
 +  if (state != DONE) {
 +    if (sentPercent >= 0 && reviewBook.score == ReadestClient::SCORE_SAME_FILE)
@@ -7381,6 +7383,7 @@ index 0000000000000000000000000000000000000000..4591b4564f198bb693055c2cef7727c4
 +void ReadestSyncActivity::applyAutomatic() {
 +  using namespace readest;
 +  pendingCount = review.deferred() + unfittedChanges;
++  actionableCount = 0;
 +  const bool manual = !sleepMode;
 +  const auto& options = READEST_STORE.options;
 +  const auto enabled = [&](const auto& row) { return options.mode(row.kind) != Mode::Off; };
@@ -7405,6 +7408,11 @@ index 0000000000000000000000000000000000000000..4591b4564f198bb693055c2cef7727c4
 +    if (!options.mayApply(kind, conflict || unsafe, count, manual)) {
 +      review.toggle(i);
 +      ++pendingCount;
++      // A manual retry can resolve a review preference, a position/color
++      // conflict or a bulk removal. Unmatched text has no approval action.
++      if (!manual && !unsafe && (conflict || options.mode(kind) == Mode::Review ||
++          (groupFor(kind) == ReviewGroup::Delete && removals >= Options::BulkDelete)))
++        ++actionableCount;
 +    }
 +  }
 +  if (!remainingMs()) { fail(tr(STR_READEST_SYNC_FAILED)); return; }
@@ -7428,7 +7436,7 @@ index 0000000000000000000000000000000000000000..4591b4564f198bb693055c2cef7727c4
 +    return;
 +  }
 +  if (manual) {
-+    // Keep unavailable rows pending without asking for unrelated approvals.
++    // Keep unavailable rows in History without asking for unrelated approvals.
 +    const auto before = review.size();
 +    review.retain([](const auto& row) { return groupFor(row.kind) == ReviewGroup::Delete; });
 +    unfittedChanges += before - review.size();
@@ -7450,7 +7458,7 @@ index 0000000000000000000000000000000000000000..4591b4564f198bb693055c2cef7727c4
 +    const auto& row = review.at(i);
 +    if (row.checked == (groupFor(row.kind) == ReviewGroup::Delete)) review.toggle(i);
 +  }
-+  record(epubPath, Status::Review, pendingCount, false, true);
++  record(epubPath, Status::Review, review.size(), false, true);
 +  {
 +    RenderLock lock(*this);
 +    sleepMode = false;
@@ -7480,7 +7488,7 @@ index 0000000000000000000000000000000000000000..4591b4564f198bb693055c2cef7727c4
 +    RenderLock lock(*this);
 +    state = positionSyncFailed ? FAILED : DONE;
 +    statusMessage = positionSyncFailed ? tr(STR_READEST_SYNC_FAILED) :
-+                    pendingCount ? tr(STR_RDS_PENDING) : tr(STR_READEST_SYNC_DONE);
++                    pendingCount ? formatCount(tr(STR_READEST_REVIEW_SKIPPED_FORMAT), pendingCount) : tr(STR_READEST_SYNC_DONE);
 +    detailMessage = std::move(detail);
 +    autoReturnAt = positionSyncFailed ? 0 : millis() + AUTO_RETURN_DELAY_MS;
 +  }
@@ -9126,10 +9134,10 @@ index 0000000000000000000000000000000000000000..bb4988e7759943082f1b88574ee0b6a0
 +}  // namespace readest
 diff --git a/src/readest/ReadestAutomation.h b/src/readest/ReadestAutomation.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..b634ae9ff557252e48117d5b6e87dcb927277e32
+index 0000000000000000000000000000000000000000..db74f149d75355242f255d12f375cbb04dddf0a6
 --- /dev/null
 +++ b/src/readest/ReadestAutomation.h
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,107 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -9204,8 +9212,12 @@ index 0000000000000000000000000000000000000000..b634ae9ff557252e48117d5b6e87dcb9
 +  const LogEntry* pendingEntry(const std::string& path) const {
 +    for (const auto& entry : history) {
 +      if (!sameBook(entry.path, path)) continue;
-+      if (entry.status == Status::Synced) break;
-+      if (entry.status == Status::Review || entry.status == Status::Choose || entry.pending) return &entry;
++      // Transport failures cannot create a decision or dismiss an outstanding
++      // one. A completed review replaces the old snapshot, even if some
++      // annotations could not be located. Those stay in History.
++      if (entry.status == Status::Choose) return &entry;
++      if (entry.status == Status::Review) return entry.approval ? &entry : nullptr;
++      if (entry.status == Status::Synced) return nullptr;
 +    }
 +    return nullptr;
 +  }
@@ -9216,13 +9228,10 @@ index 0000000000000000000000000000000000000000..b634ae9ff557252e48117d5b6e87dcb9
 +  // Legacy Review records include unplaceable annotations. Only a real
 +  // decision screen can set approval. Leave diagnostics in sync history.
 +  const char* badge(const std::string& path, bool grid = false) const {
-+    for (const auto& entry : history) {
-+      if (!sameBook(entry.path, path)) continue;
-+      if (entry.status == Status::Choose) return grid ? "Match" : "[Match] ";
-+      if (entry.status == Status::Review && entry.approval) return grid ? "Review" : "[Review] ";
-+      if (entry.status == Status::Synced || entry.status == Status::Review) break;
-+    }
-+    return "";
++    const auto* entry = pendingEntry(path);
++    if (!entry) return "";
++    if (entry->status == Status::Choose) return grid ? "Match" : "[Match] ";
++    return grid ? "Review" : "[Review] ";
 +  }
 +};
 +void record(const std::string& path, Status status, uint32_t pending = 0, bool sleep = false, bool approval = false,
@@ -9238,10 +9247,10 @@ index 0000000000000000000000000000000000000000..b634ae9ff557252e48117d5b6e87dcb9
 +}  // namespace readest
 diff --git a/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..39641465519e4567ffe8501c12fcd4085221f0cd
+index 0000000000000000000000000000000000000000..e5caef3722284afac156eebae05c2f680bdea9e2
 --- /dev/null
 +++ b/test/readest_highlight_safety/ReadestHighlightSafetyTest.cpp
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,526 @@
 +#include "ReadestClient.h"
 +#include "ReadestAutomation.h"
 +#include "ReadestHighlightColor.h"
@@ -9424,7 +9433,7 @@ index 0000000000000000000000000000000000000000..39641465519e4567ffe8501c12fcd408
 +  bool sleepMode = false, opening = false, readestCopyMissing = false, positionPreviewPending = false;
 +  bool applyingAutomatically = false, reviewAfterApply = false, wifiActivated = false, reviewApplyFocused = false;
 +  int renderer = 0, reviewFocus = 0, applied = 0;
-+  size_t pendingCount = 0;
++  size_t pendingCount = 0, actionableCount = 0;
 +  std::string syncSummary;
 +  ReadestBook reviewBook;
 +  bool openingBook() const { return opening; }
@@ -9492,6 +9501,7 @@ index 0000000000000000000000000000000000000000..39641465519e4567ffe8501c12fcd408
 +        const unsigned limit = mode ? 7 : 8;
 +        assert(batch.applied == (n < limit ? n + 1 : 1));
 +        assert(batch.pendingCount == (n < limit ? 0 : n));
++        if (mode == 2) assert(batch.actionableCount == batch.pendingCount);
 +        if (n >= limit && mode != 2) assert(batch.state == batch.REVIEWING && !batch.review.selectedDeletions());
 +        else assert(batch.state == batch.DONE);
 +      }
@@ -9533,7 +9543,7 @@ index 0000000000000000000000000000000000000000..39641465519e4567ffe8501c12fcd408
 +    pending.applyAutomatic();
 +    assert(!pending.applied && pending.state == pending.REVIEWING && pending.review.selected() == 1);
 +    Journal log;
-+    log.history = {{"/A.epub", Status::Review, 0, 1}, {"/B.epub", Status::Synced}};
++    log.history = {{"/A.epub", Status::Review, 0, 1, false, true}, {"/B.epub", Status::Synced}};
 +    assert(log.needsReview("/A.epub") && !log.needsReview("/B.epub") && !log.needsReview("/C.epub"));
 +    log.history.insert(log.history.begin(), {"/A.epub", Status::NoWifi});
 +    assert(log.needsReview("/A.epub"));
@@ -9546,7 +9556,7 @@ index 0000000000000000000000000000000000000000..39641465519e4567ffe8501c12fcd408
 +                              Status::NotSaved, Status::Cancelled, Status::LowBattery, Status::NoContent}) {
 +      log.history = {{"/A.epub", status, 0, 3}};
 +      assert(!*log.badge("/A.epub") && !*log.badge("/A.epub", true));
-+      assert(log.needsReview("/A.epub"));
++      assert(!log.needsReview("/A.epub"));
 +    }
 +    log.history = {{"/A.epub", Status::Review, 0, 8, false, true}, {"/B.epub", Status::Choose}};
 +    assert(std::string(log.badge("A.epub", true)) == "Review");
@@ -9556,7 +9566,13 @@ index 0000000000000000000000000000000000000000..39641465519e4567ffe8501c12fcd408
 +    log.history.insert(log.history.begin(), {"A.epub", Status::Synced});
 +    assert(!*log.badge("/A.epub") && !log.needsReview("/A.epub") && *log.badge("/B.epub"));
 +    log.history.insert(log.history.begin(), {"/B.epub", Status::Review, 0, 1});
-+    assert(!*log.badge("/B.epub") && log.needsReview("/B.epub"));
++    assert(!*log.badge("/B.epub") && !log.needsReview("/B.epub"));
++    log.history = {{"A.epub", Status::Review, 0, 73}, {"/A.epub", Status::Review, 0, 8, false, true},
++                   {"/B.epub", Status::TimedOut, 0, 73}, {"B.epub", Status::Choose}};
++    assert(!log.pendingEntry("/A.epub"));
++    assert(log.pendingEntry("/B.epub")->status == Status::Choose);
++    log.history.insert(log.history.begin(), {"/B.epub", Status::Synced});
++    assert(!log.needsReview("B.epub"));
 +    SyncReview plan;
 +    assert(plan.init());
 +    plan.add(Change::AddToReadest, 0, 0, 0, "safe");

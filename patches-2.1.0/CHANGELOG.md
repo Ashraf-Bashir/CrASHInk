@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Count only actionable Readest matches and reviews under Pending changes. Keep unmatched highlights and failed transfers in History.
+- Estimate reading time for off-screen books during idle Library work, including books at 0%. Save estimates and update time sorting as results arrive. Reuse an unchanged book's estimate until the displayed percentage changes.
+
 - Record the open EPUB before sleep teardown. On X4 Pro, sync after saving the page and send eligible reading progress before loading highlights. Readest History shows the percentage confirmed by the server even when notes fail.
 
 - Check Readest sleep sync after saving the current EPUB. Stop searching on an exact file match, retry a visible saved Wi-Fi network once within the existing time limit, and avoid a redundant position request when only progress changes.
