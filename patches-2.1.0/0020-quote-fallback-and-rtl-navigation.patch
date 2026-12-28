@@ -1,0 +1,193 @@
+diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
+index ba9da7b..5c8374d 100644
+--- a/lib/Epub/Epub/Section.cpp
++++ b/lib/Epub/Epub/Section.cpp
+@@ -40,8 +40,8 @@ constexpr uint32_t SHAPING_STAMP_BYTES = 7 * sizeof(uint32_t);
+ 
+ uint32_t wordLayoutIdentity(const ReaderRenderSpec& spec, const std::string& language) {
+   uint32_t identity = spec.hyphenationEnabled ? Hyphenator::patternIdentity(language) : 0u;
+-  // Styles-off pages now reserve space for authored vertical quote rules.
+-  if (!spec.embeddedStyle) identity ^= 0x51525432u;
++  // Both style modes now reserve space for unframed quotations.
++  identity ^= 0x51525433u;
+   if (spec.focusReadingEnabled) identity ^= FocusReading::LAYOUT_IDENTITY;
+   // Older cached pages added paragraph spacing at explicit HTML line breaks.
+   // Complete and suspended layouts without that setting are unchanged.
+diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
+index 5fa684a..a02309d 100644
+--- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
++++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
+@@ -695,11 +695,14 @@ void ChapterHtmlSlimParser::noteContent(const int top, const int bottom) {
+   }
+ }
+ 
+-void ChapterHtmlSlimParser::openBoxScope(BlockStyle& ownStyle, const CssStyle& cssStyle) {
+-  if (embeddedStyle && !honorsPublisherDecorations()) return;
+-  if (!embeddedStyle && (!cssStyle.hasVerticalRuleOnly() || boxScopeCount)) return;
+-  const bool shaded = embeddedStyle && cssStyle.defined.shaded && cssStyle.shaded;
+-  if (tableDepth > 0 || boxScopeCount >= MAX_BOX_SCOPES || (!cssStyle.hasVisibleBorder() && !shaded)) return;
++void ChapterHtmlSlimParser::openBoxScope(BlockStyle& ownStyle, const CssStyle& cssStyle, bool quote) {
++  const bool publisher = embeddedStyle && honorsPublisherDecorations();
++  const bool authoredRule = cssStyle.hasVerticalRuleOnly() && (publisher || !embeddedStyle);
++  const bool fallback = quote && !boxScopeCount && !authoredRule && !(publisher && cssStyle.hasVisibleBorder());
++  const bool readerRule = fallback || (authoredRule && (!embeddedStyle || quote));
++  const bool shaded = publisher && cssStyle.defined.shaded && cssStyle.shaded;
++  if (tableDepth > 0 || boxScopeCount >= MAX_BOX_SCOPES || (!embeddedStyle && boxScopeCount)) return;
++  if (!readerRule && !(publisher && cssStyle.hasVisibleBorder()) && !shaded) return;
+ 
+   if (partWordBufferIndex) flushPartWordBuffer();
+   if (currentTextBlock && !currentTextBlock->isEmpty()) {
+@@ -713,10 +716,11 @@ void ChapterHtmlSlimParser::openBoxScope(BlockStyle& ownStyle, const CssStyle& c
+   const CssBorderSide* sides[4] = {&cssStyle.borders[0], &cssStyle.borders[1], &cssStyle.borders[2],
+                                    &cssStyle.borders[3]};
+   for (size_t i = 0; i < 4; ++i) {
+-    if (sides[i]->visible()) box.sides[i] = *sides[i];
++    if (!fallback && sides[i]->visible()) box.sides[i] = *sides[i];
+   }
+   const BlockStyle& parent = blockStyleBuf_[blockStyleCount_ - 1];
+-  if (!embeddedStyle && box.sides[1].visible() != box.sides[3].visible()) {
++  if (fallback) box.sides[3] = {2, CssBorderStyle::Solid};
++  if (readerRule && box.sides[1].visible() != box.sides[3].visible()) {
+     if (cssStyle.hasDirection() || parent.directionDefined) {
+       box.orientQuoteRule(cssStyle.hasDirection() ? cssStyle.direction == CssTextDirection::Rtl : parent.isRtl);
+     } else {
+@@ -724,7 +728,7 @@ void ChapterHtmlSlimParser::openBoxScope(BlockStyle& ownStyle, const CssStyle& c
+       box.resolveQuoteSide = true;
+     }
+   }
+-  if (!embeddedStyle) {
++  if (readerRule) {
+     // Keep the text column centered even before auto direction resolves.
+     // The rule has the same breathing room on its outer and inner sides.
+     const int available = std::max(0, viewportWidth - parent.leftInset() - parent.rightInset());
+@@ -744,7 +748,7 @@ void ChapterHtmlSlimParser::openBoxScope(BlockStyle& ownStyle, const CssStyle& c
+   box.right = static_cast<int16_t>(viewportWidth - parent.rightInset() - ownStyle.marginRight);
+   if (box.right - box.left < 8) return;
+ 
+-  if (embeddedStyle) {
++  if (!readerRule) {
+     // The border sits between margin and padding, so it joins the padding. Text also
+     // keeps a small gap from the frame even when the book sets no padding.
+     constexpr int16_t MIN_FRAME_GAP = 4;
+@@ -2716,7 +2720,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+   const char* epubTypeAttr = getAttribute(atts, "epub:type");
+   const bool stylesOff = !self->embeddedStyle && !self->tableDepth;
+   const bool quoteContainer = strcmp(name, "div") == 0 || strcmp(name, "p") == 0;
+-  const bool semanticQuote =
++  bool semanticQuote =
+       strcmp(name, "blockquote") == 0 ||
+       (quoteContainer &&
+        (attributeContainsToken(classAttr.data(), "quote") || attributeContainsToken(classAttr.data(), "blockquote") ||
+@@ -3904,6 +3908,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+           const auto plainStyle = self->cssParser ? self->cssParser->resolveStyle(name, "") : CssStyle{};
+           if (declaredLeft > horizontal(plainStyle.marginLeft, plainStyle.paddingLeft) ||
+               declaredRight > horizontal(plainStyle.marginRight, plainStyle.paddingRight)) {
++            semanticQuote = true;
+             left = static_cast<int>(std::min(declaredLeft, static_cast<float>(cap)));
+             right = static_cast<int>(std::min(declaredRight, static_cast<float>(cap)));
+           }
+@@ -4035,7 +4040,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+       self->startNewTextBlock(brStyle);
+     } else {
+       self->currentCssStyle = cssStyle;
+-      self->openBoxScope(userAlignmentBlockStyle, cssStyle);
++      self->openBoxScope(userAlignmentBlockStyle, cssStyle, semanticQuote);
+       const auto accumulated = self->pushBlockStyle(userAlignmentBlockStyle, cssStyle, emSize);
+       // Common EPUB shape: <li><p>text</p></li>. Keep the first paragraph in the marker block
+       // so the auto bullet does not become its own orphaned paragraph.
+diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
+index c45bc10..694984b 100644
+--- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
++++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
+@@ -242,7 +242,7 @@ class ChapterHtmlSlimParser {
+   std::array<BoxScope, MAX_BOX_SCOPES> boxScopes{};
+   size_t boxScopeCount = 0;
+   void noteContent(int top, int bottom);
+-  void openBoxScope(BlockStyle& style, const CssStyle& css);
++  void openBoxScope(BlockStyle& style, const CssStyle& css, bool quote = false);
+   void closeBoxScope();
+   void emitBoxSegment(const BoxScope& box, bool closing);
+   static constexpr size_t MAX_DROP_CAP_BYTES = 12;
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 0830377..424a79b 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -4289,8 +4289,8 @@ void EpubReaderActivity::loop() {
+   }
+ #endif
+ 
+-  const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput,
+-                                                      epub && ReaderUtils::isRtlBookLanguage(epub->getLanguage()));
++  const bool rtlBook = epub && ReaderUtils::isRtlBookLanguage(epub->getLanguage());
++  const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, rtlBook);
+ #if CROSSINK_APP_CAP_TOUCH
+   // The preview header can overlap the reader's top status-bar tap area.
+   int contactX = 0, contactY = 0;
+@@ -4711,7 +4711,7 @@ void EpubReaderActivity::loop() {
+       switch (side.action) {
+         case CrossPointSettings::SIDE_PREVIOUS_CHAPTER:
+         case CrossPointSettings::SIDE_NEXT_CHAPTER: {
+-          const bool next = side.action == CrossPointSettings::SIDE_NEXT_CHAPTER;
++          const bool next = (side.action == CrossPointSettings::SIDE_NEXT_CHAPTER) != rtlBook;
+           if (handleEndOfBookPageTurn(next)) break;
+           clearPendingManualPageTurns();
+           if (!next && isAtBookStart()) break;
+@@ -4752,7 +4752,13 @@ void EpubReaderActivity::loop() {
+         case CrossPointSettings::IGNORE:
+           break;
+         default: {
+-          const auto action = static_cast<CrossPointSettings::SHORT_PWRBTN>(side.action);
++          auto action = static_cast<CrossPointSettings::SHORT_PWRBTN>(side.action);
++          if (side.front && rtlBook) {
++            if (action == CrossPointSettings::PAGE_TURN)
++              action = CrossPointSettings::PREVIOUS_PAGE;
++            else if (action == CrossPointSettings::PREVIOUS_PAGE)
++              action = CrossPointSettings::PAGE_TURN;
++          }
+           if (action == CrossPointSettings::QUICK_LOCK)
+             handleGlobalPowerButtonAction(action, ReaderButtonShortcuts::quickLockTrigger(side));
+           else if (!handleShortcutAction(action))
+@@ -4778,7 +4784,7 @@ void EpubReaderActivity::loop() {
+     return;
+   }
+ 
+-  auto [prevTriggered, nextTriggered, fromSideBtn, fromTilt] = ReaderUtils::detectPageTurn(mappedInput);
++  auto [prevTriggered, nextTriggered, fromSideBtn, fromTilt] = ReaderUtils::detectPageTurn(mappedInput, rtlBook);
+   prevTriggered = prevTriggered || touch.prev;
+   nextTriggered = nextTriggered || touch.next;
+   const bool powerReleased = mappedInput.wasReleased(MappedInputManager::Button::Power);
+@@ -4872,7 +4878,8 @@ bool EpubReaderActivity::handleTwoFingerSwipeAction(const CrossPointSettings::TW
+       return true;
+     case CrossPointSettings::TWO_FINGER_SWIPE_NEXT_CHAPTER:
+     case CrossPointSettings::TWO_FINGER_SWIPE_PREVIOUS_CHAPTER: {
+-      const int direction = action == CrossPointSettings::TWO_FINGER_SWIPE_NEXT_CHAPTER ? 1 : -1;
++      const bool next = action == CrossPointSettings::TWO_FINGER_SWIPE_NEXT_CHAPTER;
++      const int direction = next != ReaderUtils::isRtlBookLanguage(epub->getLanguage()) ? 1 : -1;
+       int firstSpineIndex = currentSpineIndex;
+       int lastSpineIndex = currentSpineIndex;
+       epub->resolveChapterGroupRange(currentSpineIndex, firstSpineIndex, lastSpineIndex);
+diff --git a/src/activities/reader/ReaderUtils.h b/src/activities/reader/ReaderUtils.h
+index f3fa665..289d417 100644
+--- a/src/activities/reader/ReaderUtils.h
++++ b/src/activities/reader/ReaderUtils.h
+@@ -205,17 +205,17 @@ inline bool isTouchMenuDismissGesture(const MappedInputManager& input) {
+   return input.hasTouch() && input.hasHomeKey() && input.wasLightPanelGesture();
+ }
+ 
+-inline PageTurnResult detectPageTurn(const MappedInputManager& input) {
++inline PageTurnResult detectPageTurn(const MappedInputManager& input, bool rtlBook = false) {
+   const auto tilt = detectReaderTiltPageTurn(halTiltSensor, SETTINGS.tiltPageTurn, SETTINGS.tiltNextPageOnly);
+ 
+-  const bool frontPrev = input.wasReleased(MappedInputManager::Button::Left);
++  const bool frontPrev = input.wasReleased(rtlBook ? MappedInputManager::Button::Right : MappedInputManager::Button::Left);
+   const bool powerReleased = input.wasReleased(MappedInputManager::Button::Power);
+   const bool shortPowerTurn = SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::PAGE_TURN && powerReleased &&
+                               input.getHeldTime() < SETTINGS.getPowerButtonLongPressDuration();
+   const bool longPowerTurn = SETTINGS.longPwrBtn == CrossPointSettings::SHORT_PWRBTN::PAGE_TURN && powerReleased &&
+                              input.getHeldTime() >= SETTINGS.getPowerButtonLongPressDuration();
+   const bool powerTurn = shortPowerTurn || longPowerTurn;
+-  const bool frontNext = input.wasReleased(MappedInputManager::Button::Right) || powerTurn;
++  const bool frontNext = input.wasReleased(rtlBook ? MappedInputManager::Button::Left : MappedInputManager::Button::Right) || powerTurn;
+ 
+   // Side-button actions are resolved by ReaderButtonShortcuts in each reader.
+   return {tilt.prev || frontPrev, tilt.next || frontNext, false, tilt.prev || tilt.next};
