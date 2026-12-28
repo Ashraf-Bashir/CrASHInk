@@ -1,5 +1,12 @@
 # crASHink 2.1.0
 
+## 2026-12-28
+
+### Fixed
+
+- Drag through Arabic lines in reading order. Keep the selection active at the left edge of the first row and preserve the selected words when saving or editing.
+- Keep vertical quote rules and italic emphasis with embedded styles off. Draw a single rule on the right for RTL quotations and on the left for LTR quotations.
+
 ## 2026-12-27
 
 ### Fixed

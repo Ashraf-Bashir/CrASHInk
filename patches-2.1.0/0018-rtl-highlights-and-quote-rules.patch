@@ -1,0 +1,728 @@
+diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
+index 825fd87..eab1b81 100644
+--- a/lib/Epub/Epub/Section.cpp
++++ b/lib/Epub/Epub/Section.cpp
+@@ -40,6 +40,8 @@ constexpr uint32_t SHAPING_STAMP_BYTES = 7 * sizeof(uint32_t);
+ 
+ uint32_t wordLayoutIdentity(const ReaderRenderSpec& spec, const std::string& language) {
+   uint32_t identity = spec.hyphenationEnabled ? Hyphenator::patternIdentity(language) : 0u;
++  // Styles-off pages now reserve space for authored vertical quote rules.
++  if (!spec.embeddedStyle) identity ^= 0x51525431u;
+   if (spec.focusReadingEnabled) identity ^= FocusReading::LAYOUT_IDENTITY;
+   // Older cached pages added paragraph spacing at explicit HTML line breaks.
+   // Complete and suspended layouts without that setting are unchanged.
+diff --git a/lib/Epub/Epub/css/CssStyle.h b/lib/Epub/Epub/css/CssStyle.h
+index d951fdb..d637238 100644
+--- a/lib/Epub/Epub/css/CssStyle.h
++++ b/lib/Epub/Epub/css/CssStyle.h
+@@ -267,6 +267,25 @@ struct CssStyle {
+ 
+   // Apply properties from another style, only overwriting if the other style
+   // has that property explicitly defined
++  // Keep the normal stylesheet/inline cascade when only a quote rule is enabled.
++  void applyBordersOver(const CssStyle& base) {
++    if (base.defined.border) {
++      for (size_t edge = 0; edge < 4; ++edge) {
++        if (base.borderStyleDefined & (1u << edge)) borders[edge].style = base.borders[edge].style;
++        if (base.borderWidthDefined & (1u << edge)) borders[edge].width = base.borders[edge].width;
++      }
++      borderStyleSuppressed = (borderStyleSuppressed & ~base.borderStyleDefined) | base.borderStyleSuppressed;
++      borderWidthSuppressed = (borderWidthSuppressed & ~base.borderWidthDefined) | base.borderWidthSuppressed;
++      borderStyleDefined |= base.borderStyleDefined;
++      borderWidthDefined |= base.borderWidthDefined;
++      defined.border = 1;
++    }
++  }
++
++  bool hasVerticalRuleOnly() const {
++    return !borders[0].visible() && !borders[2].visible() && (borders[1].visible() || borders[3].visible());
++  }
++
+   void applyOver(const CssStyle& base) {
+     if (base.defined.fontFamily) {
+       fontFamily = base.fontFamily;
+@@ -288,17 +307,7 @@ struct CssStyle {
+       preserveWhitespace = base.preserveWhitespace;
+       defined.whiteSpace = 1;
+     }
+-    if (base.defined.border) {
+-      for (size_t edge = 0; edge < 4; ++edge) {
+-        if (base.borderStyleDefined & (1u << edge)) borders[edge].style = base.borders[edge].style;
+-        if (base.borderWidthDefined & (1u << edge)) borders[edge].width = base.borders[edge].width;
+-      }
+-      borderStyleSuppressed = (borderStyleSuppressed & ~base.borderStyleDefined) | base.borderStyleSuppressed;
+-      borderWidthSuppressed = (borderWidthSuppressed & ~base.borderWidthDefined) | base.borderWidthSuppressed;
+-      borderStyleDefined |= base.borderStyleDefined;
+-      borderWidthDefined |= base.borderWidthDefined;
+-      defined.border = 1;
+-    }
++    applyBordersOver(base);
+     if (base.hasFontSize()) {
+       fontSize = base.fontSize;
+       defined.fontSize = 1;
+diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
+index bc7346f..a4dd30d 100644
+--- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
++++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
+@@ -696,8 +696,9 @@ void ChapterHtmlSlimParser::noteContent(const int top, const int bottom) {
+ }
+ 
+ void ChapterHtmlSlimParser::openBoxScope(BlockStyle& ownStyle, const CssStyle& cssStyle) {
+-  if (!embeddedStyle || !honorsPublisherDecorations()) return;
+-  const bool shaded = cssStyle.defined.shaded && cssStyle.shaded;
++  if (embeddedStyle && !honorsPublisherDecorations()) return;
++  if (!embeddedStyle && (!cssStyle.hasVerticalRuleOnly() || boxScopeCount)) return;
++  const bool shaded = embeddedStyle && cssStyle.defined.shaded && cssStyle.shaded;
+   if (tableDepth > 0 || boxScopeCount >= MAX_BOX_SCOPES || (!cssStyle.hasVisibleBorder() && !shaded)) return;
+ 
+   if (partWordBufferIndex) flushPartWordBuffer();
+@@ -715,21 +716,48 @@ void ChapterHtmlSlimParser::openBoxScope(BlockStyle& ownStyle, const CssStyle& c
+     if (sides[i]->visible()) box.sides[i] = *sides[i];
+   }
+   const BlockStyle& parent = blockStyleBuf_[blockStyleCount_ - 1];
++  if (!embeddedStyle && box.sides[1].visible() != box.sides[3].visible()) {
++    if (cssStyle.hasDirection() || parent.directionDefined) {
++      box.orientQuoteRule(cssStyle.hasDirection() ? cssStyle.direction == CssTextDirection::Rtl : parent.isRtl);
++    } else {
++      // Auto direction only becomes available when the first row is laid out.
++      box.resolveQuoteSide = true;
++    }
++  }
++  if (!embeddedStyle) {
++    // Spend the existing inset first. On narrow screens a thick publisher
++    // border would otherwise consume several characters on every line.
++    const int limit = std::clamp<int>(viewportWidth / 180, 1, 3);
++    const int gap = std::clamp<int>(viewportWidth / 140, 2, 4);
++    for (auto& side : box.sides) {
++      if (side.visible()) side.width = std::min<int>(side.width, limit);
++    }
++    const auto reserve = [&](int16_t& margin, int16_t& padding, const CssBorderSide& side) {
++      if (!side.visible() && !box.resolveQuoteSide) return;
++      const int width = side.visible() ? side.width : (box.sides[1].visible() ? box.sides[1] : box.sides[3]).width;
++      padding = static_cast<int16_t>(gap + width);
++      margin = static_cast<int16_t>(std::max(0, margin - padding));
++    };
++    reserve(ownStyle.marginLeft, ownStyle.paddingLeft, box.sides[3]);
++    reserve(ownStyle.marginRight, ownStyle.paddingRight, box.sides[1]);
++  }
+   box.left = static_cast<int16_t>(parent.leftInset() + ownStyle.marginLeft);
+   box.right = static_cast<int16_t>(viewportWidth - parent.rightInset() - ownStyle.marginRight);
+   if (box.right - box.left < 8) return;
+ 
+-  // The border sits between margin and padding, so it joins the padding. Text also
+-  // keeps a small gap from the frame even when the book sets no padding.
+-  constexpr int16_t MIN_FRAME_GAP = 4;
+-  const auto pad = [&](int16_t& padding, const CssBorderSide& side) {
+-    if (!side.visible() && !box.shaded) return;
+-    padding = static_cast<int16_t>(std::max(padding, MIN_FRAME_GAP) + side.width);
+-  };
+-  pad(ownStyle.paddingTop, box.sides[0]);
+-  pad(ownStyle.paddingRight, box.sides[1]);
+-  pad(ownStyle.paddingBottom, box.sides[2]);
+-  pad(ownStyle.paddingLeft, box.sides[3]);
++  if (embeddedStyle) {
++    // The border sits between margin and padding, so it joins the padding. Text also
++    // keeps a small gap from the frame even when the book sets no padding.
++    constexpr int16_t MIN_FRAME_GAP = 4;
++    const auto pad = [&](int16_t& padding, const CssBorderSide& side) {
++      if (!side.visible() && !box.shaded) return;
++      padding = static_cast<int16_t>(std::max(padding, MIN_FRAME_GAP) + side.width);
++    };
++    pad(ownStyle.paddingTop, box.sides[0]);
++    pad(ownStyle.paddingRight, box.sides[1]);
++    pad(ownStyle.paddingBottom, box.sides[2]);
++    pad(ownStyle.paddingLeft, box.sides[3]);
++  }
+   box.padTop = ownStyle.paddingTop;
+   box.padBottom = ownStyle.paddingBottom;
+   boxScopes[boxScopeCount++] = box;
+@@ -2686,6 +2714,21 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+     cssStyle.defined.paddingTop = cssStyle.defined.paddingBottom = 1;
+     cssStyle.defined.paddingLeft = cssStyle.defined.paddingRight = 1;
+   }
++  const char* epubTypeAttr = getAttribute(atts, "epub:type");
++  const bool stylesOff = !self->embeddedStyle && !self->tableDepth;
++  const bool quoteContainer = strcmp(name, "div") == 0 || strcmp(name, "p") == 0;
++  const bool semanticQuote =
++      strcmp(name, "blockquote") == 0 ||
++      (quoteContainer &&
++       (attributeContainsToken(classAttr.data(), "quote") || attributeContainsToken(classAttr.data(), "blockquote") ||
++        attributeContainsToken(classAttr.data(), "block-quote") ||
++        attributeContainsToken(classAttr.data(), "quotation") ||
++        attributeContainsToken(epubTypeAttr, "z3998:quotation")));
++  const bool quoteCandidate = stylesOff && (semanticQuote || quoteContainer);
++  // Retain a possible block's font style until both cascade layers have
++  // resolved. Only apply it within a quote, including explicit normal resets.
++  bool quoteFontDefined = false;
++  CssFontStyle quoteFont = CssFontStyle::Normal;
+   // Some EPUBs encode a deletion only in the span class. Keep this
+   // fallback below both the stylesheet and inline declarations, including none.
+   const bool strikeClass = strcmp(name, "span") == 0 &&
+@@ -2702,9 +2745,22 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+     const auto applyAuthorStyle = [&](const CssStyle& author) {
+       if (self->embeddedStyle && self->cssParser) {
+         cssStyle.applyOver(author);
+-      } else if (author.hasTextDecoration()) {
+-        cssStyle.textDecoration = author.textDecoration & CssTextDecoration::LineThrough;
+-        cssStyle.defined.textDecoration = cssStyle.textDecoration != CssTextDecoration::None;
++      } else {
++        if (author.hasTextDecoration()) {
++          cssStyle.textDecoration = author.textDecoration & CssTextDecoration::LineThrough;
++          cssStyle.defined.textDecoration = cssStyle.textDecoration != CssTextDecoration::None;
++        }
++        // EPUBs also use anonymous div/p wrappers for indented quotations.
++        // Leave fonts, backgrounds and publisher spacing disabled.
++        if (quoteCandidate && author.defined.border) cssStyle.applyBordersOver(author);
++        if ((quoteCandidate || self->quoteDepth >= 0) && author.hasFontStyle()) {
++          quoteFontDefined = true;
++          quoteFont = author.fontStyle;
++        }
++        if ((quoteCandidate || self->quoteDepth >= 0) && author.hasDirection()) {
++          cssStyle.direction = author.direction;
++          cssStyle.defined.direction = 1;
++        }
+       }
+     };
+     if (self->cssParser) {
+@@ -2718,6 +2774,11 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+     }
+   }
+ 
++  const bool opensQuote = quoteCandidate && (semanticQuote || cssStyle.hasVerticalRuleOnly());
++  if (quoteFontDefined && (opensQuote || self->quoteDepth >= 0)) {
++    cssStyle.fontStyle = quoteFont;
++    cssStyle.defined.fontStyle = 1;
++  }
+   if (dirAttr && dirAttr[0] != '\0') {
+     if (strcasecmp(dirAttr, "rtl") == 0) {
+       cssStyle.direction = CssTextDirection::Rtl;
+@@ -2779,7 +2840,6 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+   }
+ 
+   const char* roleAttr = getAttribute(atts, "role");
+-  const char* epubTypeAttr = getAttribute(atts, "epub:type");
+   const bool isPublisherPageBreak =
+       attributeContainsToken(roleAttr, "doc-pagebreak") || attributeContainsToken(epubTypeAttr, "pagebreak");
+   if (isPublisherPageBreak) {
+@@ -3822,14 +3882,6 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+   // Keep compact block-quote insets, including publishers that encode a
+   // quote as an ordinary paragraph/div with CSS rather than a quote tag.
+   if (!self->embeddedStyle && !self->tableDepth && self->blockStyleCount_ > 0) {
+-    const bool quoteContainer = strcmp(name, "div") == 0 || strcmp(name, "p") == 0;
+-    const bool semanticQuote =
+-        strcmp(name, "blockquote") == 0 ||
+-        (quoteContainer &&
+-         (attributeContainsToken(classAttr.data(), "quote") || attributeContainsToken(classAttr.data(), "blockquote") ||
+-          attributeContainsToken(classAttr.data(), "block-quote") ||
+-          attributeContainsToken(classAttr.data(), "quotation") ||
+-          attributeContainsToken(epubTypeAttr, "z3998:quotation")));
+     // About five sixths of an em, capped at roughly 3% of the viewport per side.
+     const int cap = std::min(self->viewportWidth / 32, (static_cast<int>(emSize) * 5 + 3) / 6);
+     const auto& parent = self->blockStyleBuf_[self->blockStyleCount_ - 1];
+@@ -3932,6 +3984,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
+     }
+   }
+ 
++  if (opensQuote && self->quoteDepth < 0 && blockElement) self->quoteDepth = self->depth;
+   // <br> is a line break, not a font-style container.
+   if (blockElement && strcmp(name, "br") != 0) {
+     // Finish the preceding word before changing block layout or inherited font styles.
+@@ -4829,6 +4882,7 @@ void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* n
+     self->boldUntilDepth = INT_MAX;
+   }
+ 
++  if (self->quoteDepth == self->depth) self->quoteDepth = -1;
+   // Leaving italic tag
+   if (self->italicUntilDepth == self->depth) {
+     self->italicUntilDepth = INT_MAX;
+@@ -5764,6 +5818,9 @@ void ChapterHtmlSlimParser::addLineToPage(std::shared_ptr<TextBlock> line, const
+   // Apply horizontal left inset (margin + padding) as x position offset
+   const int16_t xOffset = line->getBlockStyle().leftInset();
+   if (!line->isEmpty()) {
++    for (size_t i = 0; i < boxScopeCount; ++i) {
++      if (boxScopes[i].resolveQuoteSide) boxScopes[i].orientQuoteRule(line->getBlockStyle().isRtl);
++    }
+     // A taller inline image raises the line's top edge; keep the text beside
+     // its lower edge instead of leaving it stranded above the image.
+     auto pageLine = makeUniqueNoThrow<PageLine>(
+diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
+index 79a2dfb..c45bc10 100644
+--- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
++++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
+@@ -53,6 +53,7 @@ class ChapterHtmlSlimParser {
+   int skipUntilDepth = INT_MAX;
+   int skipEndElementStateUntilDepth = INT_MAX;
+   int boldUntilDepth = INT_MAX;
++  int quoteDepth = -1;
+   int italicUntilDepth = INT_MAX;
+   int underlineUntilDepth = INT_MAX;
+   int strikethroughUntilDepth = INT_MAX;
+@@ -229,6 +230,11 @@ class ChapterHtmlSlimParser {
+     int16_t left = 0, right = 0, padTop = 0, padBottom = 0;
+     CssBorderSide sides[4];
+     bool shaded = false, continued = false;
++    bool resolveQuoteSide = false;
++    void orientQuoteRule(bool rtl) {
++      if (sides[rtl ? 3 : 1].visible()) std::swap(sides[1], sides[3]);
++      resolveQuoteSide = false;
++    }
+     int16_t top = -1, bottom = -1;
+   };
+   static constexpr size_t MAX_BOX_SCOPES = 8;
+diff --git a/src/activities/reader/ClipSelectionActivity.cpp b/src/activities/reader/ClipSelectionActivity.cpp
+index 487639c..70b99e3 100644
+--- a/src/activities/reader/ClipSelectionActivity.cpp
++++ b/src/activities/reader/ClipSelectionActivity.cpp
+@@ -203,40 +203,10 @@ void ClipSelectionActivity::restoreSavedBuffer() const {
+ }
+ 
+ void ClipSelectionActivity::buildReadingOrder() {
+-  readingOrderSize = 0;
+-  readingOrder.assign(wordStore.words.size(), 0);
+-
+-  int lineStart = 0;
+-  const auto& words = wordStore.words;
+-  const int total = static_cast<int>(words.size());
+-  while (lineStart < total) {
+-    int lineEnd = lineStart + 1;
+-    while (lineEnd < total && words[lineEnd].pageIdx == words[lineStart].pageIdx &&
+-           words[lineEnd].y == words[lineStart].y) {
+-      lineEnd++;
+-    }
+-
+-    if (words[lineStart].lineIsRtl) {
+-      for (int i = lineEnd - 1; i >= lineStart; --i) {
+-        if (readingOrderSize >= readingOrder.size()) {
+-          LOG_ERR("CLIP", "Reading order cap hit (%u words); clipping range truncated",
+-                  static_cast<unsigned>(readingOrder.size()));
+-          return;
+-        }
+-        readingOrder[readingOrderSize++] = static_cast<uint16_t>(i);
+-      }
+-    } else {
+-      for (int i = lineStart; i < lineEnd; ++i) {
+-        if (readingOrderSize >= readingOrder.size()) {
+-          LOG_ERR("CLIP", "Reading order cap hit (%u words); clipping range truncated",
+-                  static_cast<unsigned>(readingOrder.size()));
+-          return;
+-        }
+-        readingOrder[readingOrderSize++] = static_cast<uint16_t>(i);
+-      }
+-    }
+-    lineStart = lineEnd;
+-  }
++  // The reader already emits logical ordinals, including mixed-direction rows.
++  readingOrderSize = wordStore.words.size();
++  readingOrder.resize(readingOrderSize);
++  for (size_t i = 0; i < readingOrderSize; ++i) readingOrder[i] = static_cast<uint16_t>(i);
+ }
+ 
+ void ClipSelectionActivity::positionCursorAtInitialPageCenter() {
+diff --git a/src/activities/reader/DictionaryWordSelectActivity.cpp b/src/activities/reader/DictionaryWordSelectActivity.cpp
+index d76fc93..1769765 100644
+--- a/src/activities/reader/DictionaryWordSelectActivity.cpp
++++ b/src/activities/reader/DictionaryWordSelectActivity.cpp
+@@ -1,3 +1,4 @@
++#include "SelectionOrder.h"
+ #include "DictionaryWordSelectActivity.h"
+ #include "HighlightPageRange.h"
+ #include "HighlightDragPaging.h"
+@@ -599,7 +600,7 @@ bool DictionaryWordSelectActivity::extractWords() {
+     }
+ 
+     int lastSelectableWordIndex = -2;
+-    for (uint16_t wordIndex = 0; wordIndex < sourceWordCount; ++wordIndex) {
++    for (const uint16_t wordIndex : SelectionOrder(*block)) {
+       // Match the reader/clipping store's ordinals: verse labels are paint only.
+       if (block->wordSourceRange(wordIndex).generated()) {
+         lastSelectableWordIndex = -2;
+@@ -651,8 +652,8 @@ bool DictionaryWordSelectActivity::extractWords() {
+         }
+ 
+         bool joinWithoutSpaceBefore = false;
+-        if (lastSelectableWordIndex == static_cast<int>(wordIndex) - 1 && workingSet_.wordCount > 0) {
+-          const uint16_t previousIndex = wordIndex - 1;
++        if (lastSelectableWordIndex >= 0 && workingSet_.wordCount > 0) {
++          const uint16_t previousIndex = static_cast<uint16_t>(lastSelectableWordIndex);
+           const auto previousStyle = block->wordStyle(previousIndex);
+           const int16_t previousMeasuredWidth = static_cast<int16_t>(renderer.getTextAdvanceX(
+               block->wordFontId(renderer, lineFontId, previousIndex), block->visibleWordText(previousIndex),
+@@ -1114,6 +1115,12 @@ void DictionaryWordSelectActivity::updateTouchDrag() {
+   const bool selectionChanged = touchDragHasMoved_ &&
+       navigator.selectNearestWord(rawX + touchDragOffsetX_, rawY + touchDragOffsetY_, lineHeight);
+   if (!touchDragReleased_) {
++    // The top-left corner can still be the end of the first Arabic row.
++    // Keep repainting while the finger is on text, even during a slow drag.
++    if (edge < 0) {
++      const auto* first = navigator.getWordAt(0);
++      if (first && first->isRtl && rawY >= first->screenY) touchPageEdgeDirection_ = 0;
++    }
+     if (edge > 0) {
+       const auto* last = navigator.getWordAt(navigator.getLastFlatIndex());
+       if (!last || !HighlightForwardPaging::inMargin(rawY, last->screenY + last->heightOr(lineHeight),
+@@ -1545,6 +1552,7 @@ void DictionaryWordSelectActivity::loop() {
+       const auto* first = navigator.getWordAt(0);
+       const bool inTopMargin =
+           first &&
++          (!first->isRtl || touchDragInput_.y < first->screenY) &&
+           (touchDragInput_.y < 48 || touchDragInput_.y < first->screenY - 8 ||
+            (touchDragInput_.x < 48 &&
+             touchDragInput_.y < first->screenY + first->heightOr(renderer.getLineHeight(SETTINGS.getReaderFontId()))));
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index ecb280d..0830377 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -1,3 +1,4 @@
++#include "SelectionOrder.h"
+ #include "activities/library/PriorityReadingList.h"
+ #include "SubchapterIndexing.h"
+ #include "NextIndexChunk.h"
+@@ -549,8 +550,7 @@ bool forEachVisiblePageWord(const Pages& page, Callback&& callback) {
+   uint16_t wordIndex = 0;
+   return forEachPageTextLine(page, [&](const PageTextLine& line) {
+     const auto& block = *line.block;
+-    const uint16_t count = block.wordCount();
+-    for (uint16_t i = 0; i < count; ++i) {
++    for (const uint16_t i : SelectionOrder(block)) {
+       if (block.wordSourceRange(i).generated()) continue;
+       const char* word = block.wordText(i);
+       const char* visibleWord = word + (hasEmSpacePrefix(word) ? 3 : 0);
+@@ -6615,12 +6615,11 @@ void EpubReaderActivity::startClipSelection(const DictionaryClippingRequest* dic
+       forEachPageTextLine(*page, [&](const PageTextLine& line) {
+         if (textPoolFull) return false;
+         const auto& block = *line.block;
+-        const uint16_t count = block.wordCount();
+         bool hasSpaceBefore = false;
+         bool hasWordInBlock = false;
+         const auto trackingJoinSlack =
+             static_cast<uint8_t>((std::clamp<int>(block.getCharacterSpacing(), 0, 5) + 1) / 2);
+-        for (uint16_t i = 0; i < count; ++i) {
++        for (const uint16_t i : SelectionOrder(block)) {
+           const char* wordText = block.wordText(i);
+           // Generated labels remain visible but are never selectable or shared.
+           if (block.wordSourceRange(i).generated()) {
+@@ -12098,7 +12097,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+     const int wordH = ribbonHeight(line, block);
+     bool continuesRow = false;
+     int nextHighlightX = wordX;
+-    if (wordIndex + 1 < block.wordCount()) {
++    if (!block.getBlockStyle().isRtl && wordIndex + 1 < block.wordCount()) {
+       const uint16_t nextIndex = static_cast<uint16_t>(wordIndex + 1);
+       const char* nextWordText = block.wordText(nextIndex);
+       const bool nextHasEmSpace = hasEmSpacePrefix(nextWordText);
+@@ -12150,8 +12149,8 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+       // the immediate-word lookahead above.
+       bool crossesGenerated = false;
+       if (hasPreviousHighlight && previousHighlightBlock == &block)
+-        for (size_t between = previousHighlightWord + 1; between < i; ++between)
+-          crossesGenerated |= block.wordSourceRange(between).generated();
++        for (size_t between = std::min(previousHighlightWord, i) + 1; between < std::max(previousHighlightWord, i); ++between)
++          crossesGenerated |= block.wordSourceRange(between).generated() || hasVisibleWordText(block.wordText(between));
+       const bool continuesPrevious = !crossesGenerated && hasPreviousHighlight && previousHighlightBlock == &block &&
+                                      ClippingHighlightGeometry::sameClipping(previousMatchIndex, matchIndex) &&
+                                      previousHighlight.y == wordY;
+@@ -12187,8 +12186,8 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+           hitRight = std::max(hitRight, tip.x + tip.width);
+         }
+       };
+-      if (pageWordIndex == matched.startWord && !matched.startsAtClipStart) continuation(true);
+-      if (pageWordIndex == matched.endWord && !matched.reachesClipEnd) continuation(false);
++      if (pageWordIndex == matched.startWord && !matched.startsAtClipStart) continuation(!rtl);
++      if (pageWordIndex == matched.endWord && !matched.reachesClipEnd) continuation(rtl);
+ #if CROSSINK_APP_CAP_TOUCH
+       if (matchIndex >= 0 && matchIndex < static_cast<int>(clippingBounds.size())) {
+         auto& bounds = clippingBounds[matchIndex];
+diff --git a/src/activities/reader/OnPageHighlightActivity.cpp b/src/activities/reader/OnPageHighlightActivity.cpp
+index e16173e..2ed1c22 100644
+--- a/src/activities/reader/OnPageHighlightActivity.cpp
++++ b/src/activities/reader/OnPageHighlightActivity.cpp
+@@ -1,3 +1,4 @@
++#include "SelectionOrder.h"
+ #include "clippings/HighlightMerge.h"
+ #include "clippings/HighlightWriteTask.h"
+ #include "OnPageHighlightActivity.h"
+@@ -229,7 +230,8 @@ bool OnPageHighlightActivity::visitLine(const PageTextLine& line, bool measure,
+     // Reuse the setup buffer. Hidden chapter text between visible rows must
+     // not shift every later word or make the entire page uneditable.
+     text.clear();
+-    for (uint16_t i = 0; i < block.wordCount(); ++i) {
++    for (const uint16_t i : SelectionOrder(block)) {
++      if (block.wordSourceRange(i).generated()) continue;
+       std::string token(block.wordText(i));
+       if (block.wordEndsWithInsertedHyphen(i) && !token.empty() && token.back() == '-') token.pop_back();
+       text += token;
+@@ -247,7 +249,8 @@ bool OnPageHighlightActivity::visitLine(const PageTextLine& line, bool measure,
+   const int font = block.resolvedFontId(renderer, readerFont);
+   const int spacing = line.lineHeight > 0 ? line.lineHeight : renderer.getLineHeight(readerFont);
+   const int ribbonHeight = measure ? 0 : ClippingHighlightGeometry::ribbonHeight(spacing, renderer.getFontInkHeight(font));
+-  for (uint16_t i = 0; i < block.wordCount(); ++i) {
++  for (const uint16_t i : SelectionOrder(block)) {
++    if (block.wordSourceRange(i).generated()) continue;
+     std::string token(block.wordText(i));
+     if (block.wordEndsWithInsertedHyphen(i) && !token.empty() && token.back() == '-') token.pop_back();
+     const uint32_t length = ChapterXPathResolver::strictTextLength(token);
+diff --git a/src/activities/reader/SelectionOrder.h b/src/activities/reader/SelectionOrder.h
+new file mode 100644
+index 0000000..4516d30
+--- /dev/null
++++ b/src/activities/reader/SelectionOrder.h
+@@ -0,0 +1,59 @@
++#pragma once
++
++#include <cstdint>
++
++// TextBlock stores visual slots. Walk them in source order without moving
++// glyphs, changing the page cache, or allocating a second word array.
++template <class Block>
++class SelectionOrder {
++  const Block& block;
++  uint16_t count;
++  int step;
++  bool rtl;
++
++  bool before(uint16_t a, uint16_t b) const {
++    const auto x = block.wordSourceRange(a).start;
++    const auto y = block.wordSourceRange(b).start;
++    return x == y ? (rtl ? a > b : a < b) : x < y;
++  }
++
++  // Only mixed runs need a search. Plain Arabic and Latin use a linear walk.
++  uint16_t successor(uint16_t current) const {
++    uint16_t best = count;
++    for (uint16_t i = 0; i < count; ++i) {
++      if (current != count && !before(current, i)) continue;
++      if (best == count || before(i, best)) best = i;
++    }
++    return best;
++  }
++
++ public:
++  explicit SelectionOrder(const Block& b)
++      : block(b), count(b.wordCount()), step(0), rtl(b.getBlockStyle().isRtl) {
++    bool ascending = true, descending = true;
++    for (uint16_t i = 1; i < count; ++i) {
++      if (before(i - 1, i)) descending = false;
++      else ascending = false;
++      if (!ascending && !descending) return;
++    }
++    step = ascending ? 1 : -1;
++  }
++
++  struct Iterator {
++    const SelectionOrder& order;
++    uint16_t slot;
++    uint16_t operator*() const { return slot; }
++    bool operator!=(const Iterator& other) const { return slot != other.slot; }
++    void operator++() {
++      if (!order.step) slot = order.successor(slot);
++      else if (order.step < 0 && !slot) slot = order.count;
++      else slot += order.step;
++    }
++  };
++
++  Iterator begin() const {
++    if (!step) return {*this, successor(count)};
++    return {*this, static_cast<uint16_t>(step < 0 ? count - 1 : 0)};
++  }
++  Iterator end() const { return {*this, count}; }
++};
+diff --git a/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp b/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp
+index 7de1c6b..f1997df 100644
+--- a/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp
++++ b/test/chapter_html_slim_parser/BlockquoteLayoutTest.cpp
+@@ -167,4 +167,39 @@ TEST_F(BlockquoteLayoutTest, PublisherLayoutOnKeepsAsymmetricQuoteMargins) {
+   ChapterHtmlSlimParser::endElement(&parser, "blockquote");
+ }
+ 
++TEST_F(BlockquoteLayoutTest, StylesOffRetainsVerticalQuoteRulesAndHonorsCancellation) {
++  parser.embeddedStyle = false;
++  cssParser.rulesBySelector_[".excerpt"] = CssParser::parseInlineStyle("border-left: 3px solid; background: black; font-style: italic");
++  const XML_Char* quote[] = {"class", "excerpt", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "blockquote", quote);
++  ASSERT_EQ(parser.boxScopeCount, 1);
++  EXPECT_EQ(parser.boxScopes[0].sides[3].width, 2);
++  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().totalHorizontalInset(), 20);
++  EXPECT_FALSE(parser.boxScopes[0].shaded);
++  EXPECT_TRUE(parser.effectiveItalic);
++  const XML_Char* normal[] = {"style", "font-style: normal", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "span", normal);
++  EXPECT_FALSE(parser.effectiveItalic);
++  ChapterHtmlSlimParser::endElement(&parser, "span");
++  EXPECT_TRUE(parser.effectiveItalic);
++  ChapterHtmlSlimParser::characterData(&parser, "Quoted", 6);
++  ChapterHtmlSlimParser::endElement(&parser, "blockquote");
++  EXPECT_EQ(parser.boxScopeCount, 0);
++  const XML_Char* reset[] = {"class", "excerpt", "style", "border-left: none", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "blockquote", reset);
++  EXPECT_EQ(parser.boxScopeCount, 0);
++  ChapterHtmlSlimParser::endElement(&parser, "blockquote");
++  const XML_Char* right[] = {"dir", "rtl", "style", "border-left: 2px solid; padding: 8em", nullptr};
++  ChapterHtmlSlimParser::startElement(&parser, "div", right);
++  ASSERT_EQ(parser.boxScopeCount, 1);
++  EXPECT_FALSE(parser.effectiveItalic);
++  EXPECT_EQ(parser.boxScopes[0].sides[1].width, 2);
++  EXPECT_FALSE(parser.boxScopes[0].sides[3].visible());
++  ChapterHtmlSlimParser::characterData(&parser, "Quoted", 6);
++  ChapterHtmlSlimParser::endElement(&parser, "div");
++  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
++  EXPECT_EQ(parser.boxScopeCount, 0);
++  ChapterHtmlSlimParser::endElement(&parser, "p");
++}
++
+ }  // namespace
+diff --git a/test/drag_highlight/DragHighlightTest.cpp b/test/drag_highlight/DragHighlightTest.cpp
+index eec6adb..2aa1ba9 100644
+--- a/test/drag_highlight/DragHighlightTest.cpp
++++ b/test/drag_highlight/DragHighlightTest.cpp
+@@ -3,8 +3,102 @@
+ 
+ #include "GfxRenderer.h"
+ #include "util/WordSelectNavigator.h"
++#include "activities/reader/SelectionOrder.h"
++
++namespace {
++struct LayoutRow {
++  bool isRtl;
++  std::vector<uint32_t> offsets;
++  uint16_t wordCount() const { return offsets.size(); }
++  const LayoutRow& getBlockStyle() const { return *this; }
++  struct Range { uint32_t start; };
++  Range wordSourceRange(uint16_t i) const { return {offsets[i]}; }
++};
++
++void checkArabicDrag(bool reverse, bool full) {
++  WordSelectNavigator nav;
++  std::vector<WordSelectNavigator::WordInfo> words;
++  std::string pool;
++  const char* text[] = {"واحد", "اتنين", "تلاتة", "أربعة", "خمسة", "ستة"};
++  for (int row = 0; row < 2; ++row) {
++    const LayoutRow layout{true, {20, 10, 0}};
++    for (auto slot : SelectionOrder(layout)) {
++      WordSelectNavigator::WordInfo word{};
++      word.screenX = 20 + 60 * slot;
++      word.screenY = 20 + 40 * row;
++      word.row = row;
++      word.width = 40;
++      word.isRtl = true;
++      word.pageWordOrdinal = words.size();
++      word.lookupOffset = word.textOffset = pool.size();
++      pool += text[row * 3 + 2 - slot];
++      word.textLen = pool.size() - word.textOffset;
++      pool += '\0';
++      words.push_back(word);
++    }
++  }
++  nav.load(std::move(words), {{20, 0, 3}, {60, 3, 3}}, std::move(pool), false);
++  auto touch = [&](bool end) {
++    bool hit = false;
++    nav.selectWordAtPoint(full ? (end ? 30 : 150) : 90, end ? 65 : 25, 20, &hit);
++    assert(hit);
++  };
++  touch(reverse);
++  assert(nav.beginTouchMultiSelect());
++  if (!reverse && full) {
++    nav.setTouchDragCursorVisible(true);
++    WordSelectNavigator::HighlightSnapshotStorage storage;
++    nav.setHighlightSnapshotStorage(&storage);
++    GfxRenderer frame;
++    int previous = -1;
++    auto drag = [&](int x, int y, int expected) {
++      nav.selectNearestWord(x, y, 20);
++      assert(nav.getCurrentFlatIndex() == expected);
++      if (previous == expected) return;
++      assert(nav.renderHighlightDifferential(frame, 20, previous, expected, true));
++      GfxRenderer clean;
++      nav.renderHighlight(clean, 20, true);
++      assert(frame.pixels == clean.pixels);
++      for (int i = 0; i < 6; ++i) {
++        const auto* word = nav.getWordAt(i);
++        assert(frame.pixels[(word->screenY + 10) * 800 + word->screenX + 20] == (i <= expected));
++      }
++      previous = expected;
++    };
++    drag(150, 25, 0);
++    drag(90, 30, 1);
++    drag(30, 38, 2);
++    drag(30, 49, 2);
++    drag(30, 55, 5);
++    drag(150, 64, 3);
++    drag(90, 65, 4);
++    drag(30, 65, 5);
++    nav.setHighlightSnapshotStorage(nullptr);
++  }
++  touch(!reverse);
++  int a, b;
++  assert(nav.getLookupSelectionRange(a, b));
++  assert(nav.buildPhrase(a, b) == (full ? "واحد اتنين تلاتة أربعة خمسة ستة" : "اتنين تلاتة أربعة خمسة"));
++  assert(nav.getLookupSelectionWordCount() == (full ? 6 : 4));
++}
++
++void checkSelectionOrder() {
++  auto slots = [](const LayoutRow& row) {
++    std::vector<int> result;
++    for (auto i : SelectionOrder(row)) result.push_back(i);
++    return result;
++  };
++  assert(slots({true, {}}).empty());
++  assert(slots({false, {0, 4, 8}}) == std::vector<int>({0, 1, 2}));
++  assert(slots({true, {UINT32_MAX, UINT32_MAX}}) == std::vector<int>({1, 0}));
++  assert(slots({true, {30, 10, 20, 0}}) == std::vector<int>({3, 1, 2, 0}));
++  for (bool reverse : {true, false})
++    for (bool full : {true, false}) checkArabicDrag(reverse, full);
++}
++}  // namespace
+ 
+ int main() {
++  checkSelectionOrder();
+   WordSelectNavigator nav;
+   WordSelectNavigator::HighlightSnapshotStorage storage;
+   nav.setHighlightSnapshotStorage(&storage);
+diff --git a/test/highlight_word_edit/AutoHighlightReleaseTest.cpp b/test/highlight_word_edit/AutoHighlightReleaseTest.cpp
+index 35614af..b5a0ba2 100644
+--- a/test/highlight_word_edit/AutoHighlightReleaseTest.cpp
++++ b/test/highlight_word_edit/AutoHighlightReleaseTest.cpp
+@@ -20,6 +20,7 @@ struct {int getReaderFontId() {return 0;}} SETTINGS;
+ class DictionaryWordSelectActivity {
+  public:
+  struct Navigator {
++  bool isRtl=false;
+   int screenY=760;
+   int heightOr(int h) const {return h;}
+   int getLastFlatIndex(){return 1;}
+@@ -114,3 +115,18 @@ TEST(AutoHighlightRelease, LastLineNeverTurnsAndLeavingMarginRestartsHold) {
+  EXPECT_EQ(view.next,0);
+  EXPECT_EQ(view.action,TextSelectionOverlay::clipAction);
+ }
++
++TEST(AutoHighlightRelease, ArabicFirstRowStaysSelectableAtLeftEdge) {
++  DictionaryWordSelectActivity view;
++  view.navigator.isRtl = true;
++  view.navigator.screenY = 72;
++  view.touchDragReleased_ = false;
++  view.touchDragX_ = 24;
++  view.touchDragY_ = 80;
++  nowMs = 100;
++  view.updateTouchDrag();
++  nowMs = 500;
++  view.updateTouchDrag();
++  EXPECT_EQ(view.previous, 0);
++  EXPECT_EQ(view.touchPageEdgeDirection_, 0);
++}
+diff --git a/test/highlight_word_edit/OnPageMappingTest.cpp b/test/highlight_word_edit/OnPageMappingTest.cpp
+index 47035f9..8dcbeee 100644
+--- a/test/highlight_word_edit/OnPageMappingTest.cpp
++++ b/test/highlight_word_edit/OnPageMappingTest.cpp
+@@ -1,3 +1,4 @@
++#include "activities/reader/SelectionOrder.h"
+ #include <algorithm>
+ #include <atomic>
+ #include <cassert>
+@@ -15,6 +16,8 @@ template<class T> auto makeUniqueNoThrow(size_t n){return std::make_unique<T>(n)
+ struct Rect {int x=0,y=0,width=0,height=0;};
+ struct BlockStyle{bool isRtl=false;};
+ struct TextBlock {
++ struct Source {uint32_t start;bool generated() const{return false;}};
++ Source wordSourceRange(size_t i) const{return {static_cast<uint32_t>(i)};}
+  std::vector<std::string> tokens;std::vector<bool> inserted;
+  size_t wordCount() const{return tokens.size();}
+  const char* wordText(size_t i) const{return tokens[i].c_str();}
