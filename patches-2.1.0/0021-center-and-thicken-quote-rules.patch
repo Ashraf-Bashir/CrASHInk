@@ -1,0 +1,310 @@
+diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
+index 5c8374d..3f4d811 100644
+--- a/lib/Epub/Epub/Section.cpp
++++ b/lib/Epub/Epub/Section.cpp
+@@ -41,7 +41,7 @@ constexpr uint32_t SHAPING_STAMP_BYTES = 7 * sizeof(uint32_t);
+ uint32_t wordLayoutIdentity(const ReaderRenderSpec& spec, const std::string& language) {
+   uint32_t identity = spec.hyphenationEnabled ? Hyphenator::patternIdentity(language) : 0u;
+   // Both style modes now reserve space for unframed quotations.
+-  identity ^= 0x51525433u;
++  identity ^= 0x51525434u;
+   if (spec.focusReadingEnabled) identity ^= FocusReading::LAYOUT_IDENTITY;
+   // Older cached pages added paragraph spacing at explicit HTML line breaks.
+   // Complete and suspended layouts without that setting are unchanged.
+diff --git a/lib/Epub/Epub/blocks/TextBlock.cpp b/lib/Epub/Epub/blocks/TextBlock.cpp
+index d6d5358..0f90053 100644
+--- a/lib/Epub/Epub/blocks/TextBlock.cpp
++++ b/lib/Epub/Epub/blocks/TextBlock.cpp
+@@ -359,8 +359,7 @@ void TextBlock::render(const GfxRenderer& renderer, int fontId, const int x, con
+ }
+ 
+ RuledLineLayout TextBlock::ruledLayout(const GfxRenderer& renderer, int fontId, int requested) const {
+-  RuledLineLayout::Ink ink;
+-  renderOrMeasure(renderer, fontId, 0, 0, true, &ink);
++  const auto ink = inkBounds(renderer, fontId);
+   const int baseFont = resolvedFontId(renderer, fontId);
+   int referenceFont = baseFont;
+   if (numWords && (wordSizesPresent || wordFamilies)) {
+diff --git a/lib/Epub/Epub/blocks/TextBlock.h b/lib/Epub/Epub/blocks/TextBlock.h
+index b807131..d895b47 100644
+--- a/lib/Epub/Epub/blocks/TextBlock.h
++++ b/lib/Epub/Epub/blocks/TextBlock.h
+@@ -151,6 +151,11 @@ class TextBlock final : public Block {
+   int maxLineHeight(const GfxRenderer& renderer, int fontId) const;
+   int resolvedFontId(const GfxRenderer& renderer, int fontId) const;
+   void render(const GfxRenderer& renderer, int fontId, int x, int y, bool foregroundBlack = true) const;
++  RuledLineLayout::Ink inkBounds(const GfxRenderer& renderer, int fontId) const {
++    RuledLineLayout::Ink ink;
++    renderOrMeasure(renderer, fontId, 0, 0, true, &ink);
++    return ink;
++  }
+   RuledLineLayout ruledLayout(const GfxRenderer& renderer, int fontId, int requested) const;
+ 
+  private:
+diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
+index a02309d..2a0fcb3 100644
+--- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
++++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
+@@ -687,11 +687,13 @@ BlockStyle ChapterHtmlSlimParser::pushBlockStyle(const BlockStyle& own, const Cs
+   return accumulated;
+ }
+ 
+-void ChapterHtmlSlimParser::noteContent(const int top, const int bottom) {
++void ChapterHtmlSlimParser::noteContent(const int top, const int bottom, int inkTop, int inkBottom) {
+   for (size_t i = 0; i < boxScopeCount; ++i) {
+     auto& box = boxScopes[i];
+-    if (box.top < 0) box.top = static_cast<int16_t>(top);
+-    box.bottom = static_cast<int16_t>(std::max<int>(box.bottom, bottom));
++    const bool ink = box.quoteRule && inkBottom > inkTop;
++    const int first = ink ? std::max(0, inkTop) : top;
++    if (box.top < 0 || (ink && first < box.top)) box.top = static_cast<int16_t>(first);
++    box.bottom = static_cast<int16_t>(std::max<int>(box.bottom, ink ? inkBottom : bottom));
+   }
+ }
+ 
+@@ -732,12 +734,13 @@ void ChapterHtmlSlimParser::openBoxScope(BlockStyle& ownStyle, const CssStyle& c
+     // Keep the text column centered even before auto direction resolves.
+     // The rule has the same breathing room on its outer and inner sides.
+     const int available = std::max(0, viewportWidth - parent.leftInset() - parent.rightInset());
+-    const int limit = std::clamp(available / 180, 1, 3);
++    box.quoteRule = true;
++    const int stroke = std::clamp(available / 90, 2, 4);
+     const int gap = std::clamp(available / 36, 3, 14);
+     int width = 0;
+     for (auto& side : box.sides) {
+       if (!side.visible()) continue;
+-      side.width = std::min<int>(side.width, limit);
++      side.width = static_cast<uint8_t>(stroke);
+       width = std::max<int>(width, side.width);
+     }
+     if (available < 2 * (2 * gap + width) + 8) return;
+@@ -761,8 +764,9 @@ void ChapterHtmlSlimParser::openBoxScope(BlockStyle& ownStyle, const CssStyle& c
+     pad(ownStyle.paddingBottom, box.sides[2]);
+     pad(ownStyle.paddingLeft, box.sides[3]);
+   }
+-  box.padTop = ownStyle.paddingTop;
+-  box.padBottom = ownStyle.paddingBottom;
++  // Keep the text layout intact. Publisher padding can be asymmetric.
++  box.padTop = readerRule ? 0 : ownStyle.paddingTop;
++  box.padBottom = readerRule ? 0 : ownStyle.paddingBottom;
+   boxScopes[boxScopeCount++] = box;
+ }
+ 
+@@ -5863,7 +5867,20 @@ void ChapterHtmlSlimParser::addLineToPage(std::shared_ptr<TextBlock> line, const
+   pendingFootnotes.erase(pendingFootnotes.begin(), footnoteIt);
+ 
+   markCurrentPageFromCurrentTextBlock();
+-  noteContent(currentPageNextY, currentPageNextY + lineHeight);
++  // Match PageLine's drawing origin, including ruled offsets and compression.
++  // Leave ordinary frames and rows containing images on their layout bounds.
++  int inkTop = 0, inkBottom = 0;
++  if (boxScopeCount && !line->isEmpty() && lineImages.empty()) {
++    for (size_t i = 0; i < boxScopeCount; ++i) {
++      if (!boxScopes[i].quoteRule) continue;
++      const auto ink = line->inkBounds(renderer, fontId);
++      const int origin = currentPageNextY + lineHeight - textHeight + line->getBlockStyle().ruledTextOffset;
++      inkTop = origin + ink.top;
++      inkBottom = origin + ink.bottom;
++      break;
++    }
++  }
++  noteContent(currentPageNextY, currentPageNextY + lineHeight, inkTop, inkBottom);
+   currentPageNextY += lineHeight;
+ }
+ 
+diff --git a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
+index 694984b..b99e897 100644
+--- a/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
++++ b/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.h
+@@ -230,7 +230,7 @@ class ChapterHtmlSlimParser {
+     int16_t left = 0, right = 0, padTop = 0, padBottom = 0;
+     CssBorderSide sides[4];
+     bool shaded = false, continued = false;
+-    bool resolveQuoteSide = false;
++    bool resolveQuoteSide = false, quoteRule = false;
+     void orientQuoteRule(bool rtl) {
+       if (sides[rtl ? 3 : 1].visible()) std::swap(sides[1], sides[3]);
+       resolveQuoteSide = false;
+@@ -241,7 +241,7 @@ class ChapterHtmlSlimParser {
+   // Bounded parser-owned state; no extra allocation per open container.
+   std::array<BoxScope, MAX_BOX_SCOPES> boxScopes{};
+   size_t boxScopeCount = 0;
+-  void noteContent(int top, int bottom);
++  void noteContent(int top, int bottom, int inkTop = 0, int inkBottom = 0);
+   void openBoxScope(BlockStyle& style, const CssStyle& css, bool quote = false);
+   void closeBoxScope();
+   void emitBoxSegment(const BoxScope& box, bool closing);
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 424a79b..c5e603f 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -4697,7 +4697,7 @@ void EpubReaderActivity::loop() {
+     return;
+   }
+ 
+-  const auto side = readerButtonShortcuts.update(mappedInput, mappedInput.buttonSampleTime());
++  const auto side = readerButtonShortcuts.update(mappedInput, mappedInput.buttonSampleTime(), rtlBook);
+   if (ReaderButtonShortcuts::shouldConsume(side, mappedInput)) {
+     if (side.triggered) {
+       if (side.longPress) {
+@@ -4711,6 +4711,12 @@ void EpubReaderActivity::loop() {
+       switch (side.action) {
+         case CrossPointSettings::SIDE_PREVIOUS_CHAPTER:
+         case CrossPointSettings::SIDE_NEXT_CHAPTER: {
++          // The RTL front holds are already logical chapter actions.
++          if (side.front && rtlBook) {
++            const bool forward = side.action == CrossPointSettings::SIDE_NEXT_CHAPTER;
++            if (!handleEndOfBookPageTurn(forward)) jumpChapterGroup(forward);
++            break;
++          }
+           const bool next = (side.action == CrossPointSettings::SIDE_NEXT_CHAPTER) != rtlBook;
+           if (handleEndOfBookPageTurn(next)) break;
+           clearPendingManualPageTurns();
+@@ -4855,6 +4861,31 @@ void EpubReaderActivity::loop() {
+   requestManualPageTurn(!prevTriggered, pageTurnSource);
+ }
+ 
++void EpubReaderActivity::jumpChapterGroup(bool forward) {
++  if (!epub) return;
++  int firstSpineIndex = currentSpineIndex;
++  int lastSpineIndex = currentSpineIndex;
++  epub->resolveChapterGroupRange(currentSpineIndex, firstSpineIndex, lastSpineIndex);
++  int targetSpine = forward ? lastSpineIndex + 1 : firstSpineIndex - 1;
++  if (!forward && targetSpine >= 0) {
++    int previousChapterFirstSpineIndex = targetSpine;
++    int previousChapterLastSpineIndex = targetSpine;
++    epub->resolveChapterGroupRange(targetSpine, previousChapterFirstSpineIndex, previousChapterLastSpineIndex);
++    targetSpine = previousChapterFirstSpineIndex;
++  }
++  if (activeFootnotePreview || targetSpine < 0 || targetSpine >= epub->getSpineItemsCount()) return;
++  clearPendingManualPageTurns();
++  {
++    RenderLock lock(*this);
++    retainBrowseOriginOnDisk = false;
++    nextPageNumber = 0;
++    currentSpineIndex = targetSpine;
++    section.reset();
++  }
++  armReadingPaceWarmup("chapter_jump");
++  requestUpdate();
++}
++
+ bool EpubReaderActivity::handleTwoFingerSwipeAction(const CrossPointSettings::TWO_FINGER_SWIPE_ACTION action) {
+   if (!epub) return false;
+ 
+@@ -4879,28 +4910,7 @@ bool EpubReaderActivity::handleTwoFingerSwipeAction(const CrossPointSettings::TW
+     case CrossPointSettings::TWO_FINGER_SWIPE_NEXT_CHAPTER:
+     case CrossPointSettings::TWO_FINGER_SWIPE_PREVIOUS_CHAPTER: {
+       const bool next = action == CrossPointSettings::TWO_FINGER_SWIPE_NEXT_CHAPTER;
+-      const int direction = next != ReaderUtils::isRtlBookLanguage(epub->getLanguage()) ? 1 : -1;
+-      int firstSpineIndex = currentSpineIndex;
+-      int lastSpineIndex = currentSpineIndex;
+-      epub->resolveChapterGroupRange(currentSpineIndex, firstSpineIndex, lastSpineIndex);
+-      int targetSpine = direction > 0 ? lastSpineIndex + 1 : firstSpineIndex - 1;
+-      if (direction < 0 && targetSpine >= 0) {
+-        int previousChapterFirstSpineIndex = targetSpine;
+-        int previousChapterLastSpineIndex = targetSpine;
+-        epub->resolveChapterGroupRange(targetSpine, previousChapterFirstSpineIndex, previousChapterLastSpineIndex);
+-        targetSpine = previousChapterFirstSpineIndex;
+-      }
+-      if (activeFootnotePreview || targetSpine < 0 || targetSpine >= epub->getSpineItemsCount()) return true;
+-      clearPendingManualPageTurns();
+-      {
+-        RenderLock lock(*this);
+-        retainBrowseOriginOnDisk = false;
+-        nextPageNumber = 0;
+-        currentSpineIndex = targetSpine;
+-        section.reset();
+-      }
+-      armReadingPaceWarmup("two_finger_chapter");
+-      requestUpdate();
++      jumpChapterGroup(next != ReaderUtils::isRtlBookLanguage(epub->getLanguage()));
+       return true;
+     }
+     default:
+diff --git a/src/activities/reader/EpubReaderActivity.h b/src/activities/reader/EpubReaderActivity.h
+index b8927ce..14a6418 100644
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -640,6 +640,7 @@ class EpubReaderActivity final : public Activity {
+   int currentImageAheadPage = -1;
+   int futureImageAheadPage = 0;
+   void stopIndexAhead();
++  void jumpChapterGroup(bool forward);
+   void moveToNextIndexChunk(bool forward = true);
+   int fullChapterCheckedSpine = -1;
+   int preparedNextSpineIndex = -1;
+diff --git a/src/activities/reader/ReaderButtonShortcuts.h b/src/activities/reader/ReaderButtonShortcuts.h
+index fc63824..d3185ef 100644
+--- a/src/activities/reader/ReaderButtonShortcuts.h
++++ b/src/activities/reader/ReaderButtonShortcuts.h
+@@ -36,15 +36,20 @@ class ReaderButtonShortcuts {
+            !input.hasInjectedRelease(MappedInputManager::Button::Left);
+   }
+ 
+-  Result update(MappedInputManager& input, const unsigned long now) {
++  Result update(MappedInputManager& input, const unsigned long now, bool rtlChapters = false) {
+     Result upResult = updateOne(input, MappedInputManager::Button::Up, true, up_, now, SETTINGS.sideButtonUpShort,
+                                 SETTINGS.sideButtonUpLong, SETTINGS.sideButtonUpDouble);
+     Result downResult = updateOne(input, MappedInputManager::Button::Down, false, down_, now,
+                                   SETTINGS.sideButtonDownShort, SETTINGS.sideButtonDownLong, SETTINGS.sideButtonDownDouble);
++    // Bind before updateOne so IGNORE cannot turn a page on the press edge.
++    const uint8_t leftHold = rtlChapters ? static_cast<uint8_t>(CrossPointSettings::SIDE_NEXT_CHAPTER)
++                                         : SETTINGS.frontButtonLeftLong;
++    const uint8_t rightHold = rtlChapters ? static_cast<uint8_t>(CrossPointSettings::SIDE_PREVIOUS_CHAPTER)
++                                          : SETTINGS.frontButtonRightLong;
+     Result leftResult = updateOne(input, MappedInputManager::Button::Left, true, left_, now,
+-                                  CrossPointSettings::PREVIOUS_PAGE, SETTINGS.frontButtonLeftLong);
++                                  CrossPointSettings::PREVIOUS_PAGE, leftHold);
+     Result rightResult = updateOne(input, MappedInputManager::Button::Right, false, right_, now,
+-                                   CrossPointSettings::PAGE_TURN, SETTINGS.frontButtonRightLong);
++                                   CrossPointSettings::PAGE_TURN, rightHold);
+     leftResult.front = rightResult.front = true;
+     if (leftResult.triggered) return leftResult;
+     if (rightResult.triggered) return rightResult;
+diff --git a/test/reader_button_double/ReaderButtonDoubleTest.cpp b/test/reader_button_double/ReaderButtonDoubleTest.cpp
+index c453cfb..f4ba600 100644
+--- a/test/reader_button_double/ReaderButtonDoubleTest.cpp
++++ b/test/reader_button_double/ReaderButtonDoubleTest.cpp
+@@ -1,7 +1,7 @@
+ #include <cassert>
+ #include <cstdint>
+ #include <array>
+-struct CrossPointSettings {enum:uint8_t{IGNORE=0,PAGE_TURN=1,PREVIOUS_PAGE=31,OTHER=50};};
++struct CrossPointSettings {enum:uint8_t{IGNORE=0,PAGE_TURN=1,PREVIOUS_PAGE=31,OTHER=50,SIDE_PREVIOUS_CHAPTER=64,SIDE_NEXT_CHAPTER=65};};
+ struct {uint8_t sideButtonUpShort=1,sideButtonUpLong=0,sideButtonUpDouble=31;
+  uint8_t sideButtonDownShort=1,sideButtonDownLong=0,sideButtonDownDouble=31;
+  uint8_t frontButtonLeftLong=0,frontButtonRightLong=0;} SETTINGS;
+@@ -15,7 +15,31 @@ struct MappedInputManager {
+  void frame(Button b,bool down,bool pressed=false,bool released=false){press={};release={};held[(int)b]=down;press[(int)b]=pressed;release[(int)b]=released;}
+ };
+ #include "ReaderButtonShortcutsUnderTest.h"
+-int main(){for(auto button:{MappedInputManager::Button::Up,MappedInputManager::Button::Down}) {
++int main(){
++ for(auto button:{MappedInputManager::Button::Left,MappedInputManager::Button::Right}){
++  const bool left=button==MappedInputManager::Button::Left;
++  ReaderButtonShortcuts tracker;
++  MappedInputManager input;
++  input.frame(button,true,true);
++  assert(!tracker.update(input,10,true).triggered);
++  input.frame(button,true);
++  assert(!tracker.update(input,9+ReaderUtils::SKIP_HOLD_MS,true).triggered);
++  auto hold=tracker.update(input,10+ReaderUtils::SKIP_HOLD_MS,true);
++  assert(hold.triggered&&hold.front&&hold.longPress);
++  assert(hold.action==(left?CrossPointSettings::SIDE_NEXT_CHAPTER:CrossPointSettings::SIDE_PREVIOUS_CHAPTER));
++  assert(!tracker.update(input,900,true).triggered);
++  input.frame(button,false,false,true);
++  assert(!tracker.update(input,910,true).triggered);
++  input.frame(button,true,true);
++  assert(!tracker.update(input,1000,true).triggered);
++  input.frame(button,false,false,true);
++  auto tap=tracker.update(input,1050,true);
++  assert(tap.triggered&&!tap.longPress&&tap.front);
++  assert(tap.action==(left?CrossPointSettings::PREVIOUS_PAGE:CrossPointSettings::PAGE_TURN));
++  input.frame(button,true,true);
++  assert(tracker.update(input,1100).triggered);
++ }
++ for(auto button:{MappedInputManager::Button::Up,MappedInputManager::Button::Down}) {
+  // Second press begins inside 300ms, but release lands beyond the old deadline.
+  ReaderButtonShortcuts tracker;MappedInputManager input;
+  input.frame(button,true,true);assert(!tracker.update(input,10).triggered);
