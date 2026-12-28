@@ -1,0 +1,275 @@
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 65ae42a..67cb546 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -4697,7 +4697,7 @@ void EpubReaderActivity::loop() {
+     return;
+   }
+ 
+-  const auto side = readerButtonShortcuts.update(mappedInput, mappedInput.buttonSampleTime(), rtlBook);
++  const auto side = readerButtonShortcuts.updateReadingKeys(mappedInput, mappedInput.buttonSampleTime(), rtlBook);
+   if (ReaderButtonShortcuts::shouldConsume(side, mappedInput)) {
+     if (side.triggered) {
+       if (side.longPress) {
+@@ -4707,71 +4707,10 @@ void EpubReaderActivity::loop() {
+         else
+           mappedInput.suppressNextSideRelease(side.up ? MappedInputManager::Button::Up
+                                                       : MappedInputManager::Button::Down);
+-      }
+-      switch (side.action) {
+-        case CrossPointSettings::SIDE_PREVIOUS_CHAPTER:
+-        case CrossPointSettings::SIDE_NEXT_CHAPTER: {
+-          // Both button pairs already carry logical RTL chapter actions.
+-          // Skip the LTR side shortcut that only rewinds to page zero.
+-          if (rtlBook && side.longPress) {
+-            const bool forward = side.action == CrossPointSettings::SIDE_NEXT_CHAPTER;
+-            if (!handleEndOfBookPageTurn(forward)) jumpChapterGroup(forward);
+-            break;
+-          }
+-          const bool next = (side.action == CrossPointSettings::SIDE_NEXT_CHAPTER) != rtlBook;
+-          if (handleEndOfBookPageTurn(next)) break;
+-          clearPendingManualPageTurns();
+-          if (!next && isAtBookStart()) break;
+-          if (isBrowsingAhead() && next && currentSpineIndex + 1 >= epub->getSpineItemsCount()) break;
+-          if (!side.front && !next && section && section->currentPage > 0) {
+-            RenderLock lock(*this);
+-            retainBrowseOriginOnDisk = false;
+-            section->currentPage = 0;
+-          } else {
+-            RenderLock lock(*this);
+-            retainBrowseOriginOnDisk = false;
+-            nextPageNumber = 0;
+-            if (next)
+-              currentSpineIndex++;
+-            else if (currentSpineIndex > 0)
+-              currentSpineIndex--;
+-            section.reset();
+-          }
+-          requestUpdate();
+-          break;
+-        }
+-        case CrossPointSettings::SIDE_INCREASE_FONT:
+-        case CrossPointSettings::SIDE_DECREASE_FONT:
+-          if (ReaderUtils::changeReaderFontSizeWithFeedback(renderer,
+-                                                            side.action == CrossPointSettings::SIDE_INCREASE_FONT))
+-            reindexCurrentSection();
+-          break;
+-        case CrossPointSettings::SIDE_ROTATE_COUNTERCLOCKWISE:
+-        case CrossPointSettings::SIDE_ROTATE_CLOCKWISE:
+-          applyOrientation(ReaderUtils::rotatedOrientation(SETTINGS.orientation,
+-                                                           side.action == CrossPointSettings::SIDE_ROTATE_CLOCKWISE));
+-          requestUpdate();
+-          break;
+-        case CrossPointSettings::SIDE_ROTATE_FLIP:
+-          applyOrientation(ReaderUtils::flippedOrientation(SETTINGS.orientation));
+-          requestUpdate();
+-          break;
+-        case CrossPointSettings::IGNORE:
+-          break;
+-        default: {
+-          auto action = static_cast<CrossPointSettings::SHORT_PWRBTN>(side.action);
+-          if (side.front && rtlBook) {
+-            if (action == CrossPointSettings::PAGE_TURN)
+-              action = CrossPointSettings::PREVIOUS_PAGE;
+-            else if (action == CrossPointSettings::PREVIOUS_PAGE)
+-              action = CrossPointSettings::PAGE_TURN;
+-          }
+-          if (action == CrossPointSettings::QUICK_LOCK)
+-            handleGlobalPowerButtonAction(action, ReaderButtonShortcuts::quickLockTrigger(side));
+-          else if (!handleShortcutAction(action))
+-            handleGlobalPowerButtonAction(action);
+-          break;
+-        }
++        const bool forward = side.action == CrossPointSettings::SIDE_NEXT_CHAPTER;
++        if (!handleEndOfBookPageTurn(forward)) moveToNextIndexChunk(forward);
++      } else {
++        requestManualPageTurn(side.action == CrossPointSettings::PAGE_TURN, side.front ? "front" : "side");
+       }
+     }
+     if (!side.triggered) drainPendingManualPageTurn();
+diff --git a/src/activities/reader/ReaderButtonShortcuts.h b/src/activities/reader/ReaderButtonShortcuts.h
+index 9dea4b7..addbcca 100644
+--- a/src/activities/reader/ReaderButtonShortcuts.h
++++ b/src/activities/reader/ReaderButtonShortcuts.h
+@@ -36,27 +36,40 @@ class ReaderButtonShortcuts {
+            !input.hasInjectedRelease(MappedInputManager::Button::Left);
+   }
+ 
+-  Result update(MappedInputManager& input, const unsigned long now, bool rtlChapters = false) {
+-    // X4 Pro GPIO0 (left) and GPIO7 (right) arrive as Up and Down.
+-    // Bind before classifying presses so even a saved IGNORE waits for release.
+-    const auto mapped = [rtlChapters](uint8_t normal, uint8_t rtl) { return rtlChapters ? rtl : normal; };
+-    Result upResult = updateOne(input, MappedInputManager::Button::Up, true, up_, now,
+-                                mapped(SETTINGS.sideButtonUpShort, CrossPointSettings::PAGE_TURN),
+-                                mapped(SETTINGS.sideButtonUpLong, CrossPointSettings::SIDE_NEXT_CHAPTER),
+-                                SETTINGS.sideButtonUpDouble);
++  // The X4 Pro's physical left/right pair reports Up/Down. Share a click
++  // window across the pair, but keep the actual held key for direction and
++  // release suppression. Chords injected by the input layer stay independent.
++  Result updateReadingKeys(MappedInputManager& input, unsigned long now, bool rtl) {
++    using Key = MappedInputManager::Button;
++    if (input.hasInjectedRelease(Key::Right) || input.hasInjectedRelease(Key::Left)) return {};
++    if (!up_.tracking) {
++      if (input.wasPressed(Key::Up)) readingKey_ = Key::Up;
++      else if (input.wasPressed(Key::Down)) readingKey_ = Key::Down;
++      else if (input.wasPressed(Key::Left)) readingKey_ = Key::Left;
++      else if (input.wasPressed(Key::Right)) readingKey_ = Key::Right;
++    }
++    const bool left = readingKey_ == Key::Up || readingKey_ == Key::Left;
++    const bool forward = left == rtl;
++    const uint8_t hold = forward ? CrossPointSettings::SIDE_NEXT_CHAPTER : CrossPointSettings::SIDE_PREVIOUS_CHAPTER;
++    auto result = updateOne(input, readingKey_, left, up_, now, CrossPointSettings::PAGE_TURN, hold,
++                            CrossPointSettings::PREVIOUS_PAGE);
++    if (!result.triggered && up_.pending && !up_.tracking) {
++      result = expirePending(up_, left, now);
++      result.consumed = true;
++    }
++    result.front = readingKey_ == Key::Left || readingKey_ == Key::Right;
++    return result;
++  }
++
++  Result update(MappedInputManager& input, const unsigned long now) {
++    Result upResult = updateOne(input, MappedInputManager::Button::Up, true, up_, now, SETTINGS.sideButtonUpShort,
++                                SETTINGS.sideButtonUpLong, SETTINGS.sideButtonUpDouble);
+     Result downResult = updateOne(input, MappedInputManager::Button::Down, false, down_, now,
+-                                  mapped(SETTINGS.sideButtonDownShort, CrossPointSettings::PREVIOUS_PAGE),
+-                                  mapped(SETTINGS.sideButtonDownLong, CrossPointSettings::SIDE_PREVIOUS_CHAPTER),
+-                                  SETTINGS.sideButtonDownDouble);
+-    // Bind before updateOne so IGNORE cannot turn a page on the press edge.
+-    const uint8_t leftHold = rtlChapters ? static_cast<uint8_t>(CrossPointSettings::SIDE_NEXT_CHAPTER)
+-                                         : SETTINGS.frontButtonLeftLong;
+-    const uint8_t rightHold = rtlChapters ? static_cast<uint8_t>(CrossPointSettings::SIDE_PREVIOUS_CHAPTER)
+-                                          : SETTINGS.frontButtonRightLong;
++                                  SETTINGS.sideButtonDownShort, SETTINGS.sideButtonDownLong, SETTINGS.sideButtonDownDouble);
+     Result leftResult = updateOne(input, MappedInputManager::Button::Left, true, left_, now,
+-                                  CrossPointSettings::PREVIOUS_PAGE, leftHold);
++                                  CrossPointSettings::PREVIOUS_PAGE, SETTINGS.frontButtonLeftLong);
+     Result rightResult = updateOne(input, MappedInputManager::Button::Right, false, right_, now,
+-                                   CrossPointSettings::PAGE_TURN, rightHold);
++                                   CrossPointSettings::PAGE_TURN, SETTINGS.frontButtonRightLong);
+     leftResult.front = rightResult.front = true;
+     if (leftResult.triggered) return leftResult;
+     if (rightResult.triggered) return rightResult;
+@@ -80,6 +93,7 @@ class ReaderButtonShortcuts {
+     unsigned long pendingAt = 0;
+     uint8_t pendingAction = CrossPointSettings::IGNORE;
+   };
++  MappedInputManager::Button readingKey_ = MappedInputManager::Button::Up;
+   ButtonState up_;
+   ButtonState down_;
+   ButtonState left_;
+diff --git a/src/activities/reader/TxtReaderActivity.cpp b/src/activities/reader/TxtReaderActivity.cpp
+index fa14706..0e3549c 100644
+--- a/src/activities/reader/TxtReaderActivity.cpp
++++ b/src/activities/reader/TxtReaderActivity.cpp
+@@ -307,7 +307,7 @@ void TxtReaderActivity::loop() {
+     return;
+   }
+ 
+-  const auto side = readerButtonShortcuts.update(mappedInput, mappedInput.buttonSampleTime());
++  const auto side = readerButtonShortcuts.updateReadingKeys(mappedInput, mappedInput.buttonSampleTime(), false);
+   if (ReaderButtonShortcuts::shouldConsume(side, mappedInput)) {
+     if (side.triggered) {
+       if (side.longPress) {
+diff --git a/src/activities/reader/XtcReaderActivity.cpp b/src/activities/reader/XtcReaderActivity.cpp
+index 4c00ffd..9adb984 100644
+--- a/src/activities/reader/XtcReaderActivity.cpp
++++ b/src/activities/reader/XtcReaderActivity.cpp
+@@ -379,7 +379,7 @@ void XtcReaderActivity::loop() {
+     return;
+   }
+ 
+-  const auto side = readerButtonShortcuts.update(mappedInput, mappedInput.buttonSampleTime());
++  const auto side = readerButtonShortcuts.updateReadingKeys(mappedInput, mappedInput.buttonSampleTime(), false);
+   if (ReaderButtonShortcuts::shouldConsume(side, mappedInput)) {
+     if (side.triggered) {
+       if (side.longPress) {
+diff --git a/test/reader_button_double/ReaderButtonDoubleTest.cpp b/test/reader_button_double/ReaderButtonDoubleTest.cpp
+index 98b55ab..074bad1 100644
+--- a/test/reader_button_double/ReaderButtonDoubleTest.cpp
++++ b/test/reader_button_double/ReaderButtonDoubleTest.cpp
+@@ -16,52 +16,38 @@ struct MappedInputManager {
+ };
+ #include "ReaderButtonShortcutsUnderTest.h"
+ int main(){
+- // X4 Pro has no GPIO Left/Right. Exercise the actual Up/Down path.
+- SETTINGS.sideButtonUpDouble=SETTINGS.sideButtonDownDouble=CrossPointSettings::IGNORE;
+- for(auto button:{MappedInputManager::Button::Up,MappedInputManager::Button::Down}){
+-  const bool left=button==MappedInputManager::Button::Up;
+-  ReaderButtonShortcuts keys;
+-  MappedInputManager input;
+-  input.frame(button,true,true);
+-  assert(!keys.update(input,1,true).triggered);
+-  input.frame(button,true);
+-  assert(!keys.update(input,600,true).triggered);
+-  auto hold=keys.update(input,601,true);
+-  assert(hold.triggered&&hold.longPress&&!hold.front&&hold.up==left);
+-  assert(hold.action==(left?CrossPointSettings::SIDE_NEXT_CHAPTER:CrossPointSettings::SIDE_PREVIOUS_CHAPTER));
+-  assert(!keys.update(input,800,true).triggered);
+-  input.frame(button,false,false,true);
+-  assert(!keys.update(input,810,true).triggered);
+-  input.frame(button,true,true);
+-  assert(!keys.update(input,1000,true).triggered);
+-  input.frame(button,false,false,true);
+-  auto tap=keys.update(input,1070,true);
+-  assert(tap.triggered&&!tap.longPress&&!tap.front);
+-  assert(tap.action==(left?CrossPointSettings::PAGE_TURN:CrossPointSettings::PREVIOUS_PAGE));
+- }
+- SETTINGS.sideButtonUpDouble=SETTINGS.sideButtonDownDouble=CrossPointSettings::PREVIOUS_PAGE;
+- for(auto button:{MappedInputManager::Button::Left,MappedInputManager::Button::Right}){
+-  const bool left=button==MappedInputManager::Button::Left;
+-  ReaderButtonShortcuts tracker;
+-  MappedInputManager input;
+-  input.frame(button,true,true);
+-  assert(!tracker.update(input,10,true).triggered);
+-  input.frame(button,true);
+-  assert(!tracker.update(input,9+ReaderUtils::SKIP_HOLD_MS,true).triggered);
+-  auto hold=tracker.update(input,10+ReaderUtils::SKIP_HOLD_MS,true);
+-  assert(hold.triggered&&hold.front&&hold.longPress);
+-  assert(hold.action==(left?CrossPointSettings::SIDE_NEXT_CHAPTER:CrossPointSettings::SIDE_PREVIOUS_CHAPTER));
+-  assert(!tracker.update(input,900,true).triggered);
+-  input.frame(button,false,false,true);
+-  assert(!tracker.update(input,910,true).triggered);
+-  input.frame(button,true,true);
+-  assert(!tracker.update(input,1000,true).triggered);
+-  input.frame(button,false,false,true);
+-  auto tap=tracker.update(input,1050,true);
+-  assert(tap.triggered&&!tap.longPress&&tap.front);
+-  assert(tap.action==(left?CrossPointSettings::PREVIOUS_PAGE:CrossPointSettings::PAGE_TURN));
+-  input.frame(button,true,true);
+-  assert(tracker.update(input,1100).triggered);
++ using Key = MappedInputManager::Button;
++ using C = CrossPointSettings;
++ for (bool rtl : {false,true}) for (auto key : {Key::Up,Key::Down,Key::Left,Key::Right}) {
++   const bool left = key == Key::Up || key == Key::Left;
++   ReaderButtonShortcuts keys;
++   MappedInputManager input;
++   auto sample = [&](Key k, unsigned long t, bool held, bool press=false, bool release=false) {
++     input.frame(k,held,press,release);
++     return keys.updateReadingKeys(input,t,rtl);
++   };
++   assert(!sample(key,10,true,true).triggered);
++   assert(!sample(key,50,false,false,true).triggered);
++   assert(!sample(key,349,false).triggered);
++   auto single = sample(key,350,false);
++   assert(single.triggered && single.action == C::PAGE_TURN && !single.longPress);
++   assert(!sample(key,351,false).triggered);
++   for (auto second : {key,left ? Key::Down : Key::Up}) {
++     assert(!sample(key,400,true,true).triggered);
++     assert(!sample(key,450,false,false,true).triggered);
++     assert(!sample(second,700,true,true).triggered);
++     auto twice = sample(second,800,false,false,true);
++     assert(twice.triggered && !twice.longPress && twice.action == C::PREVIOUS_PAGE);
++     assert(!sample(second,1200,false).triggered);
++   }
++   assert(!sample(key,1300,true,true).triggered);
++   assert(!sample(key,1899,true).triggered);
++   auto hold = sample(key,1900,true);
++   assert(hold.triggered && hold.longPress && hold.up == left);
++   assert(hold.action == (left == rtl ? C::SIDE_NEXT_CHAPTER : C::SIDE_PREVIOUS_CHAPTER));
++   assert(!sample(key,2100,true).triggered);
++   assert(!sample(key,2200,false,false,true).triggered);
++   assert(!sample(key,2600,false).triggered);
+  }
+  for(auto button:{MappedInputManager::Button::Up,MappedInputManager::Button::Down}) {
+  // Second press begins inside 300ms, but release lands beyond the old deadline.
