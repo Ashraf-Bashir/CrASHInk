@@ -1,6 +1,6 @@
 ## RTL footnote popup
 
-- Preserve the note’s inherited direction and use a stable base direction when wrapping, measuring and drawing the popup body. Right-align Arabic notes without reversing embedded English or changing LTR notes.
+- Preserve the note’s inherited direction and use a stable base direction when wrapping, measuring and drawing the popup body. Right-align Arabic notes without reversing embedded English or changing LTR notes. Mirror the pager controls for RTL notes: left next, right previous; keep the page counter LTR.
 
 ## Mixed-direction bracket mirroring
 

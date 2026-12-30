@@ -29,7 +29,7 @@ series are independent and unchanged.
 | 0024 | Visual-order clipping ribbons and drag sampling (requires SDK 0004; integrates prior RTL and input patches) |
 | 0025 | Mixed-direction MiniBidi bracket and token ordering (new bidi engine domain, after final layout cache patches) |
 | 0026 | Complete reading profile persistence and restore across typography, image, and border settings |
-| 0027 | Footnote extraction direction, right-aligned RTL popup and stable mixed-language wrapping |
+| 0027 | Footnote extraction direction, right-aligned RTL popup and stable mixed-language wrapping and directional pager |
 | SDK 0001 | Grayscale display |
 | SDK 0002 | Authenticated HTTPS |
 | SDK 0003 | Text anti-aliasing and X4 Pro refresh behavior |
