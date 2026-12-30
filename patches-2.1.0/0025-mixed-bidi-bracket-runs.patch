@@ -1,8 +1,57 @@
 diff --git a/lib/Epub/Epub/ParsedText.cpp b/lib/Epub/Epub/ParsedText.cpp
-index 83a9a62..98d289c 100644
+index 83a9a62..bf8760f 100644
 --- a/lib/Epub/Epub/ParsedText.cpp
 +++ b/lib/Epub/Epub/ParsedText.cpp
-@@ -1977,8 +1977,30 @@ bool ParsedText::extractLine(Arena& scratchArena, const size_t breakIndex, const
+@@ -66,6 +66,25 @@ uint32_t lastCodepoint(const std::string_view word) {
+   return 0;
+ }
+ 
++// Line-local bidi cannot resolve a paired bracket split over two lines.
++// Keep compact parenthesized LTR technical terms intact on RTL pages when
++// they fit a full line; words larger than the viewport still have fallbacks.
++bool compactBracketedLtrToken(const std::string_view word) {
++  if (word.size() < 3) return false;
++  const char open = word.front();
++  const char close = word.back();
++  if (!((open == '(' && close == ')') || (open == '[' && close == ']') ||
++        (open == '{' && close == '}'))) return false;
++  bool hasLatin = false;
++  for (size_t i = 1; i + 1 < word.size(); ++i) {
++    const unsigned char c = word[i];
++    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) hasLatin = true;
++    else if (!((c >= '0' && c <= '9') || c == '-' || c == '_' ||
++               c == '.' || c == '/' || c == '+' || c == ':')) return false;
++  }
++  return hasLatin;
++}
++
+ bool containsSoftHyphen(const std::string& word) { return word.find(SOFT_HYPHEN_UTF8) != std::string::npos; }
+ 
+ bool isNoBreakBeforeCjkPunctuation(const uint32_t cp) {
+@@ -826,7 +845,10 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
+     guideDotBeforeNextToken = true;
+   }
+ 
+-  if (auto breakOffsets = cjkCharacterBreakByteOffsets(word); !breakOffsets.empty()) {
++  const bool keepBracketedTerm = (blockStyle.isRtl || (!blockStyle.directionDefined && hasRtlWord)) &&
++                                  compactBracketedLtrToken(word);
++  if (auto breakOffsets = keepBracketedTerm ? std::vector<size_t>{} : cjkCharacterBreakByteOffsets(word);
++      !breakOffsets.empty()) {
+     // CJK-heavy paragraphs can push hundreds of tiny tokens quickly when CSS toggles
+     // inline styles. Reserve once up front to avoid repeated vector growth reallocations.
+     reserveTokenCapacity(breakOffsets.size() + 1);
+@@ -1560,7 +1582,9 @@ bool ParsedText::computeHyphenatedLineBreaks(const GfxRenderer& renderer, const
+       const int availableWidth = effectivePageWidth - lineWidth - spacing;
+       const bool allowFallbackBreaks = isFirstWord;  // Only for first word on line
+ 
+-      if (availableWidth > 0 && (hyphenationEnabled || isFirstWord) &&
++      const bool keepBracketedTerm = blockStyle.isRtl && !isFirstWord &&
++                                     wordWidths[currentIndex] <= pageWidth && compactBracketedLtrToken(words[currentIndex]);
++      if (!keepBracketedTerm && availableWidth > 0 && (hyphenationEnabled || isFirstWord) &&
+           hyphenateWordAtIndex(currentIndex, availableWidth, renderer, wordFontId(renderer, fontId, currentIndex),
+                                wordWidths, allowFallbackBreaks)) {
+         // Prefix now fits; append it to this line and move to next line
+@@ -1977,8 +2001,30 @@ bool ParsedText::extractLine(Arena& scratchArena, const size_t breakIndex, const
  
    visualOrderScratch.clear();
    visualOrderScratch.reserve(lineWordCount);
@@ -34,7 +83,7 @@ index 83a9a62..98d289c 100644
    if (hasBidiObject) {
      for (size_t i = 0; i < lineWordCount; ++i) {
        if (words[lastBreakAt + i][0] == '\x01') lineWords[i] = std::move(words[lastBreakAt + i]);
-@@ -2048,8 +2070,10 @@ bool ParsedText::extractLine(Arena& scratchArena, const size_t breakIndex, const
+@@ -2048,8 +2094,10 @@ bool ParsedText::extractLine(Arena& scratchArena, const size_t breakIndex, const
          guideDotBefore = forwardAdjacent && lineGuideDotBefore[currSrc];
        }
        reorderedContinuesScratch.push_back(continues);
@@ -47,7 +96,7 @@ index 83a9a62..98d289c 100644
          const auto prev = visualOrderScratch[i - 1];
          noSpace = (prev + 1 == src && noSpaceBeforeVec[lastBreakAt + src]) ||
                    (src + 1 == prev && noSpaceBeforeVec[lastBreakAt + prev]);
-@@ -2257,7 +2281,11 @@ bool ParsedText::extractLine(Arena& scratchArena, const size_t breakIndex, const
+@@ -2257,7 +2305,11 @@ bool ParsedText::extractLine(Arena& scratchArena, const size_t breakIndex, const
                                                               boundary, wordIsRtl, characterSpacing)))
                       : 0;
  
@@ -61,7 +110,7 @@ index 83a9a62..98d289c 100644
        const auto dir = wordIsRtl ? BidiUtils::BidiBaseDir::RTL : BidiUtils::BidiBaseDir::LTR;
        auto& form = displayForms[outWords.size()];
 diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
-index 3f4d811..5d923d9 100644
+index 3f4d811..bae0743 100644
 --- a/lib/Epub/Epub/Section.cpp
 +++ b/lib/Epub/Epub/Section.cpp
 @@ -30,11 +30,11 @@ namespace {
@@ -69,12 +118,12 @@ index 3f4d811..5d923d9 100644
  
  // Skip 134 (0x86), used for suspended sections during ornament testing.
 -constexpr uint8_t SECTION_FILE_VERSION = 138;
-+constexpr uint8_t SECTION_FILE_VERSION = 140;
++constexpr uint8_t SECTION_FILE_VERSION = 141;
  // Suspended incremental build: valid pages plus LUTs and a parse-watermark trailer.
  // Change this with layout or payload changes so stale partial pages cannot resume
  // under a different layout contract.
 -constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xA4;
-+constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xA6;
++constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xA7;
  constexpr uint32_t SHAPING_STAMP_MAGIC = 0x31524853;  // "SHR1"
  constexpr uint32_t SHAPING_STAMP_BYTES = 7 * sizeof(uint32_t);
  
@@ -221,7 +270,7 @@ index 466375c..8985286 100644
  
  }  // namespace BidiUtils
 diff --git a/lib/MiniBidi/minibidi.c b/lib/MiniBidi/minibidi.c
-index c14c92b..d3aa03d 100644
+index c14c92b..b515b3e 100644
 --- a/lib/MiniBidi/minibidi.c
 +++ b/lib/MiniBidi/minibidi.c
 @@ -810,8 +810,14 @@ int do_bidi(bool autodir, int paragraphLevel, bidi_char* line, int count) {
@@ -241,6 +290,31 @@ index c14c92b..d3aa03d 100644
        }
      }
  #undef BRACKET_STACK
+@@ -887,6 +893,14 @@ int do_bidi(bool autodir, int paragraphLevel, bidi_char* line, int count) {
+     }
+   }
+ 
++  /* ── L4: mirror characters in RTL runs ──
++   * levels[] stays in logical order while L2 permutes line[]. Mirror
++   * each character using its own resolved level before permuting it.
++   * Doing L4 afterwards with logical-position levels can turn
++   * (Agency) into )Agency) in a mixed-direction line. */
++  for (i = 0; i < count; i++)
++    if (levels[i] & 1) line[i].wc = mirror(line[i].wc);
++
+   /* ── L2: reverse from highest level down to lowest odd ── */
+   uchar max_level = (uchar)paragraphLevel, min_odd = 255;
+   for (i = 0; i < count; i++) {
+@@ -895,9 +909,5 @@ int do_bidi(bool autodir, int paragraphLevel, bidi_char* line, int count) {
+   }
+   for (int level = max_level; level >= (int)min_odd; level--) flip_runs(line, levels, level, count);
+ 
+-  /* ── L4: mirror characters in RTL runs ── */
+-  for (i = 0; i < count; i++)
+-    if (levels[i] & 1) line[i].wc = mirror(line[i].wc);
+-
+   return paragraphLevel;
+ }
 diff --git a/test/chapter_html_slim_parser/ParserLinkStubs.cpp b/test/chapter_html_slim_parser/ParserLinkStubs.cpp
 index f56abb6..99169a9 100644
 --- a/test/chapter_html_slim_parser/ParserLinkStubs.cpp
@@ -255,11 +329,60 @@ index f56abb6..99169a9 100644
    order.resize(words.size());
    for (size_t index = 0; index < words.size(); ++index) order[index] = static_cast<uint16_t>(index);
    return true;
+diff --git a/test/korean_line_breaking/KoreanLineBreakingTest.cpp b/test/korean_line_breaking/KoreanLineBreakingTest.cpp
+index 4d7d7ed..deb11fe 100644
+--- a/test/korean_line_breaking/KoreanLineBreakingTest.cpp
++++ b/test/korean_line_breaking/KoreanLineBreakingTest.cpp
+@@ -479,3 +479,30 @@ TEST(EpubJustification, GuideDotsStayCenteredAroundGermanQuotes) {
+   }));
+   EXPECT_GE(lines, 2u);
+ }
++
++TEST(ArabicLineBreaking, CompactBracketedLtrTermsWrapWholeWhenTheyFit) {
++  // At 104px the Arabic first word + space + "(Meta-" fit but the entire
++  // parenthesized token doesn't. The term must instead move to a new line.
++  for (const bool hyphenation : {false, true}) {
++    GfxRenderer renderer;
++    BlockStyle style;
++    style.alignment = CssTextAlign::Right;
++    style.textIndentDefined = true;
++    style.directionDefined = true;
++    style.isRtl = true;
++    ParsedText text(false, false, hyphenation, false, false, 0, style);
++    text.addWord("عربي", EpdFontFamily::REGULAR);
++    text.addWord("(Meta-Tools)", EpdFontFamily::REGULAR);
++    text.addWord("نص", EpdFontFamily::REGULAR);
++    std::vector<std::vector<std::string>> lines;
++    ASSERT_TRUE(text.layoutAndExtractLines(renderer, 0, 104, [&](std::shared_ptr<TextBlock> block, uint32_t, uint32_t) {
++      auto& words = lines.emplace_back();
++      for (uint16_t i = 0; i < block->wordCount(); ++i) {
++        words.emplace_back(block->wordText(i));
++        if (words.back() == "(Meta-Tools)" && block->displayForm(i))
++          EXPECT_STREQ(block->displayForm(i), "(Meta-Tools)");
++      }
++    }));
++    EXPECT_EQ(lines, (std::vector<std::vector<std::string>>{{"عربي"}, {"(Meta-Tools)"}, {"نص"}}));
++  }
++}
+diff --git a/test/korean_line_breaking/stubs/GfxRenderer.h b/test/korean_line_breaking/stubs/GfxRenderer.h
+index 5d74cd9..e0eccdd 100644
+--- a/test/korean_line_breaking/stubs/GfxRenderer.h
++++ b/test/korean_line_breaking/stubs/GfxRenderer.h
+@@ -14,6 +14,9 @@ class GfxRenderer {
+  public:
+   enum RenderMode { BW };
+   RenderMode getRenderMode() const { return BW; }
++  struct TextInkScope {
++    TextInkScope(const GfxRenderer&, uint8_t) {}
++  };
+   struct ShapingMemoScope {
+     explicit ShapingMemoScope(bool) {}
+   };
 diff --git a/test/minibidi_arabic/MiniBidiArabicTest.cpp b/test/minibidi_arabic/MiniBidiArabicTest.cpp
-index 2215b29..77367a4 100644
+index 2215b29..ec14784 100644
 --- a/test/minibidi_arabic/MiniBidiArabicTest.cpp
 +++ b/test/minibidi_arabic/MiniBidiArabicTest.cpp
-@@ -252,3 +252,65 @@ TEST(TransparentMark, LettersAndLatinMarksAreNot) {
+@@ -252,3 +252,88 @@ TEST(TransparentMark, LettersAndLatinMarksAreNot) {
    EXPECT_FALSE(BidiUtils::isTransparentMark(0x0661));  // Arabic-Indic digit
    EXPECT_FALSE(BidiUtils::isTransparentMark('a'));
  }
@@ -324,4 +447,27 @@ index 2215b29..77367a4 100644
 +  ASSERT_TRUE(BidiUtils::computeVisualWordOrder(logical, true, order, &attached, nullptr, 0, &forms));
 +  EXPECT_EQ(order, (std::vector<uint16_t>{3, 1, 2, 0}));
 +  EXPECT_TRUE(forms.empty() || (forms[1].empty() && forms[2].empty()));
++}
++
++// Unequal RTL runs around an English bracketed term make logical and
++// visual level positions differ. The mirrored bracket must follow the
++// resolved level of its own character, never that of the old array slot.
++TEST(MixedBidi, BracketMirroringFollowsCharacterThroughReordering) {
++  const CP logical{0x0628, ' ', '(', 'A', 'g', 'e', 'n', 'c', 'y', ')',
++                   ' ', 0x0628, 0x0627};
++  EXPECT_EQ(shapeVisual(logical),
++            (CP{0xFE8E, 0xFE91, ' ', '(', 'A', 'g', 'e', 'n', 'c', 'y', ')', ' ', 0xFE8F}));
++  std::vector<uint16_t> order;
++  std::vector<std::string> forms;
++  ASSERT_TRUE(BidiUtils::computeVisualWordOrder({"ب", "(Agency)", "با"}, true, order,
++                                                nullptr, nullptr, 0, &forms));
++  EXPECT_EQ(order, (std::vector<uint16_t>{2, 1, 0}));
++  EXPECT_TRUE(forms.empty() || forms[1] == "(Agency)");
++}
++
++TEST(MixedBidi, NestedEnglishBracketsWithinRtlParentheses) {
++  const CP logical{'(', 0x0628, ' ', '(', 'A', 'g', 'e', 'n', 'c', 'y', ')',
++                   ' ', 0x0628, 0x0627, ')'};
++  EXPECT_EQ(shapeVisual(logical),
++            (CP{'(', 0xFE8E, 0xFE91, ' ', '(', 'A', 'g', 'e', 'n', 'c', 'y', ')', ' ', 0xFE8F, ')'}));
 +}

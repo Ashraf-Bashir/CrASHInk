@@ -1,0 +1,272 @@
+--- a/lib/Epub/Epub/FootnoteText.cpp
++++ b/lib/Epub/Epub/FootnoteText.cpp
+@@ -7,6 +7,7 @@
+ #include <expat.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <bitset>
+ #include <string_view>
+ #include <utility>
+@@ -117,6 +118,7 @@
+   bool hasVerifiedNoteType() const { return verifiedNoteType; }
+   std::string text;
+   std::string reciprocalHref;
++  FootnoteText::Direction direction = FootnoteText::Direction::Auto;
+ 
+  private:
+   Mode mode;
+@@ -126,6 +128,7 @@
+   size_t scanned = 0;
+   int depth = 0, note = 0, group = 0, capture = 0, hidden = 0, backlink = 0, superscript = 0;
+   std::bitset<MaxDepth + 1> blocks;
++  std::array<FootnoteText::Direction, MaxDepth + 1> inheritedDirections{};
+   bool done = false, invalid = false, verifiedNoteType = false, pendingSpace = false;
+ 
+   void stop() {
+@@ -148,7 +151,15 @@
+       return;
+     }
+     ++p.depth;
+-    if (p.depth <= MaxDepth) p.blocks.set(p.depth, isBlock(tag));
++    if (p.depth <= MaxDepth) {
++      p.blocks.set(p.depth, isBlock(tag));
++      using Direction = FootnoteText::Direction;
++      const auto dir = attr(attrs, "dir");
++      p.inheritedDirections[p.depth] = dir == "rtl" ? Direction::Rtl
++                                       : dir == "ltr" ? Direction::Ltr
++                                       : dir == "auto" ? Direction::Auto
++                                                       : p.inheritedDirections[p.depth - 1];
++    }
+     if (!p.group && isNoteGroup(attrs)) p.group = p.depth;
+     if (!p.note && (isNote(attrs) || (p.group && tag == "li"))) p.note = p.depth;
+     if (!p.hidden && (tag == "script" || tag == "style" || hasToken(attr(attrs, "aria-hidden"), "true"))) {
+@@ -176,6 +187,7 @@
+           }
+         }
+       }
++      p.direction = p.inheritedDirections[std::min(p.capture, MaxDepth)];
+     }
+     if (!p.capture) return;
+     if (isBlock(tag) || tag == "br") p.pendingSpace = true;
+@@ -223,7 +235,7 @@
+ };
+ }  // namespace
+ 
+-std::string FootnoteText::read(const Epub& epub, const int sourceSpine, const std::string& href) {
++std::string FootnoteText::read(const Epub& epub, const int sourceSpine, const std::string& href, Direction* direction) {
+   if (sourceSpine < 0 || sourceSpine >= epub.getSpineItemsCount()) return {};
+   const auto hash = href.find('#');
+   if (hash == std::string::npos || hash + 1 == href.size()) return {};
+@@ -234,13 +246,18 @@
+ 
+   std::string body;
+   std::string reciprocalId;
++  Direction noteDirection = Direction::Auto;
+   {
+     Scanner target(Scanner::Mode::Target, anchor);
+     if (!epub.readItemContentsToStream(targetFile, target, ChunkBytes, Epub::StreamEarlyStop::Probe) ||
+         !target.found() || target.text.empty()) {
+       return {};
+     }
+-    if (target.hasVerifiedNoteType()) return std::move(target.text);
++    noteDirection = target.direction;
++    if (target.hasVerifiedNoteType()) {
++      if (direction) *direction = noteDirection;
++      return std::move(target.text);
++    }
+     body = std::move(target.text);
+     const auto reciprocalHash = target.reciprocalHref.find('#');
+     if (reciprocalHash != std::string::npos && resolve(targetFile, target.reciprocalHref) == sourceFile) {
+@@ -254,5 +271,6 @@
+   if (!epub.readItemContentsToStream(sourceFile, reference, ChunkBytes, Epub::StreamEarlyStop::Probe) || !reference.found()) {
+     return {};
+   }
++  if (direction) *direction = noteDirection;
+   return body;
+ }
+--- a/lib/Epub/Epub/FootnoteText.h
++++ b/lib/Epub/Epub/FootnoteText.h
+@@ -1,11 +1,14 @@
+ #pragma once
+ 
++#include <cstdint>
+ #include <string>
+ 
+ class Epub;
+ 
+ namespace FootnoteText {
++enum class Direction : int8_t { Auto, Ltr, Rtl };
++
+ // Returns only evidence-backed notes. Ordinary internal navigation is handled
+ // by the caller when this returns empty. Call with exclusive access to EPUB IO.
+-std::string read(const Epub& epub, int sourceSpine, const std::string& href);
++std::string read(const Epub& epub, int sourceSpine, const std::string& href, Direction* direction = nullptr);
+ }  // namespace FootnoteText
+--- a/lib/GfxRenderer/GfxRenderer.cpp
++++ b/lib/GfxRenderer/GfxRenderer.cpp
+@@ -3015,13 +3015,14 @@
+ bool GfxRenderer::supportsAsyncGrayscaleBase() const { return !fadingFix && display.supportsAsyncGrayscaleBase(); }
+ 
+ std::string GfxRenderer::truncatedText(const int fontId, const char* text, const int maxWidth,
+-                                       const EpdFontFamily::Style style) const {
++                                       const EpdFontFamily::Style style,
++                                       const BidiUtils::BidiBaseDir baseDir) const {
+   if (!text || maxWidth <= 0) return "";
+ 
+   std::string item = text;
+   // U+2026 HORIZONTAL ELLIPSIS (UTF-8: 0xE2 0x80 0xA6)
+   const char* ellipsis = "\xe2\x80\xa6";
+-  int textWidth = getTextWidth(fontId, item.c_str(), style);
++  int textWidth = getTextWidth(fontId, item.c_str(), style, baseDir);
+   if (textWidth <= maxWidth) {
+     // Text fits, return as is
+     return item;
+@@ -3050,7 +3051,7 @@
+   while (low < high) {
+     const size_t mid = low + (high - low + 1) / 2;
+     setCandidate(mid);
+-    if (getTextWidth(fontId, candidate.c_str(), style) < maxWidth) {
++    if (getTextWidth(fontId, candidate.c_str(), style, baseDir) < maxWidth) {
+       low = mid;
+     } else {
+       high = mid - 1;
+@@ -3062,7 +3063,8 @@
+ }
+ 
+ std::vector<std::string> GfxRenderer::wrappedText(const int fontId, const char* text, const int maxWidth,
+-                                                  const int maxLines, const EpdFontFamily::Style style) const {
++                                                  const int maxLines, const EpdFontFamily::Style style,
++                                                  const BidiUtils::BidiBaseDir baseDir) const {
+   std::vector<std::string> lines;
+ 
+   if (!text || maxWidth <= 0 || maxLines <= 0) return lines;
+@@ -3075,7 +3077,7 @@
+       // Last available line: combine any word already started on this line with
+       // the rest of the text, then let truncatedText fit it with an ellipsis.
+       std::string lastContent = currentLine.empty() ? remaining : currentLine + " " + remaining;
+-      lines.push_back(truncatedText(fontId, lastContent.c_str(), maxWidth, style));
++      lines.push_back(truncatedText(fontId, lastContent.c_str(), maxWidth, style, baseDir));
+       return lines;
+     }
+ 
+@@ -3093,7 +3095,7 @@
+ 
+     std::string testLine = currentLine.empty() ? word : currentLine + " " + word;
+ 
+-    if (getTextWidth(fontId, testLine.c_str(), style) <= maxWidth) {
++    if (getTextWidth(fontId, testLine.c_str(), style, baseDir) <= maxWidth) {
+       currentLine = testLine;
+     } else {
+       if (!currentLine.empty()) {
+@@ -3101,8 +3103,8 @@
+         // If the carried-over word itself exceeds maxWidth, truncate it and
+         // push it as a complete line immediately — storing it in currentLine
+         // would allow a subsequent short word to be appended after the ellipsis.
+-        if (getTextWidth(fontId, word.c_str(), style) > maxWidth) {
+-          lines.push_back(truncatedText(fontId, word.c_str(), maxWidth, style));
++        if (getTextWidth(fontId, word.c_str(), style, baseDir) > maxWidth) {
++          lines.push_back(truncatedText(fontId, word.c_str(), maxWidth, style, baseDir));
+           currentLine.clear();
+           if (static_cast<int>(lines.size()) >= maxLines) return lines;
+         } else {
+@@ -3112,7 +3114,7 @@
+         // Single word wider than maxWidth: truncate and stop to avoid complicated
+         // splitting rules (different between languages). Results in an aesthetically
+         // pleasing end.
+-        lines.push_back(truncatedText(fontId, word.c_str(), maxWidth, style));
++        lines.push_back(truncatedText(fontId, word.c_str(), maxWidth, style, baseDir));
+         return lines;
+       }
+     }
+--- a/lib/GfxRenderer/GfxRenderer.h
++++ b/lib/GfxRenderer/GfxRenderer.h
+@@ -625,12 +625,14 @@
+     return id ? id : fallbackId;
+   }
+   std::string truncatedText(int fontId, const char* text, int maxWidth,
+-                            EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
++                            EpdFontFamily::Style style = EpdFontFamily::REGULAR,
++                            BidiUtils::BidiBaseDir baseDir = BidiUtils::BidiBaseDir::AUTO) const;
+   /// Word-wrap \p text into at most \p maxLines lines, each no wider than
+   /// \p maxWidth pixels. Overflowing words and excess lines are UTF-8-safely
+   /// truncated with an ellipsis (U+2026).
+   std::vector<std::string> wrappedText(int fontId, const char* text, int maxWidth, int maxLines,
+-                                       EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
++                                       EpdFontFamily::Style style = EpdFontFamily::REGULAR,
++                                       BidiUtils::BidiBaseDir baseDir = BidiUtils::BidiBaseDir::AUTO) const;
+ 
+   // Helper for drawing rotated text (90 degrees clockwise, for side buttons)
+   void drawTextRotated90CW(int fontId, int x, int y, const char* text, bool black = true,
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -11250,10 +11250,11 @@
+     stopIndexAhead();
+     const uint32_t previousLoans = renderer.frameBufferLoanCount();
+     std::string body;
++    auto noteDirection = FootnoteText::Direction::Auto;
+     {
+       // ZIP inflate borrows the display bytes; the physical page does not change.
+       GfxRenderer::FrameBufferLoan loan(renderer);
+-      body = FootnoteText::read(*epub, currentSpineIndex, href);
++      body = FootnoteText::read(*epub, currentSpineIndex, href, &noteDirection);
+     }
+     invalidatePageBufferAfterBuild(previousLoans);
+     if (body.empty() || pageBufferStale.load(std::memory_order_relaxed)) return false;
+@@ -11269,7 +11270,15 @@
+     popup->font = renderer.filenameFontId(UI_10_FONT_ID);
+     popup->lineHeight = std::max(1, renderer.getLineHeight(popup->font)) + 3;
+     popup->titleHeight = std::max(1, renderer.getLineHeight(UI_10_FONT_ID)) + 5;
+-    popup->lines = renderer.wrappedText(popup->font, body.c_str(), width - FootnotePopupPadding * 2, FootnotePopupMaxLines);
++    // A wrapped line can start with an embedded English title or a number.
++    // Keep the source paragraph's base direction for every visual line.
++    const bool bodyRtl = noteDirection == FootnoteText::Direction::Rtl ||
++                         (noteDirection == FootnoteText::Direction::Auto &&
++                          BidiUtils::detectParagraphLevel(
++                              body.c_str(), ReaderUtils::isRtlBookLanguage(epub->getLanguage()) ? 1 : 0) == 1);
++    popup->bodyDirection = bodyRtl ? BidiUtils::BidiBaseDir::RTL : BidiUtils::BidiBaseDir::LTR;
++    popup->lines = renderer.wrappedText(popup->font, body.c_str(), width - FootnotePopupPadding * 2,
++                                        FootnotePopupMaxLines, EpdFontFamily::REGULAR, popup->bodyDirection);
+     if (popup->lines.empty()) return false;
+     const int maxHeight = std::min<int>(safe.height * 2 / 5, 245);
+     const int chromeRows = FootnotePopupPadding * 2 + popup->titleHeight;
+@@ -11357,7 +11366,13 @@
+   y += popup.titleHeight;
+   const auto end = std::min(popup.lines.size(), popup.firstLine + popup.rows);
+   for (size_t i = popup.firstLine; i < end; ++i) {
+-    renderer.drawText(popup.font, x, y, popup.lines[i].c_str());
++    const char* line = popup.lines[i].c_str();
++    const int lineX = popup.bodyDirection == BidiUtils::BidiBaseDir::RTL
++                          ? std::max(x, box.x + box.width - FootnotePopupPadding -
++                                            renderer.getTextWidth(popup.font, line, EpdFontFamily::REGULAR,
++                                                                  popup.bodyDirection))
++                          : x;
++    renderer.drawText(popup.font, lineX, y, line, true, EpdFontFamily::REGULAR, popup.bodyDirection);
+     y += popup.lineHeight;
+   }
+   if (popup.hasPager) {
+--- a/src/activities/reader/EpubReaderActivity.h
++++ b/src/activities/reader/EpubReaderActivity.h
+@@ -433,6 +433,7 @@
+     int font = 0;
+     int lineHeight = 0;
+     int titleHeight = 0;
++    BidiUtils::BidiBaseDir bodyDirection = BidiUtils::BidiBaseDir::LTR;
+     bool hasPager = false;
+   };
+   std::unique_ptr<FootnotePopup> footnotePopup;
+--- a/src/simulator/FootnotePopupSmokeTest.cpp
++++ b/src/simulator/FootnotePopupSmokeTest.cpp
+@@ -105,6 +105,12 @@
+                 "linked note opened the full-page fallback");
+         if (!reader->footnotePopup) return false;
+         const auto& popup = *reader->footnotePopup;
++        if (const char* expected = std::getenv("CROSSINK_SIMULATOR_FOOTNOTE_DIRECTION")) {
++          const std::string_view direction(expected);
++          require((direction == "rtl" && popup.bodyDirection == BidiUtils::BidiBaseDir::RTL) ||
++                      (direction == "ltr" && popup.bodyDirection == BidiUtils::BidiBaseDir::LTR),
++                  "wrong paragraph direction for the footnote body");
++        }
+         if (const char* expected = std::getenv("CROSSINK_SIMULATOR_FOOTNOTE_TEXT")) {
+           std::string body;
+           for (const auto& line : popup.lines) {

@@ -1,3 +1,15 @@
+## RTL footnote popup
+
+- Preserve the note’s inherited direction and use a stable base direction when wrapping, measuring and drawing the popup body. Right-align Arabic notes without reversing embedded English or changing LTR notes.
+
+## Mixed-direction bracket mirroring
+
+- Mirror individual brackets using their resolved character levels before visual reordering; fixes nested English parentheticals in Arabic text. Refresh stale layout caches. Keep compact bracketed English technical terms intact on RTL lines when they fit the full available width; preserve normal English hyphenation and unavoidable long-word splitting.
+
+## Battery analysis graph
+
+- Connect recorded battery-level points across hour boundaries and logging gaps, using the observed timestamps and thinner bridges for unmeasured periods. Keep usage estimates unchanged and stop the graph at the last available sample.
+
 ## Reading profiles and RTL punctuation
 
 - Persist and restore complete named reading profiles, including alignment, antialiasing and font-specific raster preferences, reading-page borders, image appearance, and layout controls. Older profiles retain their original scope.

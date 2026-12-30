@@ -1518,10 +1518,10 @@ index 6881d7f59c15e4b2206733c3dc425a69629f8549..74633925fe28a45bec041e9756e5237c
  #if FREEINK_DEVICE_PICCO
 diff --git a/src/activities/home/PowerActivity.cpp b/src/activities/home/PowerActivity.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..946acb752f71a16d30b7c46819a50b8bc11b749b
+index 0000000000000000000000000000000000000000..0875fcf2df0f613f6cb21f9070afa443a7be8fff
 --- /dev/null
 +++ b/src/activities/home/PowerActivity.cpp
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,177 @@
 +#include "PowerActivity.h"
 +#include "util/BatteryDiagnosticLog.h"
 +#include "fontIds.h"
@@ -1642,13 +1642,21 @@ index 0000000000000000000000000000000000000000..946acb752f71a16d30b7c46819a50b8b
 +    text(X(i),290,s,1);
 +  }
 +  renderer.fillRect(X(a),Y(275),X(b+1)-X(a),Y(8),true);
++  int priorX=0,priorY=0,priorHour=-1;
++  day.forEachPlotPoint([&](uint32_t seconds,float level,int hour) {
++    const int x=62+(w-82)*seconds/86400u, y=levelY(level);
++    if(priorHour>=0 && (x!=priorX || y!=priorY)) {
++      // Always join observed points; a thinner connection spans unmeasured
++      // periods without implying that their consumption is attributable.
++      const bool gap=hour>priorHour+1 || day.hours[hour].gap || day.hours[priorHour].gap;
++      const int width=gap?2:((hour>=a && hour<=b)?4:3);
++      renderer.drawLine(priorX,priorY,x,y,width,true);
++    }
++    renderer.fillRect(x-2,y-2,5,5,true);
++    priorX=x;priorY=y;priorHour=hour;
++  });
 +  for(int i=0;i<24;i++) {
-+    const auto& u=day.hours[i];
-+    if(u.first<0) continue;
-+    const int x=X(i), x2=X(i+1);
-+    if(!u.gap) renderer.drawLine(x,levelY(u.first),x2,levelY(u.last),i>=a&&i<=b?4:2,true);
-+    renderer.fillRect(x-2,levelY(u.first)-2,5,5,true);
-+    if(u.charging) text((x+x2)/2,101,"+",1);
++    if(day.hours[i].charging) text((X(i)+X(i+1))/2,101,"+",1);
 +  }
 +  const char* tabs[]={"Hour","Range","Day"};
 +  for(int i=0;i<3;i++) {
@@ -1793,10 +1801,10 @@ index 0000000000000000000000000000000000000000..90cba307948c00877ad75daa9c480756
 +} // namespace PowerHistory
 diff --git a/src/util/PowerHistory.h b/src/util/PowerHistory.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f5a6a0c737e5e55b64a2a0ef5d423227367d99a
+index 0000000000000000000000000000000000000000..6d0fb6224e55b9c9c5af7a9ec25cd99aea9f6beb
 --- /dev/null
 +++ b/src/util/PowerHistory.h
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,147 @@
 +#pragma once
 +#include <algorithm>
 +#include <cstdint>
@@ -1843,8 +1851,19 @@ index 0000000000000000000000000000000000000000..4f5a6a0c737e5e55b64a2a0ef5d42322
 +    return n;
 +  }
 +};
++// Plot time/value endpoints separately from consumption attribution. A logging gap
++// must suppress consumption estimates, not erase the observed battery levels.
++struct PlotHour {
++  float first=-1,last=-1;
++  uint16_t firstSecond=0,lastSecond=0;
++  void observe(uint16_t second, float level) {
++    if(first<0 || second<=firstSecond) {first=level;firstSecond=second;}
++    if(last<0 || second>=lastSecond) {last=level;lastSecond=second;}
++  }
++};
 +struct Day {
 +  Usage hours[24]{};
++  PlotHour plotHours[24]{};
 +  uint32_t start=0;
 +  Point prev{};
 +  Usage range(int a,int b) const {
@@ -1863,9 +1882,24 @@ index 0000000000000000000000000000000000000000..4f5a6a0c737e5e55b64a2a0ef5d42322
 +    }
 +    return u;
 +  }
++  // Emit chronological plot vertices (at most two per hour), including lone samples.
++  // Equal boundary vertices may be shared by adjacent hours; the renderer joins them.
++  template<class Draw> void forEachPlotPoint(Draw&& draw) const {
++    for(int i=0;i<24;i++) {
++      const auto& h=plotHours[i];
++      if(h.first<0) continue;
++      draw(i*3600u+h.firstSecond,h.first,i);
++      if(h.firstSecond!=h.lastSecond || h.first!=h.last)
++        draw(i*3600u+h.lastSecond,h.last,i);
++    }
++  }
 +  void feed(Point p) {
 +    Point a=prev;
 +    prev=p.valid()?p:Point{};
++    if(prev.time && p.time>=start && p.time-start<86400u) {
++      const auto offset=p.time-start;
++      plotHours[offset/3600].observe(offset%3600,p.level);
++    }
 +    if(!prev.time || !a.time || p.time<a.time || p.time<start || a.time>=start+86400) return;
 +    const bool sleep=a.kind==Sleep && (p.flags&Deep);
 +    const bool gap=(!sleep && ((p.flags&Boot) || a.kind==Sleep || p.time-a.time>600));
@@ -1890,7 +1924,10 @@ index 0000000000000000000000000000000000000000..4f5a6a0c737e5e55b64a2a0ef5d42322
 +      } else {
 +        const bool divided=t!=a.time || end!=p.time;
 +        hours[i].add(a.kind,begin,finish,end-t,usb,a.flags&Radio,divided);
-+
++        // Keep measured/interpolated hour boundaries, without extending past a
++        // real observation or inventing any samples inside an unmeasured gap.
++        plotHours[i].observe(t-(start+i*3600u),begin);
++        plotHours[i].observe(end-(start+i*3600u),finish);
 +      }
 +      t=end;
 +    } while(t<t1);
@@ -1917,15 +1954,16 @@ index 0000000000000000000000000000000000000000..4f5a6a0c737e5e55b64a2a0ef5d42322
 +} // namespace PowerHistory
 diff --git a/test/power_history/PowerHistoryTest.cpp b/test/power_history/PowerHistoryTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..90105777f0f1a7075e46e2c37584e1e1900b92f6
+index 0000000000000000000000000000000000000000..9caf4173f9f3c52cf6bb62f1a77d09ae226e19a0
 --- /dev/null
 +++ b/test/power_history/PowerHistoryTest.cpp
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,69 @@
 +#include "util/PowerHistory.h"
 +#include <gtest/gtest.h>
 +#include <cassert>
 +#include <cstdio>
 +#include <cmath>
++#include <vector>
 +using namespace PowerHistory;
 +Point point(unsigned t,int level,int kind,int f=0) {
 +  Point p{t,(uint8_t)level,(uint8_t)kind,(uint8_t)f,0};p.check=p.checksum();return p;
@@ -1949,4 +1987,43 @@ index 0000000000000000000000000000000000000000..90105777f0f1a7075e46e2c37584e1e1
 +  d.feed(point(92999,0,Home));EXPECT_TRUE(d.hours[1].total==8);
 +  Day n;n.start=86400;n.feed(point(171000,55,Sleep));n.feed(point(178200,51,Home,Boot|Deep));EXPECT_TRUE(n.hours[23].total==1);
 +  EXPECT_TRUE(identify("EpubReader",true)==Reader && identify("ReadestSync",false)==Readest);
++}
++
++TEST(PowerHistoryTest, PlotConnectsSamplesAcrossMissingHoursWithoutInventingUsage) {
++  Day d;d.start=86400;
++  d.feed(point(d.start+20*3600+120,95,Reader));
++  d.feed(point(d.start+20*3600+240,94,Reader));
++  d.feed(point(d.start+22*3600+60,91,Home,Boot));
++  d.feed(point(d.start+22*3600+120,90,Home));
++  struct Vertex {uint32_t second;float level;};
++  std::vector<Vertex> vertices;
++  d.forEachPlotPoint([&](uint32_t second,float level,int){vertices.push_back({second,level});});
++  ASSERT_EQ(vertices.size(),4u);
++  EXPECT_EQ(vertices[0].second,20*3600u+120);
++  EXPECT_EQ(vertices[1].level,94);
++  EXPECT_EQ(vertices[2].second,22*3600u+60);
++  EXPECT_EQ(vertices[2].level,91);
++  EXPECT_EQ(vertices[3].second,22*3600u+120);
++  EXPECT_EQ(vertices[3].level,90);
++  EXPECT_TRUE(d.hours[21].gap);
++  EXPECT_EQ(d.range(0,23).total,2);
++  EXPECT_EQ(d.range(0,23).seconds,180u);
++}
++TEST(PowerHistoryTest, PlotKeepsSingleSampleAndClipsMeasuredSleepAtMidnight) {
++  Day single;single.start=86400;
++  single.feed(point(single.start+900,61,Home));
++  unsigned count=0;
++  single.forEachPlotPoint([&](uint32_t second,float level,int){
++    ++count;EXPECT_EQ(second,900u);EXPECT_EQ(level,61);
++  });
++  EXPECT_EQ(count,1u);
++  EXPECT_EQ(single.range(0,23).total,0);
++  Day sleep;sleep.start=86400;
++  sleep.feed(point(82800,88,Sleep));
++  sleep.feed(point(90000,80,Reader,Boot|Deep));
++  EXPECT_EQ(sleep.plotHours[0].firstSecond,0);
++  EXPECT_EQ(sleep.plotHours[0].first,84);
++  EXPECT_EQ(sleep.plotHours[0].lastSecond,3600);
++  EXPECT_EQ(sleep.plotHours[0].last,80);
++  EXPECT_EQ(sleep.range(0,23).total,4);
 +}
