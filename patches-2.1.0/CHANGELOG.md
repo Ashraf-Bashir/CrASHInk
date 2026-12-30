@@ -1,3 +1,8 @@
+## Reading profiles and RTL punctuation
+
+- Persist and restore complete named reading profiles, including alignment, antialiasing and font-specific raster preferences, reading-page borders, image appearance, and layout controls. Older profiles retain their original scope.
+- Resolve punctuation on contiguous embedded LTR tokens using the paragraph’s bidi context, without modifying logical text or source clipping coordinates. Rebuild stale cached section layouts.
+
 ## Embedded English in RTL paragraphs
 
 - Preserve left-to-right English multiword terms and visible hyphens inside brackets in Arabic text. Respect attached layout tokens, reverse visual adjacency without adding false gaps, and invalidate stale section layouts. Regression tests cover the reported split term and bracketed phrases.
