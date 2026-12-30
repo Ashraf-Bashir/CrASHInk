@@ -1,0 +1,760 @@
+diff --git a/lib/hal/HalGPIO.cpp b/lib/hal/HalGPIO.cpp
+index 1b1b3e4..2dc2dd3 100644
+--- a/lib/hal/HalGPIO.cpp
++++ b/lib/hal/HalGPIO.cpp
+@@ -316,6 +316,8 @@ void HalGPIO::suppressTouchContact() { inputMgr.suppressTouchContact(); }
+ 
+ bool HalGPIO::isTouchHeldAt(float& nx, float& ny) const { return inputMgr.isTouchHeldAt(nx, ny); }
+ 
++bool HalGPIO::wasTouchReleasedAt(float& nx, float& ny) const { return inputMgr.wasTouchReleasedAt(nx, ny); }
++
+ unsigned long HalGPIO::lastTouchHeldMs() const { return inputMgr.lastTouchHeldMs(); }
+ 
+ bool HalGPIO::wasSwipe(float& nxStart, float& nyStart, float& nxEnd, float& nyEnd) const {
+diff --git a/lib/hal/HalGPIO.h b/lib/hal/HalGPIO.h
+index beb7a2c..375182e 100644
+--- a/lib/hal/HalGPIO.h
++++ b/lib/hal/HalGPIO.h
+@@ -131,6 +131,7 @@ class HalGPIO {
+   bool wasTouchLongPress(float& nx, float& ny) const;
+   void suppressTouchContact();
+   bool isTouchHeldAt(float& nx, float& ny) const;
++  bool wasTouchReleasedAt(float& nx, float& ny) const;
+   unsigned long lastTouchHeldMs() const;
+   bool wasSwipe(float& nxStart, float& nyStart, float& nxEnd, float& nyEnd) const;
+   bool wasTouchActivity() const;
+diff --git a/src/MappedInputManager.cpp b/src/MappedInputManager.cpp
+index 75a2d3d..de45e29 100644
+--- a/src/MappedInputManager.cpp
++++ b/src/MappedInputManager.cpp
+@@ -565,6 +565,22 @@ bool MappedInputManager::wasFrontButtonHintTouchedDown(const uint8_t buttonIndex
+   return wasRegistryTargetTouchedDown(TouchRegistry::Kind::Button, id) && id == buttonIndex;
+ }
+ 
++bool MappedInputManager::wasScreenTouchReleasedAt(int& x, int& y) const {
++  if (!touchInputEnabled()) return false;
++#ifdef SIMULATOR
++  if (suppressSimulatedTouchContact) return false;
++  if (simulatorTouch.releasedThisFrame) {
++    x = simulatorTouch.currentX;
++    y = simulatorTouch.currentY;
++    return true;
++  }
++#endif
++  float nx = 0.0f, ny = 0.0f;
++  if (!gpio.wasTouchReleasedAt(nx, ny)) return false;
++  renderer.tapToLogical(nx, ny, x, y);
++  return true;
++}
++
+ bool MappedInputManager::wasScreenTouchReleased() const {
+ #ifdef SIMULATOR
+   if (simulatorTouch.releasedThisFrame) return true;
+diff --git a/src/MappedInputManager.h b/src/MappedInputManager.h
+index 9a10bb6..d84c9fd 100644
+--- a/src/MappedInputManager.h
++++ b/src/MappedInputManager.h
+@@ -169,6 +169,7 @@ class MappedInputManager {
+   // (which wasScreenTapped never reports). InputSnapshot builders forward it
+   // off-target so FreeInkUI routing clears its pressed-element state.
+   bool wasScreenTouchReleased() const;
++  bool wasScreenTouchReleasedAt(int& x, int& y) const;
+   bool wasTapInRect(int x, int y, int width, int height) const;
+   bool wasListItemTapped(int& index, int itemCount, int selectedIndex, int listTop, int listHeight,
+                          bool hasSubtitle) const;
+@@ -231,6 +232,7 @@ class MappedInputManager {
+   constexpr bool wasCoverTapped(int&) const { return false; }
+   constexpr bool wasCoverTouchedDown(int&) const { return false; }
+   constexpr bool wasScreenTouchReleased() const { return false; }
++  constexpr bool wasScreenTouchReleasedAt(int&, int&) const { return false; }
+   constexpr bool wasTapInRect(int, int, int, int) const { return false; }
+   constexpr bool wasListItemTapped(int&, int, int, int, int, bool) const { return false; }
+   constexpr bool wasListItemTouchedDown(int&, int, int, int, int, bool) const { return false; }
+diff --git a/src/activities/reader/DictionaryWordSelectActivity.cpp b/src/activities/reader/DictionaryWordSelectActivity.cpp
+index 1769765..02b3959 100644
+--- a/src/activities/reader/DictionaryWordSelectActivity.cpp
++++ b/src/activities/reader/DictionaryWordSelectActivity.cpp
+@@ -199,6 +199,12 @@ bool DictionaryWordSelectActivity::buildWorkingSet(const bool consumeInitialConf
+     LOG_ERR("DICT", "Cannot build word selection without a reader page");
+     return false;
+   }
++#if CROSSINK_APP_CAP_TOUCH
++  if (autoLookupInitialWord_) {
++    resetTouchDragTracking(initialTouchX_, initialTouchY_);
++    sampleTouchDrag();
++  }
++#endif
+   navigator.releaseWorkingSet();
+   workingSet_.clear();
+   if (!allocateWorkingSet()) {
+@@ -206,6 +212,12 @@ bool DictionaryWordSelectActivity::buildWorkingSet(const bool consumeInitialConf
+     return false;
+   }
+   prebuildAdvanceTable();
++#if CROSSINK_APP_CAP_TOUCH
++  if (autoLookupInitialWord_) {
++    mappedInput.update();
++    sampleTouchDrag();
++  }
++#endif
+   if (!extractWords() || !mergeHyphenatedWords()) {
+     workingSetMemoryError_ = true;
+     navigator.releaseWorkingSet();
+@@ -236,7 +248,7 @@ bool DictionaryWordSelectActivity::buildWorkingSet(const bool consumeInitialConf
+     touchDragLookup_ = (navigator.setTouchDragCursorVisible(true), navigator.beginTouchMultiSelect());
+     touchSelectionActive_ = touchDragLookup_;
+     applyWordHoldAction_ = touchDragLookup_;
+-    resetTouchDragTracking(initialTouchX_, initialTouchY_);
++    // The setup path has already been tracking the active finger.
+     autoLookupInitialWord_ = false;
+     initialTouchX_ = initialTouchY_ = -1;
+   }
+@@ -575,6 +587,12 @@ bool DictionaryWordSelectActivity::extractWords() {
+ 
+   uint16_t pageWordOrdinal = 0;
+   return forEachPageTextLine(*page, [&](const PageTextLine& line) {
++#if CROSSINK_APP_CAP_TOUCH
++    if (autoLookupInitialWord_ && !touchDragReleased_) {
++      mappedInput.update();
++      sampleTouchDrag();
++    }
++#endif
+     const auto* block = line.block;
+     if (!block) return true;
+     const int lineFontId = block->resolvedFontId(renderer, SETTINGS.getReaderFontId());
+@@ -583,9 +601,10 @@ bool DictionaryWordSelectActivity::extractWords() {
+                                  CrossPointSettings::characterSpacingLevel(SETTINGS.characterSpacing)));
+ 
+     const uint16_t sourceWordCount = block->wordCount();
+-    const int rubyShift = block->getRubyShift(block->maxAscender(renderer, lineFontId));
++    const int maxAscender = block->maxAscender(renderer, lineFontId);
++    const int rubyShift = block->getRubyShift(maxAscender);
+     int16_t lineGapWidth = naturalSpaceWidth;
+-    if (sourceWordCount >= 2 && block->wordTextLen(0) > 0) {
++    if (!block->getBlockStyle().isRtl && sourceWordCount >= 2 && block->wordTextLen(0) > 0) {
+       const char* firstWord = block->visibleWordText(0);
+       const size_t firstLength = block->visibleWordTextLen(0);
+       const auto firstStyle = block->wordStyle(0);
+@@ -600,6 +619,7 @@ bool DictionaryWordSelectActivity::extractWords() {
+     }
+ 
+     int lastSelectableWordIndex = -2;
++    int16_t previousGeometryWidth = 0;
+     for (const uint16_t wordIndex : SelectionOrder(*block)) {
+       // Match the reader/clipping store's ordinals: verse labels are paint only.
+       if (block->wordSourceRange(wordIndex).generated()) {
+@@ -607,7 +627,7 @@ bool DictionaryWordSelectActivity::extractWords() {
+         continue;
+       }
+       const int wordFontId = block->wordFontId(renderer, lineFontId, wordIndex);
+-      const int wordYOffset = block->maxAscender(renderer, lineFontId) - renderer.getFontAscenderSize(wordFontId);
++      const int wordYOffset = maxAscender - renderer.getFontAscenderSize(wordFontId);
+       const char* wordText = block->wordText(wordIndex);
+       const size_t wordLength = block->wordTextLen(wordIndex);
+       const auto wordStyle = block->wordStyle(wordIndex);
+@@ -635,7 +655,11 @@ bool DictionaryWordSelectActivity::extractWords() {
+ 
+       if (!containsDictionaryWordPartSeparator(wordText, wordLength)) {
+         int16_t wordWidth;
+-        if (focusBoundary > 0 && focusSuffixX > 0) {
++        // For RTL and mixed runs, use the actual shaped layout width instead
++        // of deriving a width from a neighboring visual slot's spacing.
++        if (block->getBlockStyle().isRtl || wordIsRtl) {
++          wordWidth = static_cast<int16_t>(sourceGeometry.width);
++        } else if (focusBoundary > 0 && focusSuffixX > 0) {
+           wordWidth = measureWordAdvanceX(renderer, wordFontId, wordText, wordLength, wordStyle, focusBoundary,
+                                           focusSuffixX, wordIsRtl, sanitizeScratch, scratchHalf);
+         } else if (wordIndex + 1 < sourceWordCount) {
+@@ -655,12 +679,18 @@ bool DictionaryWordSelectActivity::extractWords() {
+         if (lastSelectableWordIndex >= 0 && workingSet_.wordCount > 0) {
+           const uint16_t previousIndex = static_cast<uint16_t>(lastSelectableWordIndex);
+           const auto previousStyle = block->wordStyle(previousIndex);
+-          const int16_t previousMeasuredWidth = static_cast<int16_t>(renderer.getTextAdvanceX(
+-              block->wordFontId(renderer, lineFontId, previousIndex), block->visibleWordText(previousIndex),
+-              previousStyle, 0, CrossPointSettings::characterSpacingLevel(SETTINGS.characterSpacing)));
+-          const int16_t currentMeasuredWidth = measureWordAdvanceX(
+-              renderer, wordFontId, block->visibleWordText(wordIndex), block->visibleWordTextLen(wordIndex), wordStyle,
+-              focusBoundary, focusSuffixX, wordIsRtl, sanitizeScratch, scratchHalf);
++          const bool bidiRow = block->getBlockStyle().isRtl || wordIsRtl ||
++                               workingSet_.words[workingSet_.wordCount - 1].isRtl;
++          // Reuse the already-shaped visible geometry. Measuring each pair
++          // twice was especially costly for custom Arabic SD fonts.
++          const int16_t previousMeasuredWidth = bidiRow ? previousGeometryWidth
++              : static_cast<int16_t>(renderer.getTextAdvanceX(
++                  block->wordFontId(renderer, lineFontId, previousIndex), block->visibleWordText(previousIndex),
++                  previousStyle, 0, CrossPointSettings::characterSpacingLevel(SETTINGS.characterSpacing)));
++          const int16_t currentMeasuredWidth = bidiRow ? static_cast<int16_t>(sourceGeometry.width)
++              : measureWordAdvanceX(renderer, wordFontId, block->visibleWordText(wordIndex),
++                  block->visibleWordTextLen(wordIndex), wordStyle, focusBoundary, focusSuffixX, wordIsRtl,
++                  sanitizeScratch, scratchHalf);
+           const int currentLeft = screenX;
+           const int currentRight = screenX + currentMeasuredWidth;
+           auto& previousWord = workingSet_.words[workingSet_.wordCount - 1];
+@@ -698,17 +728,18 @@ bool DictionaryWordSelectActivity::extractWords() {
+         word.focusSuffixX = focusSuffixX;
+         if (!appendWord(word, line.yPos + marginTop)) return false;
+         lastSelectableWordIndex = wordIndex;
++        previousGeometryWidth = static_cast<int16_t>(sourceGeometry.width);
+         continue;
+       }
+ 
+       bool partSucceeded = true;
+       const size_t prefixBytes = block->visibleWordText(wordIndex) - wordText;
+-      int fullWordWidth = renderer.getTextAdvanceX(wordFontId, wordText + prefixBytes, wordStyle, 0,
+-                                                   CrossPointSettings::characterSpacingLevel(SETTINGS.characterSpacing),
+-                                                   block->displayForm(wordIndex));
+-      if (wordIndex + 1 < sourceWordCount && block->wordXpos(wordIndex + 1) > block->wordXpos(wordIndex)) {
+-        fullWordWidth =
+-            std::min(fullWordWidth, static_cast<int>(block->wordXpos(wordIndex + 1) - block->wordXpos(wordIndex)));
++      int fullWordWidth = sourceGeometry.width;
++      if (line.clipWidth > 0) {
++        fullWordWidth = renderer.getTextAdvanceX(wordFontId, wordText + prefixBytes, wordStyle, 0,
++            CrossPointSettings::characterSpacingLevel(SETTINGS.characterSpacing), block->displayForm(wordIndex));
++        if (wordIndex + 1 < sourceWordCount && block->wordXpos(wordIndex + 1) > block->wordXpos(wordIndex))
++          fullWordWidth = std::min(fullWordWidth, static_cast<int>(block->wordXpos(wordIndex + 1) - block->wordXpos(wordIndex)));
+       }
+       forEachDictionaryWordPart(wordText, wordLength, [&](const DictionaryWordPart& part) {
+         if (!partSucceeded || part.length == 0) return;
+@@ -1089,13 +1120,15 @@ void DictionaryWordSelectActivity::resetTouchDragTracking(const int x, const int
+ void DictionaryWordSelectActivity::sampleTouchDrag() {
+   // Keep the most recent contact even if the finger lifts before the render lock is free.
+   if (touchDragReleased_) return;
+-  if (mappedInput.isScreenTouchHeld(touchDragX_, touchDragY_)) {
+-    dragContact_.released(true, millis());
+-    touchDragHasMoved_ = touchDragHasMoved_ || ClipSelectionPaging::hasDraggedFrom(touchDragStartX_, touchDragStartY_,
+-                                                                                   touchDragX_, touchDragY_);
+-  } else if (dragContact_.released(false, millis())) {
+-    touchDragReleased_ = true;
+-  }
++  const bool held = mappedInput.isScreenTouchHeld(touchDragX_, touchDragY_);
++  // Capture the final coordinate even when rendering delayed the preceding
++  // drag sample. Missing contact still goes through the release debounce.
++  const bool releasedAt = !held && mappedInput.wasScreenTouchReleasedAt(touchDragX_, touchDragY_);
++  if (held || releasedAt) {
++    touchDragHasMoved_ = touchDragHasMoved_ ||
++        ClipSelectionPaging::hasDraggedFrom(touchDragStartX_, touchDragStartY_, touchDragX_, touchDragY_);
++  }
++  if (dragContact_.released(held, millis())) touchDragReleased_ = true;
+ }
+ 
+ void DictionaryWordSelectActivity::updateTouchDrag() {
+diff --git a/src/activities/reader/EpubReaderActivity.cpp b/src/activities/reader/EpubReaderActivity.cpp
+index 67cb546..dc208b2 100644
+--- a/src/activities/reader/EpubReaderActivity.cpp
++++ b/src/activities/reader/EpubReaderActivity.cpp
+@@ -11925,7 +11925,7 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+                                    const size_t word) {
+     const int owner = getMatchIndexForWord(index, line);
+     if (owner < 0) return true;
+-    const int y = orientedMarginTop + line.yPos;
++    const int y = orientedMarginTop + line.yPos - block.getBlockStyle().ruledTextOffset;
+     const int height = ribbonHeight(line, block);
+     auto& contour = clippingRibbonContours[owner];
+     contour.includeRow(ribbonRows[owner], y, height);
+@@ -12021,158 +12021,148 @@ bool EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
+   renderer.getOrientedViewableTRBL(&bezelTop, &bezelRight, &bezelBottom, &bezelLeft);
+   ClippingHighlightGeometry::WordRect previousHighlight;
+   int previousMatchIndex = -1;
+-  const TextBlock* previousHighlightBlock = nullptr;
+-  size_t previousHighlightWord = 0;
++  uint16_t previousVisualNext = UINT16_MAX;
+   bool hasPreviousHighlight = false;
+ #if CROSSINK_APP_CAP_TOUCH
+   std::array<ClippingTouchTarget, CLIPPING_MAX_PAGE_MATCHES> clippingBounds{};
+ #endif
+-  forEachVisiblePageWord(page, [&](const uint16_t pageWordIndex, const PageTextLine& line, const TextBlock& block,
+-                                   const size_t i) {
+-    const int matchIndex = getMatchIndexForWord(pageWordIndex, line);
+-    if (matchIndex < 0) {
+-      hasPreviousHighlight = false;
+-      return true;
+-    }
+-
+-    if (i >= block.wordCount()) {
+-      return true;
+-    }
+-
+-    const auto wordIndex = static_cast<uint16_t>(i);
+-    const char* wordText = block.visibleWordText(wordIndex);
+-    const bool hasEmSpace = hasEmSpacePrefix(wordText);
+-    const int lineFontId = block.wordFontId(renderer, fontId, wordIndex);
+-    const auto textStyle = static_cast<EpdFontFamily::Style>(block.wordStyle(wordIndex) & ~EpdFontFamily::UNDERLINE);
+-    const auto baseDir = static_cast<BidiUtils::BidiBaseDir>(
+-        BidiUtils::detectParagraphLevel(wordText, block.getBlockStyle().isRtl ? 1 : 0));
+-    const bool rtl = baseDir == BidiUtils::BidiBaseDir::RTL;
+-    const int skipX = hasEmSpace ? renderer.getTextAdvanceX(lineFontId, "\xe2\x80\x83", textStyle) : 0;
+-    const PageWordGeometry geometry = pageWordGeometry(renderer, fontId, line, block, wordIndex);
+-    int wordX = orientedMarginLeft + line.xPos + geometry.xOffset + skipX;
+-    const int wordY = orientedMarginTop + line.yPos - block.getBlockStyle().ruledTextOffset;
+-    int wordW = geometry.width - skipX;
+-    const int wordH = ribbonHeight(line, block);
+-    bool continuesRow = false;
+-    int nextHighlightX = wordX;
+-    if (!block.getBlockStyle().isRtl && wordIndex + 1 < block.wordCount()) {
+-      const uint16_t nextIndex = static_cast<uint16_t>(wordIndex + 1);
+-      const char* nextWordText = block.wordText(nextIndex);
+-      const bool nextHasEmSpace = hasEmSpacePrefix(nextWordText);
+-      const auto nextTextStyle =
+-          static_cast<EpdFontFamily::Style>(block.wordStyle(nextIndex) & ~EpdFontFamily::UNDERLINE);
+-      const int nextSkipX = nextHasEmSpace ? renderer.getTextAdvanceX(lineFontId, "\xe2\x80\x83", nextTextStyle) : 0;
+-      const PageWordGeometry nextGeometry = pageWordGeometry(renderer, fontId, line, block, nextIndex);
+-      const int nextWordX = orientedMarginLeft + line.xPos + nextGeometry.xOffset + nextSkipX;
+-      nextHighlightX = nextWordX;
+-      continuesRow = !block.wordSourceRange(nextIndex).generated() &&
+-                     ClippingHighlightGeometry::sameClipping(matchIndex, getMatchIndexForWord(pageWordIndex + 1, line));
+-      if (continuesRow && nextWordX > wordX + wordW) {
+-        wordW = nextWordX - wordX;
+-      } else if (nextWordX > wordX && wordW > nextWordX - wordX) {
+-        wordW = nextWordX - wordX;
+-      }
+-    }
+-    const auto& matched = matches[matchIndex];
+-    const char* visibleText = wordText + (hasEmSpace ? 3 : 0);
+-    const size_t visibleLength = std::strlen(visibleText);
+-    const size_t startByte = pageWordIndex == matched.startWord ? matched.startByte : 0;
+-    const size_t endByte = pageWordIndex == matched.endWord ? matched.endByte : UINT16_MAX;
+-    // No allocation in the repaint path. Unusually long layout words retain
+-    // their existing geometry; normal boundary words use measured font advances.
+-    char prefix[256];
+-    const auto advanceTo = [&](size_t bytes) {
+-      std::memcpy(prefix, visibleText, bytes);
+-      prefix[bytes] = '\0';
+-      return renderer.getTextAdvanceX(lineFontId, prefix, textStyle, 0, block.getCharacterSpacing());
+-    };
+-    if (visibleLength < sizeof(prefix) && (startByte > 0 || endByte < visibleLength)) {
+-      const int startAdvance = advanceTo(std::min(startByte, visibleLength));
+-      const int endAdvance = advanceTo(std::min(endByte, visibleLength));
+-      const int left = rtl ? geometry.width - skipX - endAdvance : startAdvance;
+-      const int right = rtl ? geometry.width - skipX - startAdvance : endAdvance;
+-      wordW = std::max(0, std::min(wordW, right) - left);
+-      wordX += left;
+-    }
+-    if (wordW > 0) {
+-      const bool clipped = line.clipWidth > 0 && line.clipHeight > 0;
+-      if (clipped) {
+-        renderer.beginTextClip(orientedMarginLeft + line.clipX, orientedMarginTop + line.clipY, line.clipWidth,
+-                               line.clipHeight);
+-      }
+-      const ClippingHighlightGeometry::WordRect currentHighlight{pageWordIndex, wordX, wordY, wordW, wordH};
+-      ClippingHighlightGeometry::GapRect gap;
+-      // No-break spaces are stored as hidden layout words. Bridge to the next
+-      // visible word in the same line even when that hidden token interrupted
+-      // the immediate-word lookahead above.
+-      bool crossesGenerated = false;
+-      if (hasPreviousHighlight && previousHighlightBlock == &block)
+-        for (size_t between = std::min(previousHighlightWord, i) + 1; between < std::max(previousHighlightWord, i); ++between)
+-          crossesGenerated |= block.wordSourceRange(between).generated() || hasVisibleWordText(block.wordText(between));
+-      const bool continuesPrevious = !crossesGenerated && hasPreviousHighlight && previousHighlightBlock == &block &&
+-                                     ClippingHighlightGeometry::sameClipping(previousMatchIndex, matchIndex) &&
+-                                     previousHighlight.y == wordY;
+-      // Use actual visual neighbors, including mixed-direction text. Logical
+-      // word order alone does not tell which side needs the outer margin.
+-      const bool joinsLeft =
+-          (continuesPrevious && previousHighlight.x < wordX) || (continuesRow && nextHighlightX < wordX);
+-      const bool joinsRight =
+-          (continuesPrevious && previousHighlight.x > wordX) || (continuesRow && nextHighlightX > wordX);
+-      const auto marker =
+-          ClippingHighlightGeometry::ribbonMarker(currentHighlight, ribbonRows[matchIndex], !joinsLeft, !joinsRight,
+-                                                  matched.startsAtClipStart, matched.reachesClipEnd);
+-      if (continuesPrevious &&
+-          ClippingHighlightGeometry::gapBetweenAdjacentWords(previousHighlight, currentHighlight, gap)) {
+-        // Clip the inter-word fill to the same ribbon height, so it cannot
+-        // close the outer top/bottom gutter on a one-line clipping.
+-        gap.y = marker.y;
+-        gap.height = marker.height;
+-        paintMarker(gap, matchIndex);
+-      }
+-      paintMarker(marker, matchIndex);
+-      int hitLeft = wordX, hitRight = wordX + wordW;
+-      const int limitLeft = line.clipWidth > 0 ? std::max(bezelLeft, orientedMarginLeft + line.clipX) : bezelLeft;
+-      const int limitRight = line.clipWidth > 0 ? std::min(renderer.getScreenWidth() - bezelRight,
+-                                                           orientedMarginLeft + line.clipX + line.clipWidth)
+-                                                : renderer.getScreenWidth() - bezelRight;
+-      const auto continuation = [&](bool left) {
+-        const auto tip = ClippingHighlightGeometry::continuationTip(marker, left, limitLeft, limitRight);
+-        ClippingHighlightGeometry::paintContinuation(
+-            tip, left, [&](const ClippingHighlightGeometry::GapRect& row) { paintMarker(row, matchIndex); });
+-        if (tip.width > 0) {
+-          hitLeft = std::min(hitLeft, tip.x);
+-          hitRight = std::max(hitRight, tip.x + tip.width);
++  uint16_t nextSourceOrdinal = 0;
++  forEachPageTextLine(page, [&](const PageTextLine& line) {
++    const auto& block = *line.block;
++    hasPreviousHighlight = false;
++    return forEachVisualSelectionWord(block, nextSourceOrdinal,
++        [&](uint16_t slot) { return hasVisibleWordText(block.wordText(slot)); },
++        [&](const uint16_t pageWordIndex, const uint16_t i, const uint16_t nextVisualOrdinal) {
++        const int matchIndex = getMatchIndexForWord(pageWordIndex, line);
++        if (matchIndex < 0) {
++          hasPreviousHighlight = false;
++          return true;
+         }
+-      };
+-      if (pageWordIndex == matched.startWord && !matched.startsAtClipStart) continuation(!rtl);
+-      if (pageWordIndex == matched.endWord && !matched.reachesClipEnd) continuation(rtl);
++
++        if (i >= block.wordCount()) {
++          return true;
++        }
++
++        const auto wordIndex = static_cast<uint16_t>(i);
++        const char* wordText = block.visibleWordText(wordIndex);
++        const bool hasEmSpace = hasEmSpacePrefix(wordText);
++        const int lineFontId = block.wordFontId(renderer, fontId, wordIndex);
++        const auto textStyle = static_cast<EpdFontFamily::Style>(block.wordStyle(wordIndex) & ~EpdFontFamily::UNDERLINE);
++        const auto baseDir = static_cast<BidiUtils::BidiBaseDir>(
++            BidiUtils::detectParagraphLevel(wordText, block.getBlockStyle().isRtl ? 1 : 0));
++        const bool rtl = baseDir == BidiUtils::BidiBaseDir::RTL;
++        const int skipX = hasEmSpace ? renderer.getTextAdvanceX(lineFontId, "\xe2\x80\x83", textStyle) : 0;
++        const PageWordGeometry geometry = pageWordGeometry(renderer, fontId, line, block, wordIndex);
++        int wordX = orientedMarginLeft + line.xPos + geometry.xOffset + skipX;
++        const int wordY = orientedMarginTop + line.yPos - block.getBlockStyle().ruledTextOffset;
++        int wordW = geometry.width - skipX;
++        const int wordH = ribbonHeight(line, block);
++        const auto& matched = matches[matchIndex];
++        const char* visibleText = wordText + (hasEmSpace ? 3 : 0);
++        const size_t visibleLength = std::strlen(visibleText);
++        const size_t startByte = pageWordIndex == matched.startWord ? matched.startByte : 0;
++        const size_t endByte = pageWordIndex == matched.endWord ? matched.endByte : UINT16_MAX;
++        // A clipped word in a mixed-direction run may expose an unselected
++        // portion toward a selected neighbor. Never paint across that portion.
++        const bool coversRightEdge = rtl ? startByte == 0 : endByte >= visibleLength;
++        bool joinsRight = coversRightEdge && nextVisualOrdinal != UINT16_MAX &&
++            ClippingHighlightGeometry::sameClipping(matchIndex, getMatchIndexForWord(nextVisualOrdinal, line));
++        if (joinsRight && (nextVisualOrdinal == matched.startWord || nextVisualOrdinal == matched.endWord)) {
++          for (uint16_t slot = wordIndex + 1; slot < block.wordCount(); ++slot) {
++            if (!hasVisibleWordText(block.wordText(slot))) continue;
++            const char* next = block.visibleWordText(slot);
++            const bool nextRtl = BidiUtils::detectParagraphLevel(next, block.getBlockStyle().isRtl ? 1 : 0) == 1;
++            const size_t nextLength = std::strlen(next);
++            const size_t nextStart = nextVisualOrdinal == matched.startWord ? matched.startByte : 0;
++            const size_t nextEnd = nextVisualOrdinal == matched.endWord ? matched.endByte : UINT16_MAX;
++            joinsRight = nextRtl ? nextEnd >= nextLength : nextStart == 0;
++            break;
++          }
++        }
++        // No allocation in the repaint path. Unusually long layout words retain
++        // their existing geometry; normal boundary words use measured font advances.
++        char prefix[256];
++        const auto advanceTo = [&](size_t bytes) {
++          std::memcpy(prefix, visibleText, bytes);
++          prefix[bytes] = '\0';
++          return renderer.getTextAdvanceX(lineFontId, prefix, textStyle, 0, block.getCharacterSpacing());
++        };
++        if (visibleLength < sizeof(prefix) && (startByte > 0 || endByte < visibleLength)) {
++          const int startAdvance = advanceTo(std::min(startByte, visibleLength));
++          const int endAdvance = advanceTo(std::min(endByte, visibleLength));
++          const int left = rtl ? geometry.width - skipX - endAdvance : startAdvance;
++          const int right = rtl ? geometry.width - skipX - startAdvance : endAdvance;
++          wordW = std::max(0, std::min(wordW, right) - left);
++          wordX += left;
++        }
++        if (wordW > 0) {
++          const bool clipped = line.clipWidth > 0 && line.clipHeight > 0;
++          if (clipped) {
++            renderer.beginTextClip(orientedMarginLeft + line.clipX, orientedMarginTop + line.clipY, line.clipWidth,
++                                   line.clipHeight);
++          }
++          const ClippingHighlightGeometry::WordRect currentHighlight{pageWordIndex, wordX, wordY, wordW, wordH};
++          ClippingHighlightGeometry::GapRect gap;
++          // Source ordinals can run backwards or jump within a mixed-direction
++          // row. The visual traversal identifies the real neighbor on the left.
++          const bool joinsLeft = hasPreviousHighlight && previousVisualNext == pageWordIndex &&
++                                 ClippingHighlightGeometry::sameClipping(previousMatchIndex, matchIndex) &&
++                                 previousHighlight.y == wordY;
++          const auto marker =
++              ClippingHighlightGeometry::ribbonMarker(currentHighlight, ribbonRows[matchIndex], !joinsLeft, !joinsRight,
++                                                      matched.startsAtClipStart, matched.reachesClipEnd);
++          if (joinsLeft &&
++              ClippingHighlightGeometry::gapBetweenVisualNeighbors(previousHighlight, currentHighlight, gap)) {
++            // Clip the inter-word fill to the same ribbon height, so it cannot
++            // close the outer top/bottom gutter on a one-line clipping.
++            gap.y = marker.y;
++            gap.height = marker.height;
++            paintMarker(gap, matchIndex);
++          }
++          paintMarker(marker, matchIndex);
++          int hitLeft = wordX, hitRight = wordX + wordW;
++          const int limitLeft = line.clipWidth > 0 ? std::max(bezelLeft, orientedMarginLeft + line.clipX) : bezelLeft;
++          const int limitRight = line.clipWidth > 0 ? std::min(renderer.getScreenWidth() - bezelRight,
++                                                               orientedMarginLeft + line.clipX + line.clipWidth)
++                                                    : renderer.getScreenWidth() - bezelRight;
++          const auto continuation = [&](bool left) {
++            const auto tip = ClippingHighlightGeometry::continuationTip(marker, left, limitLeft, limitRight);
++            ClippingHighlightGeometry::paintContinuation(
++                tip, left, [&](const ClippingHighlightGeometry::GapRect& row) { paintMarker(row, matchIndex); });
++            if (tip.width > 0) {
++              hitLeft = std::min(hitLeft, tip.x);
++              hitRight = std::max(hitRight, tip.x + tip.width);
++            }
++          };
++          if (pageWordIndex == matched.startWord && !matched.startsAtClipStart) continuation(!rtl);
++          if (pageWordIndex == matched.endWord && !matched.reachesClipEnd) continuation(rtl);
+ #if CROSSINK_APP_CAP_TOUCH
+-      if (matchIndex >= 0 && matchIndex < static_cast<int>(clippingBounds.size())) {
+-        auto& bounds = clippingBounds[matchIndex];
+-        if (bounds.width <= 0 || bounds.height <= 0) {
+-          bounds = {static_cast<int16_t>(hitLeft), static_cast<int16_t>(wordY),
+-                    static_cast<int16_t>(hitRight - hitLeft), static_cast<int16_t>(wordH),
+-                    matchClippingIndices[matchIndex]};
++          if (matchIndex >= 0 && matchIndex < static_cast<int>(clippingBounds.size())) {
++            auto& bounds = clippingBounds[matchIndex];
++            if (bounds.width <= 0 || bounds.height <= 0) {
++              bounds = {static_cast<int16_t>(hitLeft), static_cast<int16_t>(wordY),
++                        static_cast<int16_t>(hitRight - hitLeft), static_cast<int16_t>(wordH),
++                        matchClippingIndices[matchIndex]};
++            } else {
++              const int left = std::min<int>(bounds.x, hitLeft);
++              const int top = std::min<int>(bounds.y, wordY);
++              const int right = std::max<int>(bounds.x + bounds.width, hitRight);
++              const int bottom = std::max<int>(bounds.y + bounds.height, wordY + wordH);
++              bounds = {static_cast<int16_t>(left), static_cast<int16_t>(top), static_cast<int16_t>(right - left),
++                        static_cast<int16_t>(bottom - top), matchClippingIndices[matchIndex]};
++            }
++          }
++#endif
++          if (clipped) renderer.endTextClip();
++          previousMatchIndex = matchIndex;
++          previousHighlight = currentHighlight;
++          previousVisualNext = joinsRight ? nextVisualOrdinal : UINT16_MAX;
++          hasPreviousHighlight = true;
+         } else {
+-          const int left = std::min<int>(bounds.x, hitLeft);
+-          const int top = std::min<int>(bounds.y, wordY);
+-          const int right = std::max<int>(bounds.x + bounds.width, hitRight);
+-          const int bottom = std::max<int>(bounds.y + bounds.height, wordY + wordH);
+-          bounds = {static_cast<int16_t>(left), static_cast<int16_t>(top), static_cast<int16_t>(right - left),
+-                    static_cast<int16_t>(bottom - top), matchClippingIndices[matchIndex]};
++          hasPreviousHighlight = false;
+         }
+-      }
+-#endif
+-      if (clipped) renderer.endTextClip();
+-      previousMatchIndex = matchIndex;
+-      previousHighlight = currentHighlight;
+-      previousHighlightBlock = &block;
+-      previousHighlightWord = i;
+-      hasPreviousHighlight = true;
+-    } else {
+-      hasPreviousHighlight = false;
+-    }
+-    return true;
++        return true;
++    });
+   });
+ 
+ #if CROSSINK_APP_CAP_TOUCH
+diff --git a/src/activities/reader/SelectionOrder.h b/src/activities/reader/SelectionOrder.h
+index 4516d30..8b1a94d 100644
+--- a/src/activities/reader/SelectionOrder.h
++++ b/src/activities/reader/SelectionOrder.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
+ 
+ // TextBlock stores visual slots. Walk them in source order without moving
+@@ -57,3 +58,44 @@ class SelectionOrder {
+   }
+   Iterator end() const { return {*this, count}; }
+ };
++
++// Source ordinals identify the quote; visual slots identify adjacent painted
++// glyphs. Do not infer the latter from source order for bidi or mixed runs.
++template <class Block, class Visible, class Callback>
++bool forEachVisualSelectionWord(const Block& block, uint16_t& ordinal, Visible visible, Callback callback) {
++  constexpr uint16_t Missing = UINT16_MAX;
++  constexpr std::size_t Capacity = 128;
++  std::array<uint16_t, Capacity> ordinals;
++  const uint16_t base = ordinal;
++  const uint16_t count = block.wordCount();
++  if (count <= Capacity) ordinals.fill(Missing);
++  for (const uint16_t slot : SelectionOrder(block)) {
++    if (block.wordSourceRange(slot).generated() || !visible(slot)) continue;
++    if (count <= Capacity) ordinals[slot] = ordinal;
++    ++ordinal;
++  }
++  const auto ordinalAt = [&](uint16_t slot) -> uint16_t {
++    if (slot >= count || block.wordSourceRange(slot).generated() || !visible(slot)) return Missing;
++    if (count <= Capacity) return ordinals[slot];
++    // Exceptionally long layout rows still work without heap allocation.
++    uint16_t value = base;
++    for (const uint16_t candidate : SelectionOrder(block)) {
++      if (block.wordSourceRange(candidate).generated() || !visible(candidate)) continue;
++      if (candidate == slot) return value;
++      ++value;
++    }
++    return Missing;
++  };
++  for (uint16_t slot = 0; slot < count; ++slot) {
++    const uint16_t current = ordinalAt(slot);
++    if (current == Missing) continue;
++    uint16_t next = Missing;
++    for (uint16_t i = slot + 1; i < count; ++i) {
++      // Generated text is visible but is not part of a source-based quote.
++      if (block.wordSourceRange(i).generated()) break;
++      if (visible(i)) { next = ordinalAt(i); break; }
++    }
++    if (!callback(current, slot, next)) return false;
++  }
++  return true;
++}
+diff --git a/src/clippings/ClippingHighlightGeometry.h b/src/clippings/ClippingHighlightGeometry.h
+index 7d37b33..20b2200 100644
+--- a/src/clippings/ClippingHighlightGeometry.h
++++ b/src/clippings/ClippingHighlightGeometry.h
+@@ -258,9 +258,10 @@ inline bool matchesTableColumn(const uint16_t savedSelection, const uint16_t can
+          savedSelection % columnCount == candidateSelection % columnCount;
+ }
+ 
+-inline bool gapBetweenAdjacentWords(const WordRect& previous, const WordRect& current, GapRect& gap) {
+-  if (static_cast<uint32_t>(current.pageWordIndex) != static_cast<uint32_t>(previous.pageWordIndex) + 1U ||
+-      previous.y != current.y || previous.width <= 0 || current.width <= 0 || previous.height <= 0 ||
++// Only use this for physical neighbors whose clipping ownership is already
++// established by the caller. Their source ordinals may be reversed or mixed.
++inline bool gapBetweenVisualNeighbors(const WordRect& previous, const WordRect& current, GapRect& gap) {
++  if (previous.y != current.y || previous.width <= 0 || current.width <= 0 || previous.height <= 0 ||
+       current.height <= 0) {
+     return false;
+   }
+@@ -278,4 +279,9 @@ inline bool gapBetweenAdjacentWords(const WordRect& previous, const WordRect& cu
+   return true;
+ }
+ 
++inline bool gapBetweenAdjacentWords(const WordRect& previous, const WordRect& current, GapRect& gap) {
++  return static_cast<uint32_t>(current.pageWordIndex) == static_cast<uint32_t>(previous.pageWordIndex) + 1U &&
++         gapBetweenVisualNeighbors(previous, current, gap);
++}
++
+ }  // namespace ClippingHighlightGeometry
+diff --git a/test/drag_highlight/DragHighlightTest.cpp b/test/drag_highlight/DragHighlightTest.cpp
+index 2aa1ba9..736f7bf 100644
+--- a/test/drag_highlight/DragHighlightTest.cpp
++++ b/test/drag_highlight/DragHighlightTest.cpp
+@@ -1,9 +1,11 @@
++#include <algorithm>
+ #include <cassert>
+ #include <iostream>
+ 
+ #include "GfxRenderer.h"
+ #include "util/WordSelectNavigator.h"
+ #include "activities/reader/SelectionOrder.h"
++#include "clippings/ClippingHighlightGeometry.h"
+ 
+ namespace {
+ struct LayoutRow {
+@@ -11,10 +13,61 @@ struct LayoutRow {
+   std::vector<uint32_t> offsets;
+   uint16_t wordCount() const { return offsets.size(); }
+   const LayoutRow& getBlockStyle() const { return *this; }
+-  struct Range { uint32_t start; };
++  struct Range { uint32_t start; bool generated() const { return start == UINT32_MAX; } };
+   Range wordSourceRange(uint16_t i) const { return {offsets[i]}; }
+ };
+ 
++// Paint in physical order while retaining the source-based quote ordinal.
++// The regression is visible as thin white seams between RTL words.
++void checkVisualClipping() {
++  using namespace ClippingHighlightGeometry;
++  const auto scan = [](const LayoutRow& row, std::vector<uint16_t> visible) {
++    std::vector<std::array<uint16_t, 3>> found;
++    uint16_t base = 10;
++    assert(forEachVisualSelectionWord(row, base,
++        [&](uint16_t i) { return std::find(visible.begin(), visible.end(), i) != visible.end(); },
++        [&](uint16_t ordinal, uint16_t slot, uint16_t next) {
++          found.push_back({ordinal, slot, next});
++          return true;
++        }));
++    assert(base == 10 + found.size());
++    return found;
++  };
++  auto arabic = scan({true,{30,20,10}}, {0,1,2});
++  assert((arabic == std::vector<std::array<uint16_t,3>>{{12,0,11},{11,1,10},{10,2,UINT16_MAX}}));
++  RibbonRows rows;
++  rows.include(10,20);
++  bool pixels[90]{};
++  WordRect previous{};
++  bool prior = false;
++  for (const auto& entry : arabic) {
++    const auto [ordinal, slot, next] = entry;
++    WordRect current{ordinal, int(slot)*30+2,10,20,20};
++    auto marker = ribbonMarker(current, rows, !prior, next==UINT16_MAX, true, true);
++    GapRect gap;
++    if (prior && gapBetweenVisualNeighbors(previous,current,gap))
++      for(int x=gap.x;x<gap.x+gap.width;++x) pixels[x]=true;
++    for(int x=marker.x;x<marker.x+marker.width;++x) pixels[x]=true;
++    previous=current;
++    prior=true;
++  }
++  assert(!pixels[2] && !pixels[81]);
++  for(int x=3;x<81;++x) assert(pixels[x]);
++  auto mixed = scan({true,{40,10,20,30,0}}, {0,1,2,3,4});
++  assert((mixed == std::vector<std::array<uint16_t,3>>{{14,0,11},{11,1,12},{12,2,13},{13,3,10},{10,4,UINT16_MAX}}));
++  auto hidden = scan({true,{30,20,10}}, {0,2});
++  assert((hidden == std::vector<std::array<uint16_t,3>>{{11,0,10},{10,2,UINT16_MAX}}));
++  auto generated = scan({true,{30,UINT32_MAX,10}}, {0,1,2});
++  assert((generated == std::vector<std::array<uint16_t,3>>{{11,0,UINT16_MAX},{10,2,UINT16_MAX}}));
++  auto latin = scan({false,{0,10,20}}, {0,1,2});
++  assert((latin == std::vector<std::array<uint16_t,3>>{{10,0,11},{11,1,12},{12,2,UINT16_MAX}}));
++  LayoutRow longRow{true,{}};
++  std::vector<uint16_t> visible;
++  for (uint16_t i=0;i<140;++i) {longRow.offsets.push_back(140-i);visible.push_back(i);}
++  auto longResult=scan(longRow,visible);
++  assert(longResult.front()[0]==149 && longResult.back()[0]==10);
++}
++
+ void checkArabicDrag(bool reverse, bool full) {
+   WordSelectNavigator nav;
+   std::vector<WordSelectNavigator::WordInfo> words;
+@@ -98,6 +151,7 @@ void checkSelectionOrder() {
+ }  // namespace
+ 
+ int main() {
++  checkVisualClipping();
+   checkSelectionOrder();
+   WordSelectNavigator nav;
+   WordSelectNavigator::HighlightSnapshotStorage storage;
+diff --git a/test/highlight_word_edit/AutoHighlightReleaseTest.cpp b/test/highlight_word_edit/AutoHighlightReleaseTest.cpp
+index b5a0ba2..8519932 100644
+--- a/test/highlight_word_edit/AutoHighlightReleaseTest.cpp
++++ b/test/highlight_word_edit/AutoHighlightReleaseTest.cpp
+@@ -31,7 +31,7 @@ class DictionaryWordSelectActivity {
+   size_t getLookupSelectionWordCount() {return count;}
+  } navigator;
+  struct {int getLineHeight(int) {return 20;} int getScreenHeight(){return 800;}} renderer;
+- struct {bool held=true;int x=0,y=0;bool isScreenTouchHeld(int& px,int& py) {if(!held)return false;px=x;py=y;return true;}} mappedInput;
++ struct {bool held=true;int x=0,y=0;bool isScreenTouchHeld(int& px,int& py) {if(!held)return false;px=x;py=y;return true;} bool released=false;bool wasScreenTouchReleasedAt(int& px,int& py) {if(!released)return false;px=x;py=y;return true;}} mappedInput;
+  HighlightDragContact dragContact_;
+  int marginTop=72;
+  int touchDragStartX_=0,touchDragStartY_=0;
+@@ -109,9 +109,9 @@ TEST(AutoHighlightRelease, LastLineNeverTurnsAndLeavingMarginRestartsHold) {
+  auto sample=[&](int y,unsigned long time){view.touchDragY_=y;nowMs=time;view.updateTouchDrag();};
+  sample(778,100);sample(778,2200);
+  EXPECT_EQ(view.next,0);
+- sample(790,2300);sample(778,2800);sample(790,2900);sample(790,3499);
++ sample(790,2300);sample(778,2800);sample(790,2900);sample(790,2900+HighlightForwardPaging::holdMs-1);
+  EXPECT_EQ(view.next,0);
+- view.touchDragReleased_=true;sample(790,3500);
++ view.touchDragReleased_=true;sample(790,2900+HighlightForwardPaging::holdMs);
+  EXPECT_EQ(view.next,0);
+  EXPECT_EQ(view.action,TextSelectionOverlay::clipAction);
+ }
+@@ -130,3 +130,17 @@ TEST(AutoHighlightRelease, ArabicFirstRowStaysSelectableAtLeftEdge) {
+   EXPECT_EQ(view.previous, 0);
+   EXPECT_EQ(view.touchPageEdgeDirection_, 0);
+ }
++
++TEST(AutoHighlightRelease, ReleaseEdgePreservesFinalDragPointWithoutIntermediateSample) {
++  DictionaryWordSelectActivity view;
++  view.resetTouchDragTracking(150,20);
++  view.mappedInput = {false,20,90,true};
++  nowMs=100; view.sampleTouchDrag();
++  EXPECT_TRUE(view.touchDragHasMoved_);
++  EXPECT_FALSE(view.touchDragReleased_);
++  view.mappedInput.released=false;
++  nowMs=150; view.sampleTouchDrag();
++  EXPECT_TRUE(view.touchDragReleased_);
++  EXPECT_EQ(view.touchDragX_,20);
++  EXPECT_EQ(view.touchDragY_,90);
++}

@@ -2,7 +2,7 @@
 
 This active series is pinned to CrossInk `1a79aeb7d328e44574613245a56668b8608ec906`
 and FreeInk SDK `f588436f25c226d4d9e9de53ab042d1871a885ac`.
-Apply the 18 firmware patches in filename order, then the three `sdk/` patches
+Apply the 25 firmware patches in filename order, then the four `sdk/` patches
 in the SDK checkout. Check `SHA256SUMS` before applying. The 1.6.1 and 2.0.0
 series are independent and unchanged.
 
@@ -26,9 +26,11 @@ series are independent and unchanged.
 | 0015 | Wi-Fi firmware receiver and signing trust |
 | 0016 | Text anti-aliasing |
 | 0017 | Shared reader and application wiring |
+| 0024 | Visual-order clipping ribbons and drag sampling (requires SDK 0004; integrates prior RTL and input patches) |
 | SDK 0001 | Grayscale display |
 | SDK 0002 | Authenticated HTTPS |
 | SDK 0003 | Text anti-aliasing and X4 Pro refresh behavior |
+| SDK 0004 | Single-contact release coordinate |
 
 Fold fixes, refinements, and tests into their owning patch. Do not retain
 intermediate workarounds, rollback patches, or one-off follow-up patches in

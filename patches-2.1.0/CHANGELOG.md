@@ -1,3 +1,9 @@
+## RTL clipping and touch selection
+
+- Paint highlights in visual word order while retaining logical clipping ordinals; preserve separate quote boundaries and avoid seams between Arabic words, including mixed-direction text.
+- Reuse shaped text geometry and row ascenders during selection setup. Sample the live finger during setup, and retain the final single-contact release coordinate after a delayed repaint.
+- Add RTL/mixed-row, hidden/generated word, long-row and release-edge regression checks.
+
 # crASHink 2.1.0
 
 ## 2026-12-28
