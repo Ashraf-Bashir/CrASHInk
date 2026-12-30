@@ -1,3 +1,7 @@
+## Embedded English in RTL paragraphs
+
+- Preserve left-to-right English multiword terms and visible hyphens inside brackets in Arabic text. Respect attached layout tokens, reverse visual adjacency without adding false gaps, and invalidate stale section layouts. Regression tests cover the reported split term and bracketed phrases.
+
 ## RTL clipping and touch selection
 
 - Paint highlights in visual word order while retaining logical clipping ordinals; preserve separate quote boundaries and avoid seams between Arabic words, including mixed-direction text.

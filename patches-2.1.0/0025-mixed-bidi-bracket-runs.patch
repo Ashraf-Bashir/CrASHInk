@@ -1,0 +1,172 @@
+diff --git a/lib/Epub/Epub/ParsedText.cpp b/lib/Epub/Epub/ParsedText.cpp
+index 83a9a62..80e09ce 100644
+--- a/lib/Epub/Epub/ParsedText.cpp
++++ b/lib/Epub/Epub/ParsedText.cpp
+@@ -1978,7 +1978,9 @@ bool ParsedText::extractLine(Arena& scratchArena, const size_t breakIndex, const
+   visualOrderScratch.clear();
+   visualOrderScratch.reserve(lineWordCount);
+   const bool willReorder =
+-      shouldResolveVisualOrder && BidiUtils::computeVisualWordOrder(lineWords, blockStyle.isRtl, visualOrderScratch);
++      shouldResolveVisualOrder && BidiUtils::computeVisualWordOrder(lineWords, blockStyle.isRtl,
++                                                                    visualOrderScratch, &continuesVec,
++                                                                    &noSpaceBeforeVec, lastBreakAt);
+   if (hasBidiObject) {
+     for (size_t i = 0; i < lineWordCount; ++i) {
+       if (words[lastBreakAt + i][0] == '\x01') lineWords[i] = std::move(words[lastBreakAt + i]);
+@@ -2048,8 +2050,10 @@ bool ParsedText::extractLine(Arena& scratchArena, const size_t breakIndex, const
+         guideDotBefore = forwardAdjacent && lineGuideDotBefore[currSrc];
+       }
+       reorderedContinuesScratch.push_back(continues);
+-      bool noSpace = !continues && noSpaceBeforeVec[lastBreakAt + src];
+-      if (i > 0 && (reorderedWordsScratch[i - 1][0] == '\x01' || reorderedWordsScratch[i][0] == '\x01')) {
++      // Gap flags belong to the boundary between the original tokens, not
++      // to whichever token now happens to be on the visual right.
++      bool noSpace = false;
++      if (i > 0 && !continues) {
+         const auto prev = visualOrderScratch[i - 1];
+         noSpace = (prev + 1 == src && noSpaceBeforeVec[lastBreakAt + src]) ||
+                   (src + 1 == prev && noSpaceBeforeVec[lastBreakAt + prev]);
+diff --git a/lib/Epub/Epub/Section.cpp b/lib/Epub/Epub/Section.cpp
+index 3f4d811..97a6a4f 100644
+--- a/lib/Epub/Epub/Section.cpp
++++ b/lib/Epub/Epub/Section.cpp
+@@ -30,11 +30,11 @@ namespace {
+ constexpr uint32_t SECTION_CACHE_MAGIC = 0x535843FF;  // bytes: 0xFF, "CXS"
+ 
+ // Skip 134 (0x86), used for suspended sections during ornament testing.
+-constexpr uint8_t SECTION_FILE_VERSION = 138;
++constexpr uint8_t SECTION_FILE_VERSION = 139;
+ // Suspended incremental build: valid pages plus LUTs and a parse-watermark trailer.
+ // Change this with layout or payload changes so stale partial pages cannot resume
+ // under a different layout contract.
+-constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xA4;
++constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xA5;
+ constexpr uint32_t SHAPING_STAMP_MAGIC = 0x31524853;  // "SHR1"
+ constexpr uint32_t SHAPING_STAMP_BYTES = 7 * sizeof(uint32_t);
+ 
+diff --git a/lib/MiniBidi/BidiUtils.cpp b/lib/MiniBidi/BidiUtils.cpp
+index 70bff78..f93ab8b 100644
+--- a/lib/MiniBidi/BidiUtils.cpp
++++ b/lib/MiniBidi/BidiUtils.cpp
+@@ -187,7 +187,8 @@ bool applyBidiVisual(const char* utf8, std::string& out, int paragraphLevel) {
+ }
+ 
+ bool computeVisualWordOrder(const std::vector<std::string>& words, bool paragraphIsRtl,
+-                            std::vector<uint16_t>& visualOrder) {
++                            std::vector<uint16_t>& visualOrder, const std::vector<bool>* continues,
++                            const std::vector<bool>* noSpaceBefore, size_t offset) {
+   visualOrder.clear();
+   const size_t nWords = words.size();
+   if (nWords <= 1 || nWords > BIDI_MAX_LINE) return false;
+@@ -212,7 +213,12 @@ bool computeVisualWordOrder(const std::vector<std::string>& words, bool paragrap
+       count++;
+     }
+ 
+-    if (!truncated && w + 1 < nWords) {
++    // Tokens can be fragments of the same word (explicit hyphen, inline
++    // styling, or a gapless boundary). Never manufacture a bidi space.
++    const size_t next = offset + w + 1;
++    const bool attached = (continues && next < continues->size() && (*continues)[next]) ||
++                          (noSpaceBefore && next < noSpaceBefore->size() && (*noSpaceBefore)[next]);
++    if (!truncated && w + 1 < nWords && !attached) {
+       if (count >= BIDI_MAX_LINE) {
+         truncated = true;
+         break;
+@@ -312,7 +318,7 @@ bool computeVisualWordOrder(const std::vector<std::string>& words, bool paragrap
+     }
+   }
+ 
+-  if (!needsReorder) {
++  if (!needsReorder && !paragraphIsRtl) {
+     visualOrder.clear();
+     return false;
+   }
+diff --git a/lib/MiniBidi/BidiUtils.h b/lib/MiniBidi/BidiUtils.h
+index 466375c..17451c1 100644
+--- a/lib/MiniBidi/BidiUtils.h
++++ b/lib/MiniBidi/BidiUtils.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <cstddef>
+ #include <string>
+ #include <vector>
+ 
+@@ -25,6 +26,8 @@ bool isTransparentMark(uint32_t cp);
+ bool applyBidiVisual(const char* utf8, std::string& out, int paragraphLevel = -1);
+ 
+ bool computeVisualWordOrder(const std::vector<std::string>& words, bool paragraphIsRtl,
+-                            std::vector<uint16_t>& visualOrder);
++                            std::vector<uint16_t>& visualOrder,
++                            const std::vector<bool>* continues = nullptr,
++                            const std::vector<bool>* noSpaceBefore = nullptr, size_t offset = 0);
+ 
+ }  // namespace BidiUtils
+diff --git a/lib/MiniBidi/minibidi.c b/lib/MiniBidi/minibidi.c
+index c14c92b..d3aa03d 100644
+--- a/lib/MiniBidi/minibidi.c
++++ b/lib/MiniBidi/minibidi.c
+@@ -810,8 +810,14 @@ int do_bidi(bool autodir, int paragraphLevel, bidi_char* line, int count) {
+ 
+         types[open_pos] = dir;
+         types[i] = dir;
+-        for (int m = open_pos + 1; m < i; m++)
+-          if (is_NI(types[m])) types[m] = dir;
++        /* N0 resolves the matched brackets, not every neutral between them.
++         * Internal spaces and punctuation must retain their original types
++         * until N1/N2, so an opposite-direction run (Proto-Want, New York)
++         * stays contiguous inside an RTL paragraph. */
++        /* N0 also covers original non-spacing marks immediately after a
++         * resolved bracket, but not unrelated internal neutrals. */
++        for (int m = open_pos + 1; m < i && bidi_class(line[m].origwc) == NSM; m++) types[m] = dir;
++        for (int m = i + 1; m < count && bidi_class(line[m].origwc) == NSM; m++) types[m] = dir;
+       }
+     }
+ #undef BRACKET_STACK
+diff --git a/test/chapter_html_slim_parser/ParserLinkStubs.cpp b/test/chapter_html_slim_parser/ParserLinkStubs.cpp
+index f56abb6..ecbdc2d 100644
+--- a/test/chapter_html_slim_parser/ParserLinkStubs.cpp
++++ b/test/chapter_html_slim_parser/ParserLinkStubs.cpp
+@@ -15,7 +15,8 @@ std::vector<Hyphenator::BreakInfo> Hyphenator::breakOffsets(const std::string&,
+ namespace BidiUtils {
+ bool startsWithRtl(const char*, int) { return false; }
+ int detectParagraphLevel(const char*, int fallbackLevel, int) { return fallbackLevel; }
+-bool computeVisualWordOrder(const std::vector<std::string>& words, bool, std::vector<uint16_t>& order) {
++bool computeVisualWordOrder(const std::vector<std::string>& words, bool, std::vector<uint16_t>& order,
++                            const std::vector<bool>*, const std::vector<bool>*, size_t) {
+   order.resize(words.size());
+   for (size_t index = 0; index < words.size(); ++index) order[index] = static_cast<uint16_t>(index);
+   return true;
+diff --git a/test/minibidi_arabic/MiniBidiArabicTest.cpp b/test/minibidi_arabic/MiniBidiArabicTest.cpp
+index 2215b29..12253b0 100644
+--- a/test/minibidi_arabic/MiniBidiArabicTest.cpp
++++ b/test/minibidi_arabic/MiniBidiArabicTest.cpp
+@@ -252,3 +252,27 @@ TEST(TransparentMark, LettersAndLatinMarksAreNot) {
+   EXPECT_FALSE(BidiUtils::isTransparentMark(0x0661));  // Arabic-Indic digit
+   EXPECT_FALSE(BidiUtils::isTransparentMark('a'));
+ }
++
++// A bracket pair's direction must not override internal neutral resolution.
++// This reproduces the RTL paragraph's actual split English token sequence.
++TEST(MixedBidi, ParenthesizedHyphenatedEnglishRunStaysLtr) {
++  const std::vector<std::string> tokens{"أولية", "صغيرة", "للرغبة", "(Proto-", "Want).", "جزء"};
++  const std::vector<bool> attached{false, false, false, false, true, false};
++  std::vector<uint16_t> order;
++  ASSERT_TRUE(BidiUtils::computeVisualWordOrder(tokens, true, order, &attached));
++  EXPECT_EQ(order, (std::vector<uint16_t>{5, 3, 4, 2, 1, 0}));
++  ASSERT_TRUE(BidiUtils::computeVisualWordOrder(tokens, true, order));
++  EXPECT_EQ(order, (std::vector<uint16_t>{5, 3, 4, 2, 1, 0}));
++}
++
++TEST(MixedBidi, ParenthesizedMultiWordEnglishInArabic) {
++  const std::vector<std::string> tokens{"قبل", "(New", "York", "City)", "بعد"};
++  std::vector<uint16_t> order;
++  ASSERT_TRUE(BidiUtils::computeVisualWordOrder(tokens, true, order));
++  EXPECT_EQ(order, (std::vector<uint16_t>{4, 1, 2, 3, 0}));
++}
++
++TEST(MixedBidi, NeutralBracketsDoNotSplitTheEnglishGlyphRun) {
++  const auto result = shapeVisual({0x0628, ' ', '(', 'P', 'r', 'o', 't', 'o', '-', 'W', 'a', 'n', 't', ')', ' ', 0x0628});
++  EXPECT_EQ(result, (CP{0xFE8F, ' ', '(', 'P', 'r', 'o', 't', 'o', '-', 'W', 'a', 'n', 't', ')', ' ', 0xFE8F}));
++}
